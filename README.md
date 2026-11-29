@@ -2,14 +2,14 @@
 
 This repository implements an OCI-compatible, [rkt](https://github.com/rkt)-style pod runtime directly on top of `systemd` and `systemd-nspawn` (`systemd` 252+).
 
-Images live sym linked under `/var/lig/machines` with a CAS under `/var/lib/machines/.store/<image>_<version>` as read-only directory trees. Image configuration is stored in extended attributes on the directory inode in the CAS.
+Images live sym linked under `/var/lib/machines` with a CAS under `/var/lib/machines/.store/<image>_<version>` as read-only directory trees. Image configuration is stored in extended attributes on the directory inode in the CAS.
 
 ## Installation
 
 The repository contains two files for the host:
 
 * `host/usr/lib/systemd/pod-runtime` manages image import, sealing, garbage collection, command-line compilation, pod lifecycle, and in-container helper actions (stage 0).
-* `host/etc/systemd/system/pod-.service.d/10-defaults.conf` applies unit settings (`Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `RuntimeDirectory=pods/%N`, and `ExecStopPost=-/usr/lib/systemd/pod-runtime stop`) to every `pod-*.service` unit.
+* `host/etc/systemd/system/pod-.service.d/10-defaults.conf` applies unit settings (`Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `PrivateMounts=yes`, `RuntimeDirectory=pods/%N`, `Environment=POD_NAME=%N`, and silent `UnregisterMachine` `ExecStartPre=`/`ExecStopPost=` hooks) to every `pod-*.service` unit.
 
 Install the host packages and copy both files into place:
 
@@ -212,9 +212,12 @@ sudo systemctl stop pod-bgp.service
 | `--mount=volume=<name>,target=<dst>[,ro=true]` | `ro` from volume | App | Mount a declared pod volume into the application root filesystem |
 | `--bind=<src>:<dst>`, `--bind-ro=<src>:<dst>` | none | App | Add a read-write or read-only bind path to the application |
 | `--after=<app>`, `--before=<app>`, `--requires=<app>` | none | App | Add `[Unit]` ordering or dependency directives between applications |
-| `--memory=`, `--cpu=`, `--tasks=` | none | App | Set `MemoryMax=`, `CPUQuota=`, or `TasksMax=` on the application |
+| `--memory=`, `--memory-high=`, `--no-swap`, `--oom-policy=` | none | App | Set `MemoryMax=`, `MemoryHigh=`, `MemorySwapMax=0`, or `OOMPolicy=` on the application |
+| `--cpu=`, `--tasks=` | none | App | Set `CPUQuota=` or `TasksMax=` on the application |
 | `--user=`, `--group=`, `--working-dir=` | image `user.pod.unit` | App | Override `User=`, `Group=`, or `WorkingDirectory=` |
-| `--app-caps=<cap1,cap2>` | pod capability set | App | Set `CapabilityBoundingSet=` for the application |
+| `--read-only` | writable overlay | App | Mount the Stage 2 root filesystem read-only (`ProtectSystem=strict`, `ProtectHome=read-only`, `TemporaryFileSystem=/tmp:mode=1777`) |
+| `--fail-pod` | Stage 1 restarts app | App | Propagate Stage 2 exit failure to the host pod unit (`Restart=no`, `FailureAction=exit`, `FailureActionExitStatus=1`) |
+| `--app-caps=<cap1,cap2|none>` | pod capability set | App | Set `CapabilityBoundingSet=` and `AmbientCapabilities=` (auto-enabling `CAP_SETPCAP` in Stage 1; `none` clears both) |
 | `--env=<KEY=VAL>` | image `user.pod.env` | App | Add an `Environment=` assignment |
 | `--directive=<Key=Value>` | none | App | Append a native `[Unit]` or `[Service]` directive |
 | `---` | none | Delimiter | Close the current application block
