@@ -1,59 +1,40 @@
 # systemd-pod
 
-This repository implements an OCI-compatible, rkt-style pod runtime directly on top of `systemd` and `systemd-nspawn` (Debian 12 / `systemd` 252).
+This repository implements an OCI-compatible, [rkt](https://github.com/rkt)-style pod runtime directly on top of `systemd` and `systemd-nspawn` (`systemd` 252+).
 
-## Architecture
+Images live sym linked under `/var/lig/machines` with a CAS under `/var/lib/machines/.store/<image>_<version>` as read-only directory trees. Image configuration is stored in extended attributes on the directory inode in the CAS.
 
-Each pod runs as a dedicated `systemd-nspawn --boot` machine ("Stage 1") containing its own inner `systemd` PID 1 and D-Bus daemon, supervising one or more Stage 2 application containers isolated by `RootDirectory=` and per-pod OverlayFS mounts.
+## Installation
 
-The repository consists of two host files:
+The repository contains two files for the host:
 
-1. `host/etc/systemd/system/pod-.service.d/10-defaults.conf` is a host prefix drop-in that applies static supervisor defaults (`Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `RuntimeDirectory=pods/%N`, and `ExecStopPost=-/usr/lib/systemd/pod-runtime stop`) automatically to every transient or persistent `pod-*.service` unit.
-2. `host/usr/lib/systemd/pod-runtime` is a single self-contained POSIX shell executable that provides both the host toolchain and the Stage 1 in-container supervisor helpers:
-   * `pod-runtime start` sets up host or private (`PrivateNetwork=yes`) networking, mounts the Stage 1 OverlayFS from an untouched Debian `debootstrap` image, emits the minimal Stage 1 supervisor units (`pod-idle.target`, `default.target`, `10-no-deps.conf` drop-ins, eight masked `sysinit.target` services, `pod-stdio@.service`, `pod-stage2-post@.service`, `pod-os-release-sync.{path,service}`), copies itself into Stage 1 with `/usr/bin/pod-exec` and `/usr/bin/pod-enter` symlinks, wires bounded volatile `journald` (`Storage=volatile`, `RuntimeMaxUse=64M`, `RuntimeMaxFileSize=8M`), mounts Stage 2 OverlayFS rootfs trees, reads `user.pod.unit` and `user.pod.env` extended attributes alongside verbatim INI overrides from `pod.app.<app>`, isolates rootless Stage 2 identities via `05-identity-env.conf` and `30-identity.conf`, registers UID 0 `<app>` aliases (`pw_shell=/usr/bin/pod-enter`) and `stage1` (`pw_shell=/bin/bash`), unregisters stale `systemd-machined` entries via D-Bus `UnregisterMachine`, and executes `systemd-nspawn --boot`.
-   * `pod-runtime stop` unregisters the machine from `systemd-machined` and detaches Stage 1 and Stage 2 OverlayFS mounts.
-   * `pod-runtime execute [options] <image> ...` translates rkt-style CLI arguments into `\x20`/`\n`-escaped `systemd-run` flags using direct INI `pod.app.<app>` credentials, outputting nothing on stderr/validation error.
-   * `pod-runtime inspect <image>` displays resolved `.store/` path, active OverlayFS pinning status, version, origin URL, `user.pod.unit`, and `user.pod.env` extended attributes.
-   * `pod-runtime seal <dir> <name> [options]` seals rootfs trees into immutable (`chattr +i`) `/var/lib/machines/.store/<image>_<version>` directories with `0s` base64 `user.pod.*` extended attributes, enforces the `ext4` 4 KiB xattr budget when `ea_inode` is absent, refuses to overwrite active OverlayFS lowerdirs, detects `/dev/stdout` and `/dev/stderr` logging for `pod-stdio@%N.service`, and flips `/var/lib/machines/<name>` atomically.
-   * `pod-runtime import <oci-ref> <name> [options]` fetches Docker/OCI images via `skopeo` and `umoci`, generates `user.pod.unit` and `user.pod.env` outside the rootfs via `jq`, and seals them in-process via `pod-runtime seal`.
-   * `pod-runtime gc [--status|--dry-run|--inspect <image>]` reports active, pinned, and unused `.store/` image versions and safely reclaims unreferenced versions.
-   * Inside Stage 1, the copied `/usr/lib/systemd/pod-runtime` also handles `pod-exec` (`nsenter` into a running Stage 2 app), `pod-enter` (interactive `pw_shell` entry for `machinectl shell`), `stage2-post` (per-app UTS hostname stamping), and `os-release-sync` (`/etc/os-release` metadata synchronisation).
+* `host/usr/lib/systemd/pod-runtime` manages image import, sealing, garbage collection, command-line compilation, pod lifecycle, and in-container helper actions (stage 0).
+* `host/etc/systemd/system/pod-.service.d/10-defaults.conf` applies unit settings (`Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `RuntimeDirectory=pods/%N`, and `ExecStopPost=-/usr/lib/systemd/pod-runtime stop`) to every `pod-*.service` unit.
 
-## Repository layout
-
-```text
-.
-├── LICENSE
-├── README.md
-└── host
-    ├── etc
-    │   └── systemd
-    │       └── system
-    │           └── pod-.service.d
-    │               └── 10-defaults.conf
-    └── usr
-        └── lib
-            └── systemd
-                └── pod-runtime
-```
-
-## Host installation
-
-Install prerequisites (`systemd-container`, `attr`, `e2fsprogs`, plus `skopeo`, `umoci`, and `jq` for OCI imports) and deploy the two host files:
+Install the host packages and copy both files into place:
 
 ```sh
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  systemd-container attr e2fsprogs skopeo umoci jq
+
 sudo install -m 0755 host/usr/lib/systemd/pod-runtime /usr/lib/systemd/pod-runtime
 sudo install -d -m 0755 /etc/systemd/system/pod-.service.d
 sudo install -m 0644 host/etc/systemd/system/pod-.service.d/10-defaults.conf \
   /etc/systemd/system/pod-.service.d/10-defaults.conf
 sudo systemctl daemon-reload
+
 ```
 
-Reserve the `pod-*.service` host unit prefix strictly for container pods so host maintenance services or timers do not inherit `10-defaults.conf`.
+Reserve the `pod-*.service` unit prefix on the host for container pods so that unrelated host services or timers do not inherit `10-defaults.conf`.
 
-## Building a Stage 1 image
+## Downloading and building images
 
-Stage 1 requires no repository files or post-install patching. Bootstrap a minimal Debian Bookworm tree with `systemd`, `systemd-sysv`, `dbus`, and `iproute2`, then seal it:
+`pod-runtime` runs application images imported from OCI registries or sealed from local root filesystem directories. Each sealed image consists of a root filesystem directory in `/var/lib/machines/.store/` and extended attributes holding its unit directives, environment variables, version tag, and origin URL.
+
+### Building the Stage 1 image
+
+Default stage 1 uses a debian minbase directory tree built with `debootstrap` and sealed with `pod-runtime seal`. On pod startup, `pod-runtime start` configures the state of the stage.
 
 ```sh
 STAGE_ROOT="$(mktemp -d)"
@@ -64,21 +45,14 @@ sudo debootstrap \
   bookworm "${STAGE_ROOT}" http://deb.debian.org/debian
 
 sudo /usr/lib/systemd/pod-runtime seal "${STAGE_ROOT}" stage1-debian
+
 ```
 
-When `pod.stage1` is omitted on a pod, `pod-runtime start` resolves `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` image in `/var/lib/machines/`.
+When `--stage1=` (`pod.stage1`) is omitted, `pod-runtime start` resolves `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` directory in `/var/lib/machines/`.
 
-## Managing Stage 2 images
+### Importing OCI images
 
-### Sealing a rootfs tree
-
-```sh
-sudo /usr/lib/systemd/pod-runtime seal "${TMP_ROOT}" test-ping \
-  --exec="/bin/ping -c 4 127.0.0.1" \
-  --version=v1
-```
-
-### Importing Docker and OCI images
+`pod-runtime import` fetches Docker and OCI images with `skopeo`, unpacks the root filesystem with `umoci`, and seals the directory with the OCI metadata:
 
 ```sh
 sudo /usr/lib/systemd/pod-runtime import \
@@ -86,32 +60,63 @@ sudo /usr/lib/systemd/pod-runtime import \
 
 sudo /usr/lib/systemd/pod-runtime import \
   docker://docker.io/nginxinc/nginx-unprivileged:alpine nginx-unpriv-alpine
+
 ```
 
-Supported flags: `--arch=<arch>`, `--os=<os>`, `--variant=<variant>`, `--creds=<user:pass>`, `--tls-verify=<bool>`, and `--version=<ver>`.
+Supported flags for `pod-runtime import`: `--arch=<arch>`, `--os=<os>`, `--variant=<variant>`, `--creds=<user:pass>`, `--tls-verify=<bool>`, and `--version=<ver>`.
 
-### Inspecting and garbage-collecting sealed images
+### Sealing a local root filesystem
+
+`pod-runtime seal` converts a local root filesystem directory into a read-only `/var/lib/machines/.store/<image>_<version>` with metadata and updates the `/var/lib/machines/<name>` symlink:
 
 ```sh
+sudo /usr/lib/systemd/pod-runtime seal "${TMP_ROOT}" test-ping \
+  --exec="/bin/ping -c 4 127.0.0.1" \
+  --version=v1
+
+```
+
+## Interacting with the local image store
+
+```sh
+# Simple images list
+sudo machinectl list-images
+```
+
+`pod-runtime` provides subcommands to inspect image attributes, list image versions, and remove unused images from `/var/lib/machines/.store/`:
+
+```sh
+# Display resolved store path, mount status, version, origin URL, and unit attributes
 sudo /usr/lib/systemd/pod-runtime inspect redis-alpine
+
+# List active, pinned, and unused store versions
 sudo /usr/lib/systemd/pod-runtime gc --status
+
+# Preview unreferenced image versions that would be removed
 sudo /usr/lib/systemd/pod-runtime gc --dry-run
+
+# Remove unreferenced image versions
 sudo /usr/lib/systemd/pod-runtime gc
+
 ```
 
-## Running transient pods (`pod-runtime execute`)
+## Running pods
 
-`pod-runtime execute` emits `--collect`, optional `-p PrivateNetwork=yes`, direct-INI `-p SetCredential=...` arguments, and `/usr/lib/systemd/pod-runtime start`:
+Pods can be launched from the command line as transient units with `systemd-run` and `pod-runtime execute`, or defined as persistent `.service` units.
+
+### Transient pods
+
+`pod-runtime execute` translates command-line flags into `systemd-run` arguments (`--collect`, `-p PrivateNetwork=yes` when requested, `-p SetCredential=...`, and `/usr/lib/systemd/pod-runtime start`):
 
 ```sh
-# Single image using sealed defaults
+# Run a single image with its sealed defaults on the host network
 sudo systemd-run -u pod-ping $(/usr/lib/systemd/pod-runtime execute test-ping)
 
-# Multiple images using sealed defaults in a private network namespace
+# Run multiple images in a shared private network namespace
 sudo systemd-run -u pod-stack $(/usr/lib/systemd/pod-runtime execute \
   -n postgres-alpine redis-alpine api-v2 nginx-alpine)
 
-# Multi-container pod with shared volumes, ordering, and command overrides
+# Run a multi-container pod with a shared volume, startup ordering, and a command override
 sudo systemd-run -u pod-webstack $(/usr/lib/systemd/pod-runtime execute \
   -n \
   --volume=run,kind=empty,mode=0775 \
@@ -119,46 +124,21 @@ sudo systemd-run -u pod-webstack $(/usr/lib/systemd/pod-runtime execute \
     -- /usr/local/bin/docker-entrypoint.sh redis-server --port 6380 --- \
   nginx=nginx-unpriv-alpine --after=redis --mount=volume=run,target=/run/redis --memory=128M)
 
-# Private VLAN pod with DNS and gateway
+# Run a pod in a private network namespace with an 802.1Q VLAN interface
 sudo systemd-run -u pod-vlan-ping $(/usr/lib/systemd/pod-runtime execute \
   --dns=1.1.1.1,8.8.8.8 \
   --net=vlan100:ifname=eth0,master=enp1s0,kind=vlan,vlan_id=100,addr=192.0.2.10/24,gw=192.0.2.1 \
   ping=test-ping -- /bin/ping 192.0.2.1)
+
 ```
 
-### Supported `pod-runtime execute` options
+### Persistent unit files
 
-| Option | Scope | Effect |
-| --- | --- | --- |
-| `--net=host` | Pod | Keep host network namespace (default) |
-| `--net=private`, `-n` | Pod | Emit `-p PrivateNetwork=yes` |
-| `--net=<id>:<k=v,...>` | Pod | Emit `-p PrivateNetwork=yes` and `net.if.<id>` |
-| `--dns=<ip1,ip2>` | Pod | Emit `net.dns` |
-| `--hostname=<name>` | Pod | Emit `pod.hostname` |
-| `--stage1=<image>` | Pod | Emit `pod.stage1` |
-| `--caps=<cap1,cap2>` | Pod | Emit `pod.caps` |
-| `--journal=<k=v,...>` | Pod | Emit `pod.journal` (`RuntimeMaxUse`, `RuntimeMaxFileSize`) |
-| `--volume=<name>,kind=empty[,mode=...,uid=...,gid=...]` | Pod | Emit `vol.<name>` |
-| `--volume=<name>,kind=host,source=<path>[,target=...,ro=true]` | Pod | Emit `host.bind.<name>` |
-| `<image>` or `<app>=<image>` | App | Open a Stage 2 application block |
-| `--name=<app>` | App | Override Stage 2 application name |
-| `--exec=<cmd>` or `-- <cmd> <args...>` | App | Emit `ExecStart=` reset + `ExecStart=<cmd>` |
-| `--mount=volume=<name>,target=<dst>[,ro=true]` | App | Add `BindPaths=` or `BindReadOnlyPaths=` |
-| `--bind=<src>:<dst>`, `--bind-ro=<src>:<dst>` | App | Add raw `BindPaths=` or `BindReadOnlyPaths=` |
-| `--after=<app>`, `--before=<app>`, `--requires=<app>` | App | Add `[Unit]` ordering/dependency directive |
-| `--memory=`, `--cpu=`, `--tasks=`, `--user=`, `--group=`, `--working-dir=` | App | Add corresponding `[Service]` directive |
-| `--app-caps=<cap1,cap2>` | App | Add `CapabilityBoundingSet=` |
-| `--env=<KEY=VAL>` | App | Add escaped `Environment=` |
-| `--directive=<Key=Value>` | App | Route any native `[Unit]` or `[Service]` directive |
-| `---` | Delimiter | Close the current application block |
-
-## Persistent systemd unit format
-
-Every `pod.app.<app>` credential uses line 1 for the image name and lines 2 onward (separated by `\n` escapes in unit files) as verbatim `[Unit]` and `[Service]` INI written directly to `20-credential.conf`:
+As of 252 the means of parameterising containers is by overloading SetCredentials. Persistent pods are standard `systemd` unit files named `pod-<name>.service`. Each `pod.app.<app>` credential places the image name on line 1 and `[Unit]` and `[Service]` INI overrides on subsequent lines:
 
 ```ini
 [Unit]
-Description=FRR BGP Routing Pod
+Description=FRR BGP routing pod
 After=network-online.target
 Wants=network-online.target
 
@@ -178,21 +158,98 @@ ExecStart=/usr/lib/systemd/pod-runtime start
 
 [Install]
 WantedBy=multi-user.target
+
 ```
 
-## Day-2 inspection and shell access
+## Pod inspection and management
+
+Running pods register with `systemd-machined` under their unit name (`pod-<name>`) and integrate with `machinectl`, `systemctl`, and `systemd-run`:
 
 ```sh
-# Enter a specific Stage 2 container (or auto-enter on single-app pods via machinectl shell <pod>)
+# List running pods
+machinectl list
+
+# Check pod service status on the host
+sudo systemctl status pod-bgp.service
+
+# Open an interactive shell inside a specific Stage 2 container
 sudo machinectl shell bgpd@pod-bgp
 
-# Enter Stage 1 supervisor bash directly
+# Open an interactive shell on a single-application pod
+sudo machinectl shell pod-ping
+
+# Open an interactive shell inside the Stage 1 supervisor
 sudo machinectl shell stage1@pod-bgp
 
-# Run a non-interactive command inside a running Stage 2 container
+# Execute a non-interactive command inside a running Stage 2 container
 sudo systemd-run -M pod-bgp -q --collect --pipe --wait \
   pod-exec bgpd vtysh -c "show bgp summary"
 
-# Tail logs for a specific Stage 2 service
-sudo journalctl -M pod-bgp -u bgpd.service -f
+# Stop a running pod
+sudo systemctl stop pod-bgp.service
+
 ```
+
+## Options for pod-runtime execute
+
+`pod-runtime execute` accepts pod-level options and application blocks separated by `---`.
+
+| Flag | Default | Scope | Description |
+| --- | --- | --- | --- |
+| `--net=host` | `host` | Pod | Use the host network namespace |
+| `--net=private`, `-n` | `false` | Pod | Allocate a private network namespace (`-p PrivateNetwork=yes`) |
+| `--net=<id>:<k=v,...>` | none | Pod | Allocate a private network namespace and configure interface `net.if.<id>` |
+| `--dns=<ip1,ip2>` | host `/etc/resolv.conf` | Pod | Set DNS servers via `net.dns` |
+| `--hostname=<name>` | pod `INVOCATION_ID` | Pod | Set Stage 1 hostname via `pod.hostname` |
+| `--stage1=<image>` | auto-resolved `stage1-*` | Pod | Select Stage 1 image via `pod.stage1` |
+| `--caps=<cap1,cap2>` | standard nspawn set | Pod | Set bounding capability set for the pod via `pod.caps` |
+| `--journal=<k=v,...>` | `64M` max, `8M` file | Pod | Configure Stage 1 journal limits (`RuntimeMaxUse`, `RuntimeMaxFileSize`) via `pod.journal` |
+| `--volume=<name>,kind=empty[,mode=...,uid=...,gid=...]` | `mode=0755,uid=0,gid=0` | Pod | Create an empty shared tmpfs volume at `/vol/<name>` via `vol.<name>` |
+| `--volume=<name>,kind=host,source=<path>[,target=...,ro=true]` | `target=/vol/<name>,ro=false` | Pod | Bind-mount a host directory into the pod via `host.bind.<name>` |
+| `<image>` or `<app>=<image>` | none | App | Start a Stage 2 application block |
+| `--name=<app>` | derived from `<image>` | App | Set or override the Stage 2 application name |
+| `--exec=<cmd>` or `-- <cmd> <args...>` | image `user.pod.unit` | App | Override `ExecStart=` for the application |
+| `--mount=volume=<name>,target=<dst>[,ro=true]` | `ro` from volume | App | Mount a declared pod volume into the application root filesystem |
+| `--bind=<src>:<dst>`, `--bind-ro=<src>:<dst>` | none | App | Add a read-write or read-only bind path to the application |
+| `--after=<app>`, `--before=<app>`, `--requires=<app>` | none | App | Add `[Unit]` ordering or dependency directives between applications |
+| `--memory=`, `--cpu=`, `--tasks=` | none | App | Set `MemoryMax=`, `CPUQuota=`, or `TasksMax=` on the application |
+| `--user=`, `--group=`, `--working-dir=` | image `user.pod.unit` | App | Override `User=`, `Group=`, or `WorkingDirectory=` |
+| `--app-caps=<cap1,cap2>` | pod capability set | App | Set `CapabilityBoundingSet=` for the application |
+| `--env=<KEY=VAL>` | image `user.pod.env` | App | Add an `Environment=` assignment |
+| `--directive=<Key=Value>` | none | App | Append a native `[Unit]` or `[Service]` directive |
+| `---` | none | Delimiter | Close the current application block
+
+ |
+
+## Logging
+
+Each pod runs an inner `systemd-journald` instance configured for volatile storage under `/run/log/journal` (`Storage=volatile`, `RuntimeMaxUse=64M`, `RuntimeMaxFileSize=8M`).
+
+### Accessing logs via journalctl
+
+To read the logs of a running pod, pass the pod's machine name to `journalctl -M`:
+
+```sh
+$ machinectl list
+MACHINE CLASS     SERVICE        OS     VERSION ADDRESSES
+pod-bgp container systemd-nspawn debian 12      -
+
+1 machines listed.
+
+```
+
+Retrieve all logs for the pod or filter by a specific Stage 2 service unit:
+
+```sh
+# All logs in the pod
+sudo journalctl -M pod-bgp
+
+# Logs for a single Stage 2 application
+sudo journalctl -M pod-bgp -u bgpd.service -f
+sudo journalctl -M pod-bgp -u zebra.service -f
+
+```
+
+### Applications writing to /dev/stdout and /dev/stderr
+
+Some OCI images (for example, `nginx` or `httpd`) open `/dev/stdout` or `/dev/stderr` by path, which fails with `ENXIO` when standard output is connected to a `journald` stream socket. During `pod-runtime seal` and `pod-runtime import`, `pod-runtime` detects symlinks or configuration references to `/dev/stdout` and `/dev/stderr` and enables `pod-stdio@%N.service` in `user.pod.unit`, providing a per-application FIFO bridge to `systemd-journald` tagged with `POD_UNIT=<pod>`.
