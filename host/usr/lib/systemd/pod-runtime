@@ -154,6 +154,9 @@ setup_network() {
                 die "net.if.* credential (${cred##*/}) requires PrivateNetwork=yes on the pod service unit"
             fi
         done
+        if [ -f "${CRED_DIR}/net.sysctl" ]; then
+            die "net.sysctl credential requires PrivateNetwork=yes on the pod service unit"
+        fi
         return 0
     fi
 
@@ -213,6 +216,14 @@ setup_network() {
             ip route add default via "$gw" dev "$ifname"
         fi
     done
+
+    if [ -f "${CRED_DIR}/net.sysctl" ]; then
+        while IFS= read -r sc_line || [ -n "$sc_line" ]; do
+            sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [ -n "$sc_line" ] || continue
+            sysctl -q -w "$sc_line"
+        done < "${CRED_DIR}/net.sysctl"
+    fi
 }
 
 # ---- Pod image inspection ----
@@ -922,7 +933,7 @@ validate_app_name() {
 }
 
 cmd_execute() {
-    PLAN_OUT="" SEEN_APPS="" priv_net=0 vol_ro_list=" " vol_dst_map="" journal_ini=""
+    PLAN_OUT="" SEEN_APPS="" priv_net=0 vol_ro_list=" " vol_dst_map="" journal_ini="" sysctl_ini=""
     cur_app="" cur_img="" unit_ini="" svc_ini="" cur_binds="" cur_ro_binds="" cur_has_exec=0
 
     emit_cred() {
@@ -1034,6 +1045,11 @@ cmd_execute() {
                 emit_cred "net.if.${n_id}" "$n_spec"
                 ;;
             --dns=*)      emit_cred "net.dns" "${tok#*=}" ;;
+            --sysctl=*)
+                priv_net=1
+                sc_lines="$(printf '%s' "${tok#*=}" | tr ',' '\n')"
+                sysctl_ini="${sysctl_ini}${sysctl_ini:+${nl}}${sc_lines}"
+                ;;
             --hostname=*) emit_cred "pod.hostname" "${tok#*=}" ;;
             --stage1=*)   emit_cred "pod.stage1" "${tok#*=}" ;;
             --caps=*)     emit_cred "pod.caps" "${tok#*=}" ;;
@@ -1194,6 +1210,9 @@ cmd_execute() {
     done
 
     flush_app
+    if [ -n "$sysctl_ini" ]; then
+        emit_cred "net.sysctl" "$sysctl_ini"
+    fi
     if [ -n "$journal_ini" ]; then
         emit_cred "pod.journal" "[Journal]${nl}${journal_ini}"
     fi
