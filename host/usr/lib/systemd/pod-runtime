@@ -810,20 +810,25 @@ EOF
     fi
 
     mkdir -p "${STAGE1_ROOT}/etc/systemd/journald.conf.d"
-    j_use="64M" j_file="8M"
-    if [ -f "${CRED_DIR}/pod.journal" ]; then
-        old_ifs="$IFS"; set -f; IFS=','
-        for pair in $(read_trim "${CRED_DIR}/pod.journal"); do
-            k="${pair%%=*}"; v="${pair#*=}"
-            case "$k" in
-                RuntimeMaxUse)      if [ -n "$v" ]; then j_use="$v"; fi ;;
-                RuntimeMaxFileSize) if [ -n "$v" ]; then j_file="$v"; fi ;;
-            esac
-        done
-        IFS="$old_ifs"; set +f
-    fi
-    printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=%s\nRuntimeMaxFileSize=%s\n' "$j_use" "$j_file" \
+    printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=64M\nRuntimeMaxFileSize=8M\n' \
         > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/10-pod.conf"
+    if [ -f "${CRED_DIR}/pod.journal" ]; then
+        IFS= read -r j_first < "${CRED_DIR}/pod.journal" || true
+        case "$(printf '%s' "$j_first" | tr -d ' \t\r')" in
+            '[Journal]')
+                tr -d '\r' < "${CRED_DIR}/pod.journal" > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/20-credential.conf"
+                ;;
+            *)
+                {
+                    printf '[Journal]\n'
+                    tr -d '\r' < "${CRED_DIR}/pod.journal"
+                    printf '\n'
+                } > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/20-credential.conf"
+                ;;
+        esac
+    fi
+    printf '[Journal]\nStorage=volatile\n' \
+        > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/90-volatile.conf"
 
     mkdir -p "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
     ln -sfn "${HOST_MACHINE_ID}.${MACHINE_NAME}" "/run/log/journal/${POD_MACHINE_ID}"
@@ -917,7 +922,7 @@ validate_app_name() {
 }
 
 cmd_execute() {
-    PLAN_OUT="" SEEN_APPS="" priv_net=0 vol_ro_list=" " vol_dst_map=""
+    PLAN_OUT="" SEEN_APPS="" priv_net=0 vol_ro_list=" " vol_dst_map="" journal_ini=""
     cur_app="" cur_img="" unit_ini="" svc_ini="" cur_binds="" cur_ro_binds="" cur_has_exec=0
 
     emit_cred() {
@@ -933,21 +938,33 @@ cmd_execute() {
         fi
     }
 
-    append_directive() {
-        require_open_app "$1"
+    append_svc() {
         case "${1%%=*}" in
-            Description|Documentation|After|Before|Wants|Requires|Requisite|BindsTo|PartOf|Upholds|Conflicts|OnFailure|OnSuccess|PropagatesReloadTo|ReloadPropagatedFrom|PropagatesStopTo|StopPropagatedFrom|JoinsNamespaceOf|StartLimitIntervalSec|StartLimitBurst|StartLimitAction|FailureAction|FailureActionExitStatus|SuccessAction|SuccessActionExitStatus|Condition*|Assert*)
-                unit_ini="${unit_ini}${unit_ini:+${nl}}$1"
-                ;;
             ExecStart)
                 if [ "$cur_has_exec" -eq 0 ]; then
                     svc_ini="${svc_ini}${svc_ini:+${nl}}ExecStart="
                     cur_has_exec=1
                 fi
-                svc_ini="${svc_ini}${svc_ini:+${nl}}$1"
+                ;;
+        esac
+        svc_ini="${svc_ini}${svc_ini:+${nl}}$1"
+    }
+
+    append_directive() {
+        require_open_app "$1"
+        d_key="${1%%=*}"
+        case "$d_key" in
+            Unit.*)
+                unit_ini="${unit_ini}${unit_ini:+${nl}}${1#Unit.}"
+                ;;
+            Service.*)
+                append_svc "${1#Service.}"
+                ;;
+            *.*)
+                die "pod-runtime execute: unknown directive section '${d_key%%.*}' in '$1' (use Unit. or Service.)"
                 ;;
             *)
-                svc_ini="${svc_ini}${svc_ini:+${nl}}$1"
+                append_svc "$1"
                 ;;
         esac
     }
@@ -1020,7 +1037,10 @@ cmd_execute() {
             --hostname=*) emit_cred "pod.hostname" "${tok#*=}" ;;
             --stage1=*)   emit_cred "pod.stage1" "${tok#*=}" ;;
             --caps=*)     emit_cred "pod.caps" "${tok#*=}" ;;
-            --journal=*)  emit_cred "pod.journal" "${tok#*=}" ;;
+            --journal=*)
+                j_lines="$(printf '%s' "${tok#*=}" | tr ',' '\n')"
+                journal_ini="${journal_ini}${journal_ini:+${nl}}${j_lines}"
+                ;;
             --volume=*)
                 v_spec="${tok#--volume=}"
                 v_name="${v_spec%%,*}"
@@ -1099,9 +1119,9 @@ cmd_execute() {
                 u_val="${tok#*=}"
                 case "$u_val" in *.service) ;; *) u_val="${u_val}.service" ;; esac
                 case "${tok%%=*}" in
-                    --after)    append_directive "After=${u_val}" ;;
-                    --before)   append_directive "Before=${u_val}" ;;
-                    --requires) append_directive "Requires=${u_val}" ;;
+                    --after)    append_directive "Unit.After=${u_val}" ;;
+                    --before)   append_directive "Unit.Before=${u_val}" ;;
+                    --requires) append_directive "Unit.Requires=${u_val}" ;;
                 esac
                 ;;
             --memory=*)      append_directive "MemoryMax=${tok#*=}" ;;
@@ -1120,8 +1140,8 @@ cmd_execute() {
                 ;;
             --fail-pod)
                 append_directive "Restart=no"
-                append_directive "FailureAction=exit"
-                append_directive "FailureActionExitStatus=1"
+                append_directive "Unit.FailureAction=exit"
+                append_directive "Unit.FailureActionExitStatus=1"
                 ;;
             --exec=*)        append_directive "ExecStart=${tok#*=}" ;;
             --app-caps=*)
@@ -1174,6 +1194,9 @@ cmd_execute() {
     done
 
     flush_app
+    if [ -n "$journal_ini" ]; then
+        emit_cred "pod.journal" "[Journal]${nl}${journal_ini}"
+    fi
     if [ -z "$SEEN_APPS" ]; then
         die "pod-runtime execute: at least one Stage 2 application image is required"
     fi
