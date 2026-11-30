@@ -841,14 +841,22 @@ EOF
     printf '[Journal]\nStorage=volatile\n' \
         > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/90-volatile.conf"
 
-    mkdir -p "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
-    ln -sfn "${HOST_MACHINE_ID}.${MACHINE_NAME}" "/run/log/journal/${POD_MACHINE_ID}"
-    mkdir -p "${STAGE1_ROOT}/run/log/journal/${POD_MACHINE_ID}"
-    if [ -d /var/log/journal ]; then
-        rm -rf "/var/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
-        if [ -L "/var/log/journal/${POD_MACHINE_ID}" ]; then
-            rm -f "/var/log/journal/${POD_MACHINE_ID}"
+    if [ -L "/run/log/journal/${POD_MACHINE_ID}" ]; then
+        rm -f "/run/log/journal/${POD_MACHINE_ID}"
+    fi
+    if [ -d "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ] && [ ! -L "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ]; then
+        if [ ! -e "/run/log/journal/${POD_MACHINE_ID}" ]; then
+            mv "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" "/run/log/journal/${POD_MACHINE_ID}"
+        else
+            rm -rf "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
         fi
+    fi
+    mkdir -p "/run/log/journal/${POD_MACHINE_ID}" "${STAGE1_ROOT}/run/log/journal/${POD_MACHINE_ID}"
+    if [ ! -L "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ] || [ "$(readlink "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}")" != "${POD_MACHINE_ID}" ]; then
+        ln -sfn "${POD_MACHINE_ID}" "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
+    fi
+    if [ -d /var/log/journal ]; then
+        rm -rf "/var/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" "/var/log/journal/${POD_MACHINE_ID}"
     fi
 
     POD_CAPS="CAP_NET_RAW,CAP_NET_ADMIN,CAP_NET_BIND_SERVICE,CAP_SYS_ADMIN"
@@ -894,7 +902,7 @@ EOF
         --bind="${RUN_DIR}/vol:/vol" \
         $NSPAWN_APP_BINDS \
         $NSPAWN_HOST_BINDS \
-        "--bind=/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}:/run/log/journal/${POD_MACHINE_ID}"
+        "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}"
 }
 
 # ---- Transient pod CLI generator: execute ----
