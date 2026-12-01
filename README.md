@@ -226,40 +226,30 @@ sudo systemctl stop pod-bgp.service
 
 ## Deterministic clustering with MP-BGP SAFI 133
 
-`pod-runtime` exposes optional cluster-scheduling subcommands (`mesh-bootstrap`, `mesh-speak`, `mesh-bmp`, `mesh-notify`, `mesh-evict`, `mesh-unevict`, and `mesh-health`) that delegate directly to `/usr/lib/systemd/pod-mesh-ctl`. Every node runs a deterministic state-machine solver over shared MP-BGP IPv6 FlowSpec (SAFI 133) state exchanged with FRR `bgpd`, keeping placement consistent across the cluster without an external consensus daemon.
+`pod-runtime` exposes optional cluster-scheduling subcommands (`mesh-bootstrap`, `mesh-speak`, `mesh-bmp`, `mesh-notify`, `mesh-evict`, `mesh-unevict`, `mesh-health`, and `mesh-config`) that delegate directly to `/usr/lib/systemd/pod-mesh-ctl`. Every node runs a deterministic state-machine solver over shared MP-BGP IPv6 FlowSpec (SAFI 133) state exchanged with FRR `bgpd`, keeping placement consistent across the cluster without an external consensus daemon.
 
-### Configuration (`/etc/systemd/pod-mesh.json`)
+### Unit-native configuration (`pod-bgp.service`)
 
-`pod-mesh-ctl` reads cluster settings from `/etc/systemd/pod-mesh.json` (overridable via `POD_MESH_CONFIG`). Both `self_v6` and a non-empty `anchors` list are required:
+By default, `pod-mesh-ctl` reads cluster settings directly from `Environment=` directives on `pod-bgp.service` (or `POD_MESH_BGP_POD`) and its `.service.d/*.conf` drop-ins across `/etc/systemd/system`, `/run/systemd/system`, and `/usr/local/lib/systemd/system`. Both `POD_MESH_SELF_V6` and a comma/whitespace-separated `POD_MESH_ANCHORS` list are required:
 
-```json
-{
-  "self_v6": "2001:db8::1",
-  "anchors": [
-    "2001:db8::1/128",
-    "2001:db8::2/128",
-    "2001:db8::3/128"
-  ],
-  "reserve_mem_mb": 1024,
-  "reserve_cpu_pct": 50,
-  "local_asn": 65098,
-  "local_speaker_v6": "fd00::2",
-  "local_speaker_port": 1791,
-  "bmp_listen": "127.0.0.1:1790",
-  "bgp_pod": "pod-bgp",
-  "pre_withdraw_hook": "",
-  "lease_ms": 12000,
-  "fence_stop_ms": 5000,
-  "intent_ms": 1500,
-  "takeover_hold_ms": 26000,
-  "gr_restart_sec": 15,
-  "health_interval_ms": 5000,
-  "health_startup_grace_ms": 45000,
-  "health_fail_threshold": 3
-}
+```ini
+[Service]
+Environment=POD_MESH_SELF_V6=2001:db8::1
+Environment=POD_MESH_ANCHORS=2001:db8::1,2001:db8::2,2001:db8::3
+Environment=POD_MESH_LOCAL_SPEAKER_V6=fd00::2
 ```
 
-Timing keys default to the Lean-verified production profile (`lease_ms=12000`, `fence_stop_ms=5000`, `intent_ms=1500`, `takeover_hold_ms=26000`, `gr_restart_sec=15`, `health_interval_ms=5000`, `health_startup_grace_ms=45000`, `health_fail_threshold=3`). When `pre_withdraw_hook` is non-empty, `mesh-bootstrap` emits an `ExecStopPost=` hook that runs `<pre_withdraw_hook> "%N" --on-stop` before `mesh-notify withdraw %N`.
+Supported optional `Environment=` overrides on `pod-bgp.service`:
+
+* Speaker and daemon wiring: `POD_MESH_LOCAL_ASN` (`65098`), `POD_MESH_LOCAL_SPEAKER_V6` (`fd00::2`), `POD_MESH_LOCAL_SPEAKER_PORT` (`1791`), `POD_MESH_BMP_LISTEN` (`127.0.0.1:1790`), `POD_MESH_BGP_POD` (`pod-bgp`), and global fallback `POD_MESH_PRE_WITHDRAW_HOOK` (empty by default).
+* Explicit reserve overrides: `POD_MESH_RESERVE_MEM_MB` and `POD_MESH_RESERVE_CPU_PCT` (unset by default; when unset, reserves are computed dynamically from static `pod-*.service` units).
+* Timing overrides (defaulting to the Lean-verified production profile): `POD_MESH_LEASE_MS` (`12000`), `POD_MESH_FENCE_STOP_MS` (`5000`), `POD_MESH_INTENT_MS` (`1500`), `POD_MESH_TAKEOVER_HOLD_MS` (`26000`), `POD_MESH_GR_RESTART_SEC` (`15`), `POD_MESH_HEALTH_INTERVAL_MS` (`5000`), `POD_MESH_HEALTH_STARTUP_GRACE_MS` (`45000`), and `POD_MESH_HEALTH_FAIL_THRESHOLD` (`3`).
+
+For external tooling or legacy setups, setting `POD_MESH_CONFIG=/path/to/pod-mesh.json` loads JSON configuration directly (with `/etc/systemd/pod-mesh.json` also supported as a rolling-upgrade fallback when `POD_MESH_SELF_V6` / `POD_MESH_ANCHORS` are not set on `pod-bgp.service`). Run `pod-runtime mesh-config` (or `pod-mesh-ctl config`) to inspect the resolved configuration JSON.
+
+### Dynamic static-pod reserve deduction
+
+When `POD_MESH_RESERVE_MEM_MB` / `POD_MESH_RESERVE_CPU_PCT` are not explicitly pinned, `host_allocatable_resources()` starts from a Stage 0 / base OS floor (`STAGE0_FLOOR_MEM_16M=64` = `1024 MiB`, `STAGE0_FLOOR_CPU_PCT=50` = `50%` CPU) and adds the effective `MemoryMax=` (falling back to `MemoryHigh=`) and `CPUQuota=` of every unmasked `pod-*.service` unit and its `.service.d/*.conf` drop-ins (excluding `pod-mesh-*` units and `infinity` limits). Converting a static pod to `pod-mesh-*` or masking it automatically releases its reserved capacity; `pod-runtime mesh-notify refresh-capacity local` pushes updated `HOST_CAPACITY` (`svc=0`) using announce-before-withdraw without dropping quorum.
 
 ### Ephemeral runtime units and sockets
 
@@ -270,7 +260,7 @@ Timing keys default to the Lean-verified production profile (`lease_ms=12000`, `
 * `mesh-ready@.target`: cluster-wide Stage 2 readiness indicator active while quorum holds and `state=2` (`READY`) is advertised without `state=3` (`STOPPED`).
 * `mesh-health@.service`: per-pod Stage 2 readiness/liveness probe (`pod-runtime mesh-health %i`) gating `ready` (`state=2`) on `POD_MESH_HEALTH_CMD` and triggering `mesh-evict` after `health_fail_threshold` consecutive failures or `health_startup_grace_ms` expiry.
 * `mesh-stepdown@.service`: oneshot failure handler (`pod-runtime mesh-evict %i`) wired via `OnFailure=` so start-limit or runtime failures withdraw `ELIGIBLE` and publish `VETOED`.
-* `pod-mesh-.service.d/10-mesh.conf`: drop-in (`BindsTo=mesh-elect@%N.target`, `After=mesh-elect@%N.target`, `Wants=mesh-health@%N.service`, `OnFailure=mesh-stepdown@%N.service`) emitting `announce` (`OWNED_RUNNING=6`) on start and `unready`, optional `pre_withdraw_hook`, and `withdraw` on stop.
+* `pod-mesh-.service.d/10-mesh.conf`: drop-in (`BindsTo=mesh-elect@%N.target`, `After=mesh-elect@%N.target`, `Wants=mesh-health@%N.service`, `OnFailure=mesh-stepdown@%N.service`) emitting `announce` (`OWNED_RUNNING=6`) on start and `unready`, an `ExecStopPost=` hook that runs per-pod `POD_MESH_PRE_WITHDRAW_HOOK` (falling back to global `pre_withdraw_hook` if configured) with `"%N" --on-stop`, and `withdraw` on stop.
 * `mesh-bmp.socket` and `mesh-bmp.service`: persistent `Accept=no` BMP consumer and monotonic-lease reconciler on `bmp_listen` (default `127.0.0.1:1790`), filtering `KEEPALIVE`s via zero-copy `memoryview`, coalescing bursts within `350 ms`, and waking on exact timer deadlines even if `bgpd` is temporarily disconnected.
 * `mesh-node.socket` and `mesh-node@.service`: socket-activated local SAFI 133 BGP speaker on `[<local_speaker_v6>]:<local_speaker_port>` (default `[fd00::2]:1791`, `FreeBind=yes`, `Accept=yes`, ASN `65098`), negotiating RFC 4724 Graceful Restart (Capability 64) and sending an SAFI 133 End-of-RIB (`MP_UNREACH_NLRI`) after replaying `/run/systemd-pod-mesh/` markers (`drained`, `stopped/`, `vetoed/`, `ready/`, `claiming/`), local `ELIGIBLE`/`VETOED` pod states, and active `pod-mesh-*.service` ownership.
 
@@ -279,6 +269,7 @@ Timing keys default to the Lean-verified production profile (`lease_ms=12000`, `
 Mesh-scheduled pod units are named `pod-mesh-<name>.service` and installed in `/usr/local/lib/systemd/system/` so `systemctl mask --runtime` overrides them cleanly. Each unit defines:
 
 * `Environment=POD_MESH_V6=<ipv6>` (used as the FlowSpec destination prefix for that pod).
+* Optional per-pod `Environment=POD_MESH_PRE_WITHDRAW_HOOK=<executable>` (for example, pre-withdraw state replication on stateful pods, omitted on stateless pods).
 * Optional Stage 2 health probe environment overrides: `POD_MESH_HEALTH_CMD`, `POD_MESH_HEALTH_INTERVAL_MS`, `POD_MESH_HEALTH_STARTUP_GRACE_MS`, and `POD_MESH_HEALTH_FAIL_THRESHOLD`.
 * Host-level `MemoryMax=`, `CPUQuota=`, and `CPUWeight=` directives parsed by the solver.
 * Optional `BindsTo=pod-mesh-<other>.service` (atomic co-location bundles whose memory/CPU are summed before placement) and `Conflicts=pod-mesh-<other>.service` (symmetrised anti-affinity across bundles).
@@ -288,7 +279,7 @@ Mesh-scheduled pod units are named `pod-mesh-<name>.service` and installed in `/
 
 Every node encodes cluster state into IPv6 FlowSpec NLRIs keyed by destination prefix, source host prefix, `svc`, and `state`:
 
-* `svc=0`, `state=2`: host allocatable memory (in `16 MiB` blocks) and CPU percentage computed from `/proc/meminfo` and CPU count minus `reserve_mem_mb` and `reserve_cpu_pct`.
+* `svc=0`, `state=2`: host allocatable memory (in `16 MiB` blocks) and CPU percentage computed from `/proc/meminfo` and CPU count minus explicit or dynamically derived static-pod reserves.
 * `svc=1`, `state=1` (`ELIGIBLE`): positive eligibility advertised by hosts where the pod unit is installed, unmasked, and non-failed.
 * `svc=1`, `state=2` (`READY`): Stage 2 dataplane readiness advertised by the owner while `mesh-health` passes.
 * `svc=1`, `state=3` (`STOPPED`): administrative cluster-wide stop preventing election and dropping readiness everywhere.
@@ -304,6 +295,9 @@ Unplaced atomic bundles (sorted by descending `CPUWeight`, then bundle ID) pick 
 # Bootstrap ephemeral /run/systemd/system/ mesh units, loopback route, and sockets
 sudo /usr/lib/systemd/pod-runtime mesh-bootstrap
 
+# Print resolved mesh configuration JSON (from pod-bgp.service or POD_MESH_CONFIG)
+sudo /usr/lib/systemd/pod-runtime mesh-config
+
 # Veto, runtime-mask, and stop a mesh pod on the local host so another node elects it
 sudo /usr/lib/systemd/pod-runtime mesh-evict pod-mesh-a0
 
@@ -313,6 +307,9 @@ sudo /usr/lib/systemd/pod-runtime mesh-unevict pod-mesh-a0
 # Stop or start a mesh pod across the entire cluster (pass explicit IPv6 before unit rollout)
 sudo /usr/lib/systemd/pod-runtime mesh-notify stop-cluster pod-mesh-a0 [ipv6]
 sudo /usr/lib/systemd/pod-runtime mesh-notify start-cluster pod-mesh-a0 [ipv6]
+
+# Recompute static-pod reserves and refresh HOST_CAPACITY announce-before-withdraw
+sudo /usr/lib/systemd/pod-runtime mesh-notify refresh-capacity local
 
 # Drain or undrain the local host by withdrawing or restoring its svc=0 capacity record
 sudo /usr/lib/systemd/pod-runtime mesh-notify drain-node local

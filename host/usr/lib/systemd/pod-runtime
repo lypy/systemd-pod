@@ -29,6 +29,7 @@ Subcommands:
   mesh-evict <unit>                 Veto, runtime-mask, and stop mesh pod
   mesh-unevict <unit>               Runtime-unmask and clear veto for mesh pod
   mesh-health <unit>                Run Stage 2 readiness/liveness probe for mesh pod
+  mesh-config                       Print resolved mesh configuration as JSON
 EOF
     exit 1
 }
@@ -1656,6 +1657,9 @@ case "$cmd" in
         ;;
     mesh-health)
         exec /usr/lib/systemd/pod-mesh-ctl health "$@"
+        ;;
+    mesh-config)
+        exec /usr/lib/systemd/pod-mesh-ctl config "$@"
         ;;
     *)
         usage

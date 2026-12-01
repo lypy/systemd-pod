@@ -35,6 +35,9 @@ UNIT_DIRS = [
 ]
 
 LOCAL_ASN: Final[int] = 65098
+STAGE0_FLOOR_MEM_16M: Final[int] = 64
+STAGE0_FLOOR_CPU_PCT: Final[int] = 50
+DEFAULT_BGP_POD: Final[str] = "pod-bgp"
 BGP_MARKER: Final[bytes] = b"\xff" * 16
 BGP_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("!16sHB")
 BMP_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("!BIB")
@@ -313,13 +316,89 @@ def parse_cpu_quota_pct(val: str, default_pct: int = 50) -> int:
     return default_pct
 
 
-def _mesh_config_path() -> Path:
-    env_path = os.environ.get("POD_MESH_CONFIG", "").strip()
-    return Path(env_path) if env_path else MESH_JSON_PATH
+def _collect_unit_files(unit_prefix: str) -> list[Path] | None:
+    uname = f"{unit_prefix}.service" if not unit_prefix.endswith(".service") else unit_prefix
+    primary: Path | None = None
+    for d in UNIT_DIRS:
+        p = d / uname
+        if p.exists() or p.is_symlink():
+            if p.is_symlink() and os.path.realpath(p) == "/dev/null":
+                return None
+            if not p.is_file():
+                return None
+            primary = p
+            break
+    if primary is None:
+        return None
+    dropins_by_name: dict[str, Path] = {}
+    for d in reversed(UNIT_DIRS):
+        dd = d / f"{uname}.d"
+        if dd.is_dir():
+            for conf in dd.glob("*.conf"):
+                if conf.is_symlink() and os.path.realpath(conf) == "/dev/null":
+                    dropins_by_name.pop(conf.name, None)
+                elif conf.is_file():
+                    dropins_by_name[conf.name] = conf
+    drop_ins = [dropins_by_name[name] for name in sorted(dropins_by_name)]
+    return [primary, *drop_ins]
 
 
-def load_mesh_config() -> dict[str, Any]:
-    cfg_path = _mesh_config_path()
+def _parse_unit_env_and_limits(unit_prefix: str) -> tuple[dict[str, str], str, str] | None:
+    files = _collect_unit_files(unit_prefix)
+    if files is None:
+        return None
+    env: dict[str, str] = {}
+    mem_max = ""
+    mem_high = ""
+    cpu_str = ""
+    for cfg_file in files:
+        for raw_line in cfg_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if line.startswith("Environment="):
+                rhs = line.split("=", 1)[1].strip()
+                if not rhs:
+                    env.clear()
+                    continue
+                for tok in _parse_env_tokens(rhs):
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        env[k] = v
+            elif line.startswith("MemoryMax="):
+                mem_max = line.split("=", 1)[1].strip()
+            elif line.startswith("MemoryHigh="):
+                mem_high = line.split("=", 1)[1].strip()
+            elif line.startswith("CPUQuota="):
+                cpu_str = line.split("=", 1)[1].strip()
+    mem_str = mem_max or mem_high
+    return env, mem_str, cpu_str
+
+
+def static_pods_reserved_resources() -> tuple[int, int]:
+    reserved_mem_16m = STAGE0_FLOOR_MEM_16M
+    reserved_cpu_pct = STAGE0_FLOOR_CPU_PCT
+    unit_names: set[str] = set()
+    for d in UNIT_DIRS:
+        if not d.is_dir():
+            continue
+        for p in d.glob("pod-*.service"):
+            if p.is_dir() or p.name.startswith("pod-mesh-") or "@" in p.name:
+                continue
+            unit_names.add(p.name)
+    for uname in sorted(unit_names):
+        parsed = _parse_unit_env_and_limits(uname)
+        if parsed is None:
+            continue
+        _env, mem_str, cpu_str = parsed
+        if mem_str and mem_str not in ("infinity", "18446744073709551615", "[not set]"):
+            reserved_mem_16m += parse_byte_size_16m(mem_str, default_bytes=0)
+        if cpu_str and cpu_str not in ("infinity", "18446744073709551615", "[not set]"):
+            reserved_cpu_pct += parse_cpu_quota_pct(cpu_str, default_pct=0)
+    return reserved_mem_16m, reserved_cpu_pct
+
+
+def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
     if not cfg_path.is_file():
         raise SystemExit(f"Mesh config file not found: {cfg_path}")
     try:
@@ -355,7 +434,7 @@ def load_mesh_config() -> dict[str, Any]:
         "local_speaker_v6": speaker_v6,
         "local_speaker_port": int(raw.get("local_speaker_port", 1791)),
         "bmp_listen": str(raw.get("bmp_listen") or "127.0.0.1:1790").strip(),
-        "bgp_pod": str(raw.get("bgp_pod") or "pod-bgp").strip(),
+        "bgp_pod": str(raw.get("bgp_pod") or DEFAULT_BGP_POD).strip(),
         "pre_withdraw_hook": str(raw.get("pre_withdraw_hook") or "").strip(),
         "lease_ms": int(raw.get("lease_ms", 12_000)),
         "fence_stop_ms": int(raw.get("fence_stop_ms", 5_000)),
@@ -366,6 +445,75 @@ def load_mesh_config() -> dict[str, Any]:
         "health_startup_grace_ms": int(raw.get("health_startup_grace_ms", 45_000)),
         "health_fail_threshold": int(raw.get("health_fail_threshold", 3)),
     }
+
+
+def _env_int(env: dict[str, str], key: str, default: int) -> int:
+    raw = env.get(key, "").strip()
+    return int(raw) if raw else default
+
+
+def load_mesh_config() -> dict[str, Any]:
+    env_path = os.environ.get("POD_MESH_CONFIG", "").strip()
+    if env_path:
+        return _load_mesh_config_json(Path(env_path))
+
+    bgp_unit = os.environ.get("POD_MESH_BGP_POD", DEFAULT_BGP_POD).strip() or DEFAULT_BGP_POD
+    parsed = _parse_unit_env_and_limits(bgp_unit)
+    unit_env = parsed[0] if parsed is not None else {}
+
+    raw_self = unit_env.get("POD_MESH_SELF_V6", "").strip()
+    raw_anchors = unit_env.get("POD_MESH_ANCHORS", "").strip()
+    if raw_self and raw_anchors:
+        try:
+            self_v6 = canon_ipv6(raw_self.split("/")[0])
+        except (AddressValueError, ValueError) as exc:
+            raise SystemExit(f"Invalid 'POD_MESH_SELF_V6' in {bgp_unit}: {exc}") from exc
+        anchors: list[str] = []
+        for tok in re.split(r"[,\s]+", raw_anchors):
+            t = tok.strip()
+            if not t:
+                continue
+            try:
+                anchors.append(canon_ipv6(t.split("/")[0]))
+            except (AddressValueError, ValueError) as exc:
+                raise SystemExit(f"Invalid anchor '{t}' in {bgp_unit} POD_MESH_ANCHORS: {exc}") from exc
+        if not anchors:
+            raise SystemExit(f"Incomplete mesh config in {bgp_unit}: missing non-empty 'POD_MESH_ANCHORS'")
+        speaker_v6_raw = unit_env.get("POD_MESH_LOCAL_SPEAKER_V6", "").strip() or "fd00::2"
+        try:
+            speaker_v6 = canon_ipv6(speaker_v6_raw)
+        except (AddressValueError, ValueError) as exc:
+            raise SystemExit(f"Invalid 'POD_MESH_LOCAL_SPEAKER_V6' in {bgp_unit}: {exc}") from exc
+        raw_res_mem = unit_env.get("POD_MESH_RESERVE_MEM_MB", "").strip()
+        raw_res_cpu = unit_env.get("POD_MESH_RESERVE_CPU_PCT", "").strip()
+        return {
+            "self_v6": self_v6,
+            "anchors": anchors,
+            "reserve_mem_mb": int(raw_res_mem) if raw_res_mem else None,
+            "reserve_cpu_pct": int(raw_res_cpu) if raw_res_cpu else None,
+            "local_asn": _env_int(unit_env, "POD_MESH_LOCAL_ASN", LOCAL_ASN),
+            "local_speaker_v6": speaker_v6,
+            "local_speaker_port": _env_int(unit_env, "POD_MESH_LOCAL_SPEAKER_PORT", 1791),
+            "bmp_listen": unit_env.get("POD_MESH_BMP_LISTEN", "").strip() or "127.0.0.1:1790",
+            "bgp_pod": unit_env.get("POD_MESH_BGP_POD", "").strip() or bgp_unit,
+            "pre_withdraw_hook": unit_env.get("POD_MESH_PRE_WITHDRAW_HOOK", "").strip(),
+            "lease_ms": _env_int(unit_env, "POD_MESH_LEASE_MS", 12_000),
+            "fence_stop_ms": _env_int(unit_env, "POD_MESH_FENCE_STOP_MS", 5_000),
+            "intent_ms": _env_int(unit_env, "POD_MESH_INTENT_MS", 1_500),
+            "takeover_hold_ms": _env_int(unit_env, "POD_MESH_TAKEOVER_HOLD_MS", 26_000),
+            "gr_restart_sec": _env_int(unit_env, "POD_MESH_GR_RESTART_SEC", 15),
+            "health_interval_ms": _env_int(unit_env, "POD_MESH_HEALTH_INTERVAL_MS", 5_000),
+            "health_startup_grace_ms": _env_int(unit_env, "POD_MESH_HEALTH_STARTUP_GRACE_MS", 45_000),
+            "health_fail_threshold": _env_int(unit_env, "POD_MESH_HEALTH_FAIL_THRESHOLD", 3),
+        }
+
+    if MESH_JSON_PATH.is_file():
+        return _load_mesh_config_json(MESH_JSON_PATH)
+
+    raise SystemExit(
+        "Mesh configuration not found: set POD_MESH_SELF_V6 and POD_MESH_ANCHORS "
+        "on pod-bgp.service or provide POD_MESH_CONFIG"
+    )
 
 
 def timing_from_config(cfg: dict[str, Any]) -> TimingConfig:
@@ -389,10 +537,24 @@ def host_allocatable_resources(cfg: dict[str, Any]) -> tuple[int, int]:
                 mem_total_kb = int(line.split()[1])
                 break
     mem_total_mb = mem_total_kb // 1024
-    res_mem_mb = int(cfg.get("reserve_mem_mb", 1024))
-    avail_mem_16m = max(1, (mem_total_mb - res_mem_mb) // 16)
     total_cpu_pct = (os.cpu_count() or 1) * 100
-    res_cpu_pct = int(cfg.get("reserve_cpu_pct", 50))
+    if cfg.get("reserve_mem_mb") is not None and cfg.get("reserve_cpu_pct") is not None:
+        res_mem_mb = int(cfg["reserve_mem_mb"])
+        res_cpu_pct = int(cfg["reserve_cpu_pct"])
+        avail_mem_16m = max(1, (mem_total_mb - res_mem_mb) // 16)
+        avail_cpu_pct = max(10, total_cpu_pct - res_cpu_pct)
+        return avail_mem_16m, avail_cpu_pct
+
+    dyn_mem_16m, dyn_cpu_pct = static_pods_reserved_resources()
+    if cfg.get("reserve_mem_mb") is not None:
+        res_mem_mb = int(cfg["reserve_mem_mb"])
+        avail_mem_16m = max(1, (mem_total_mb - res_mem_mb) // 16)
+    else:
+        avail_mem_16m = max(1, (mem_total_mb - dyn_mem_16m * 16) // 16)
+    if cfg.get("reserve_cpu_pct") is not None:
+        res_cpu_pct = int(cfg["reserve_cpu_pct"])
+    else:
+        res_cpu_pct = dyn_cpu_pct
     avail_cpu_pct = max(10, total_cpu_pct - res_cpu_pct)
     return avail_mem_16m, avail_cpu_pct
 
@@ -795,6 +957,25 @@ def build_notify_packet(
             )
         case _:
             return None
+
+
+def build_refresh_capacity_packet(
+    old_mem_16m: int,
+    old_cpu_pct: int,
+    new_mem_16m: int,
+    new_cpu_pct: int,
+    src_v6: IPv6Address,
+    local_asn: int = LOCAL_ASN,
+) -> bytes | None:
+    if (new_mem_16m, new_cpu_pct) == (old_mem_16m, old_cpu_pct):
+        return None
+    return build_safi133_update(
+        False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+        PodWireState.READY, new_mem_16m, new_cpu_pct, local_asn=local_asn,
+    ) + build_safi133_update(
+        True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+        PodWireState.READY, old_mem_16m, old_cpu_pct, local_asn=local_asn,
+    )
 
 
 def write_all(fd: int, data: bytes) -> bool:
@@ -1207,11 +1388,20 @@ def cmd_bootstrap() -> None:
         except OSError:
             pass
 
-    hook_line = ""
     if pre_withdraw_hook:
-        hook_q = shlex.quote(pre_withdraw_hook)
-        inner_cmd = f'[ -x {hook_q} ] && {hook_q} "%N" --on-stop || true'
-        hook_line = f"ExecStopPost=-/bin/sh -c {shlex.quote(inner_cmd)}\n"
+        safe_hook = pre_withdraw_hook.replace("'", "'\\''").replace("$", "$$")
+        hook_line = (
+            "ExecStopPost=-/bin/sh -c "
+            f"'h=\"$${{POD_MESH_PRE_WITHDRAW_HOOK:-{safe_hook}}}\"; "
+            "[ -n \"$$h\" ] && [ -x \"$$h\" ] && \"$$h\" \"$$1\" --on-stop || true' _ %N\n"
+        )
+    else:
+        hook_line = (
+            "ExecStopPost=-/bin/sh -c "
+            "'[ -n \"$${POD_MESH_PRE_WITHDRAW_HOOK:-}\" ] && "
+            "[ -x \"$$POD_MESH_PRE_WITHDRAW_HOOK\" ] && "
+            "\"$$POD_MESH_PRE_WITHDRAW_HOOK\" \"$$1\" --on-stop || true' _ %N\n"
+        )
 
     (RUN_UNITS_DIR / "pod-mesh-.service.d").mkdir(parents=True, exist_ok=True)
     units: dict[Path, str] = {
@@ -1661,7 +1851,23 @@ def cmd_speak() -> None:
                             msg, _ = dgram.recvfrom(1024)
                             tokens = msg.decode("utf-8", errors="ignore").strip().split()
                             match tokens:
+                                case ["refresh-capacity", *_]:
+                                    new_mem, new_cpu = host_allocatable_resources(load_mesh_config())
+                                    if not (STATE_DIR / "drained").exists():
+                                        pkt = build_refresh_capacity_packet(
+                                            mem_16m,
+                                            cpu_pct,
+                                            new_mem,
+                                            new_cpu,
+                                            src_v6,
+                                            local_asn=local_asn,
+                                        )
+                                        if pkt is not None and not write_all(1, pkt):
+                                            return
+                                    mem_16m, cpu_pct = new_mem, new_cpu
                                 case [act, p_pref, *rest]:
+                                    if act == "undrain-node":
+                                        mem_16m, cpu_pct = host_allocatable_resources(load_mesh_config())
                                     target_v6: IPv6Address | None = None
                                     if rest:
                                         try:
@@ -2013,9 +2219,14 @@ def cmd_bmp() -> None:
                 conn.close()
 
 
+def cmd_config() -> None:
+    cfg = load_mesh_config()
+    print(json.dumps(cfg, indent=2))
+
+
 def main() -> None:
     if len(sys.argv) < 2:
-        sys.exit("Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict|health>")
+        sys.exit("Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict|health|config>")
     match sys.argv[1:]:
         case ["bootstrap"]:
             cmd_bootstrap()
@@ -2033,6 +2244,8 @@ def main() -> None:
             cmd_unevict(target)
         case ["health", target]:
             cmd_health(target)
+        case ["config"]:
+            cmd_config()
         case _:
             sys.exit(f"Unknown or incomplete subcommand: {sys.argv[1:]}")
 
