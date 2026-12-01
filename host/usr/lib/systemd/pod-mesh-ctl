@@ -1077,16 +1077,20 @@ def parse_frr_vtysh_stream(raw_out: str) -> tuple[dict[str, Any], list[FlowSpecR
     return unicast_routes, list(rules_by_key.values())
 
 
-def compute_reconcile_plan(
-    self_v6: IPv6Address,
-    anchors: list[IPv6Address],
+def _index_mesh_rib(
     rules: list[FlowSpecRule],
     pods: list[PodSpec],
-    state: ReconcilerState,
-    now_ms: int,
-    timing: TimingConfig,
-    local_drained: bool = False,
-) -> ReconcilePlan:
+) -> tuple[
+    set[IPv6Address],
+    dict[IPv6Address, HostState],
+    set[IPv6Address],
+    dict[str, set[IPv6Address]],
+    dict[str, set[IPv6Address]],
+    dict[str, set[IPv6Address]],
+    dict[str, set[IPv6Address]],
+    dict[str, set[IPv6Address]],
+    dict[str, bool],
+]:
     drained_nodes: set[IPv6Address] = {
         r.src
         for r in rules
@@ -1110,6 +1114,73 @@ def compute_reconcile_plan(
             )
 
     live_hosts = set(nodes.keys()) | drained_nodes
+    by_v6: dict[IPv6Address, list[PodSpec]] = {}
+    for p in pods:
+        by_v6.setdefault(p.v6, []).append(p)
+
+    eligible_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    veto_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    intent_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    owned_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    ready_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    stopped_pods: dict[str, bool] = {p.name: False for p in pods}
+
+    for r in rules:
+        if r.svc != ServiceKind.POD_RECORD or r.src not in live_hosts:
+            continue
+        matched_pods = by_v6.get(r.dst)
+        if not matched_pods:
+            continue
+        for p in matched_pods:
+            match r.state:
+                case PodWireState.ELIGIBLE:
+                    eligible_srcs[p.name].add(r.src)
+                case PodWireState.VETOED:
+                    veto_srcs[p.name].add(r.src)
+                case PodWireState.CLAIM_INTENT:
+                    intent_srcs[p.name].add(r.src)
+                case PodWireState.OWNED_RUNNING:
+                    owned_srcs[p.name].add(r.src)
+                case PodWireState.READY:
+                    ready_srcs[p.name].add(r.src)
+                    owned_srcs[p.name].add(r.src)
+                case PodWireState.STOPPED:
+                    stopped_pods[p.name] = True
+
+    return (
+        drained_nodes,
+        nodes,
+        live_hosts,
+        eligible_srcs,
+        veto_srcs,
+        intent_srcs,
+        owned_srcs,
+        ready_srcs,
+        stopped_pods,
+    )
+
+
+def compute_reconcile_plan(
+    self_v6: IPv6Address,
+    anchors: list[IPv6Address],
+    rules: list[FlowSpecRule],
+    pods: list[PodSpec],
+    state: ReconcilerState,
+    now_ms: int,
+    timing: TimingConfig,
+    local_drained: bool = False,
+) -> ReconcilePlan:
+    (
+        drained_nodes,
+        nodes,
+        live_hosts,
+        eligible_srcs,
+        veto_srcs,
+        intent_srcs,
+        owned_srcs,
+        ready_srcs,
+        stopped_pods,
+    ) = _index_mesh_rib(rules, pods)
     live_anchors = sum(1 for a in anchors if a in live_hosts)
     raw_quorum = (self_v6 in live_hosts) and (2 * live_anchors > len(anchors))
 
@@ -1159,40 +1230,6 @@ def compute_reconcile_plan(
             fence_units=[p.name for p in pods],
             next_wakeup_ms=10_000,
         )
-
-    # Index per-pod FlowSpec state from live nodes
-    by_v6: dict[IPv6Address, list[PodSpec]] = {}
-    for p in pods:
-        by_v6.setdefault(p.v6, []).append(p)
-
-    eligible_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    veto_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    intent_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    owned_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    ready_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    stopped_pods: dict[str, bool] = {p.name: False for p in pods}
-
-    for r in rules:
-        if r.svc != ServiceKind.POD_RECORD or r.src not in live_hosts:
-            continue
-        matched_pods = by_v6.get(r.dst)
-        if not matched_pods:
-            continue
-        for p in matched_pods:
-            match r.state:
-                case PodWireState.ELIGIBLE:
-                    eligible_srcs[p.name].add(r.src)
-                case PodWireState.VETOED:
-                    veto_srcs[p.name].add(r.src)
-                case PodWireState.CLAIM_INTENT:
-                    intent_srcs[p.name].add(r.src)
-                case PodWireState.OWNED_RUNNING:
-                    owned_srcs[p.name].add(r.src)
-                case PodWireState.READY:
-                    ready_srcs[p.name].add(r.src)
-                    owned_srcs[p.name].add(r.src)
-                case PodWireState.STOPPED:
-                    stopped_pods[p.name] = True
 
     notify_actions = []
     next_wakeup_ms = min(3_000, max(500, timing.lease_ms // 4))
@@ -1366,6 +1403,211 @@ def compute_reconcile_plan(
         fence_units=[],
         next_wakeup_ms=next_wakeup_ms,
     )
+
+def marshal_cluster_status(
+    self_v6: IPv6Address,
+    anchors: list[IPv6Address],
+    rules: list[FlowSpecRule],
+    pods: list[PodSpec],
+    state: ReconcilerState,
+    now_ms: int,
+    timing: TimingConfig,
+) -> dict[str, Any]:
+    (
+        drained_nodes,
+        nodes,
+        live_hosts,
+        eligible_srcs,
+        veto_srcs,
+        intent_srcs,
+        owned_srcs,
+        ready_srcs,
+        stopped_pods,
+    ) = _index_mesh_rib(rules, pods)
+
+    anchor_set = set(anchors)
+    live_anchors = sum(1 for a in anchors if a in live_hosts)
+    has_quorum = (self_v6 in live_hosts) and (2 * live_anchors > len(anchors))
+
+    bundles = build_pod_bundles(pods)
+    bundle_owners: dict[str, IPv6Address] = {}
+    bundle_phase: dict[str, str] = {}
+    bundle_owner_str: dict[str, str] = {}
+
+    # Pass 1 & 1b: Existing active owners and ungraceful vs graceful release tracking
+    for b in bundles:
+        is_stopped = any(stopped_pods[m.name] for m in b.members)
+        active_owners = sorted({h for m in b.members for h in owned_srcs[m.name]}, key=int)
+        if active_owners:
+            winner = active_owners[0]
+            bundle_owners[b.bundle_id] = winner
+            if winner in nodes:
+                nodes[winner].deduct(b.total_mem_16m, b.total_cpu_pct)
+            winner_vetoed = (
+                winner in drained_nodes
+                or any(winner in veto_srcs[m.name] for m in b.members)
+                or (winner == self_v6 and any(m.masked or m.failed for m in b.members))
+            )
+            bundle_owner_str[b.bundle_id] = str(winner)
+            if not has_quorum:
+                bundle_phase[b.bundle_id] = "no-quorum"
+            elif is_stopped:
+                bundle_phase[b.bundle_id] = "stopped"
+            elif winner_vetoed:
+                bundle_phase[b.bundle_id] = "draining"
+            else:
+                bundle_phase[b.bundle_id] = "active"
+        else:
+            if not has_quorum:
+                bundle_owner_str[b.bundle_id] = "-"
+                bundle_phase[b.bundle_id] = "no-quorum"
+                continue
+            if is_stopped:
+                bundle_owner_str[b.bundle_id] = "-"
+                bundle_phase[b.bundle_id] = "stopped"
+                continue
+            prev = state.observed_owners.get(b.bundle_id)
+            lost_at = state.ungraceful_lost_ms.get(b.bundle_id)
+            graceful_release = prev is not None and (
+                prev in drained_nodes or any(prev in veto_srcs[m.name] for m in b.members)
+            )
+            if not graceful_release:
+                is_held = False
+                if lost_at is not None:
+                    if lost_at > now_ms or (now_ms - lost_at) < timing.takeover_hold_ms:
+                        is_held = True
+                elif prev is not None and prev not in live_hosts:
+                    is_held = True
+                if is_held:
+                    bundle_owner_str[b.bundle_id] = "-"
+                    bundle_phase[b.bundle_id] = "hold-down"
+
+    # Pass 2: Deterministic placement & two-phase CLAIM_INTENT barrier (only when quorum holds)
+    if has_quorum:
+        for b in bundles:
+            if b.bundle_id in bundle_owners or b.bundle_id in bundle_phase:
+                continue
+            root = b.members[0]
+            eligible_hosts = set(nodes.keys())
+            for m in b.members:
+                eligible_hosts &= eligible_srcs[m.name] - veto_srcs[m.name]
+                if m.masked or m.failed:
+                    eligible_hosts.discard(self_v6)
+
+            forbidden_hosts = {bundle_owners[cid] for cid in b.conflicts if cid in bundle_owners}
+            allowed_hosts = eligible_hosts - forbidden_hosts
+
+            valid_claimants = [
+                h
+                for h in intent_srcs[root.name]
+                if h in allowed_hosts
+                and nodes[h].rem_mem >= b.total_mem_16m
+                and nodes[h].rem_cpu >= b.total_cpu_pct
+            ]
+            if valid_claimants:
+                claim_winner = min(valid_claimants, key=int)
+                nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
+                bundle_owners[b.bundle_id] = claim_winner
+                bundle_owner_str[b.bundle_id] = str(claim_winner)
+                bundle_phase[b.bundle_id] = "claiming"
+            else:
+                candidates = [
+                    nodes[h]
+                    for h in allowed_hosts
+                    if nodes[h].rem_mem >= b.total_mem_16m and nodes[h].rem_cpu >= b.total_cpu_pct
+                ]
+                winner_st = min(candidates, default=None)
+                if winner_st is not None:
+                    winner_st.deduct(b.total_mem_16m, b.total_cpu_pct)
+                    bundle_owners[b.bundle_id] = winner_st.addr
+                    bundle_owner_str[b.bundle_id] = str(winner_st.addr)
+                    bundle_phase[b.bundle_id] = "claiming"
+                else:
+                    bundle_owner_str[b.bundle_id] = "-"
+                    bundle_phase[b.bundle_id] = "unschedulable"
+
+    bundle_failover_next: dict[str, str] = {}
+    for b in bundles:
+        phase = bundle_phase.get(b.bundle_id, "unschedulable")
+        if phase in ("stopped", "unschedulable", "no-quorum"):
+            bundle_failover_next[b.bundle_id] = "-"
+            continue
+        eligible_hosts = set(nodes.keys())
+        for m in b.members:
+            eligible_hosts &= eligible_srcs[m.name] - veto_srcs[m.name]
+            if m.masked or m.failed:
+                eligible_hosts.discard(self_v6)
+        cur_owner = bundle_owners.get(b.bundle_id)
+        if cur_owner is not None:
+            eligible_hosts.discard(cur_owner)
+        forbidden_hosts = {bundle_owners[cid] for cid in b.conflicts if cid in bundle_owners}
+        allowed_hosts = eligible_hosts - forbidden_hosts
+        failover_candidates = [
+            nodes[h]
+            for h in allowed_hosts
+            if nodes[h].rem_mem >= b.total_mem_16m and nodes[h].rem_cpu >= b.total_cpu_pct
+        ]
+        next_st = min(failover_candidates, default=None)
+        bundle_failover_next[b.bundle_id] = str(next_st.addr) if next_st is not None else "-"
+
+    hosts_out: list[dict[str, Any]] = []
+    for h in sorted(live_hosts | anchor_set, key=int):
+        is_anchor = h in anchor_set
+        if h in drained_nodes:
+            h_status = "drained"
+            rem_mem_mb = 0
+            max_mem_mb = 0
+            rem_cpu_pct = 0
+            max_cpu_pct = 0
+        elif h in nodes:
+            h_status = "ready"
+            st_h = nodes[h]
+            rem_mem_mb = st_h.rem_mem * 16
+            max_mem_mb = st_h.max_mem * 16
+            rem_cpu_pct = st_h.rem_cpu
+            max_cpu_pct = st_h.max_cpu
+        else:
+            h_status = "offline"
+            rem_mem_mb = 0
+            max_mem_mb = 0
+            rem_cpu_pct = 0
+            max_cpu_pct = 0
+        hosts_out.append({
+            "host": str(h),
+            "status": h_status,
+            "anchor": is_anchor,
+            "rem_mem_mb": rem_mem_mb,
+            "max_mem_mb": max_mem_mb,
+            "rem_cpu_pct": rem_cpu_pct,
+            "max_cpu_pct": max_cpu_pct,
+        })
+
+    pod_rows_by_name: dict[str, dict[str, Any]] = {}
+    for b in bundles:
+        b_phase = bundle_phase.get(b.bundle_id, "unschedulable")
+        owner_s = bundle_owner_str.get(b.bundle_id, "-")
+        next_s = bundle_failover_next.get(b.bundle_id, "-")
+        for m in b.members:
+            if b_phase == "active":
+                m_phase = "ready" if ready_srcs[m.name] else "running"
+            else:
+                m_phase = b_phase
+            pod_rows_by_name[m.name] = {
+                "pod": m.name,
+                "v6": str(m.v6),
+                "owner": owner_s,
+                "phase": m_phase,
+                "failover_next": next_s,
+            }
+
+    return {
+        "observer": str(self_v6),
+        "quorum": has_quorum,
+        "live_anchors": live_anchors,
+        "total_anchors": len(anchors),
+        "hosts": hosts_out,
+        "pods": [pod_rows_by_name[p.name] for p in pods if p.name in pod_rows_by_name],
+    }
 
 
 def cmd_bootstrap() -> None:
@@ -2224,9 +2466,92 @@ def cmd_config() -> None:
     print(json.dumps(cfg, indent=2))
 
 
+def cmd_status(as_json: bool = False) -> None:
+    cfg = load_mesh_config()
+    timing = timing_from_config(cfg)
+    self_v6 = parse_v6(cfg["self_v6"])
+    anchors = [parse_v6(a) for a in cfg.get("anchors", [])]
+    bgp_pod = str(cfg.get("bgp_pod") or DEFAULT_BGP_POD).strip()
+    if bgp_pod.endswith(".service"):
+        bgp_pod = bgp_pod[:-8]
+
+    cmd = [
+        "/usr/bin/systemd-run",
+        "-M",
+        bgp_pod,
+        "-q",
+        "--collect",
+        "--pipe",
+        "--wait",
+        "pod-exec",
+        "bgpd",
+        "vtysh",
+        "-c",
+        "show bgp ipv6 unicast json",
+        "-c",
+        "show bgp ipv6 flowspec detail json",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"Failed to query BGP RIB from {bgp_pod}: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        msg = f"Failed to query BGP RIB from {bgp_pod} (exit {proc.returncode})"
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise SystemExit(msg)
+
+    try:
+        _, rules = parse_frr_vtysh_stream(proc.stdout)
+    except ValueError as exc:
+        raise SystemExit(f"Failed to parse BGP RIB JSON from {bgp_pod}: {exc}") from exc
+
+    now_ms = mono_ms()
+    state = load_reconciler_state(now_ms)
+    pods = discover_all_mesh_pods()
+    report = marshal_cluster_status(
+        self_v6,
+        anchors,
+        rules,
+        pods,
+        state,
+        now_ms,
+        timing,
+    )
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return
+
+    q_str = "ACTIVE" if report["quorum"] else "LOST"
+    print(
+        f"Observer: {report['observer']} | Quorum: {q_str} "
+        f"({report['live_anchors']}/{report['total_anchors']} anchors)"
+    )
+    print("\nHOSTS:")
+    print(f"  {'HOST':<18} {'STATUS':<10} {'FREE_MEM':<18} {'FREE_CPU':<14}")
+    for h in report["hosts"]:
+        mem_s = f"{h['rem_mem_mb']}/{h['max_mem_mb']} MiB"
+        cpu_s = f"{h['rem_cpu_pct']}/{h['max_cpu_pct']}%"
+        print(f"  {h['host']:<18} {h['status']:<10} {mem_s:<18} {cpu_s:<14}")
+    print("\nPODS:")
+    print(f"  {'POD':<18} {'V6':<20} {'OWNER':<16} {'PHASE':<16} {'NEXT_FAILOVER':<16}")
+    for p in report["pods"]:
+        print(
+            f"  {p['pod']:<18} {p['v6']:<20} {p['owner']:<16} "
+            f"{p['phase']:<16} {p['failover_next']:<16}"
+        )
+
+
 def main() -> None:
     if len(sys.argv) < 2:
-        sys.exit("Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict|health|config>")
+        sys.exit("Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict|health|config|status>")
     match sys.argv[1:]:
         case ["bootstrap"]:
             cmd_bootstrap()
@@ -2246,6 +2571,14 @@ def main() -> None:
             cmd_health(target)
         case ["config"]:
             cmd_config()
+        case ["status", *rest]:
+            as_json = False
+            for arg in rest:
+                if arg in ("--json", "-j"):
+                    as_json = True
+                else:
+                    sys.exit(f"Unknown status option: {arg}")
+            cmd_status(as_json=as_json)
         case _:
             sys.exit(f"Unknown or incomplete subcommand: {sys.argv[1:]}")
 

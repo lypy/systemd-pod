@@ -202,6 +202,7 @@ sudo systemctl stop pod-bgp.service
 | `--net=private`, `-n` | `false` | Pod | Allocate a private network namespace (`-p PrivateNetwork=yes`) |
 | `--net=<id>:<k=v,...>` | none | Pod | Allocate a private network namespace and configure interface `net.if.<id>` |
 | `--dns=<ip1,ip2>` | host `/etc/resolv.conf` | Pod | Set DNS servers via `net.dns` |
+| `--sysctl=<k=v,...>` | none | Pod | Allocate a private network namespace and set kernel sysctls via `net.sysctl` (repeatable) |
 | `--hostname=<name>` | pod `INVOCATION_ID` | Pod | Set Stage 1 hostname via `pod.hostname` |
 | `--stage1=<image>` | auto-resolved `stage1-*` | Pod | Select Stage 1 image via `pod.stage1` |
 | `--caps=<cap1,cap2>` | standard nspawn set | Pod | Set bounding capability set for the pod via `pod.caps` |
@@ -226,7 +227,7 @@ sudo systemctl stop pod-bgp.service
 
 ## Deterministic clustering with MP-BGP SAFI 133
 
-`pod-runtime` exposes optional cluster-scheduling subcommands (`mesh-bootstrap`, `mesh-speak`, `mesh-bmp`, `mesh-notify`, `mesh-evict`, `mesh-unevict`, `mesh-health`, and `mesh-config`) that delegate directly to `/usr/lib/systemd/pod-mesh-ctl`. Every node runs a deterministic state-machine solver over shared MP-BGP IPv6 FlowSpec (SAFI 133) state exchanged with FRR `bgpd`, keeping placement consistent across the cluster without an external consensus daemon.
+`pod-runtime` exposes optional cluster-scheduling subcommands (`mesh-bootstrap`, `mesh-speak`, `mesh-bmp`, `mesh-notify`, `mesh-evict`, `mesh-unevict`, `mesh-health`, `mesh-config`, and `mesh-status`) that delegate directly to `/usr/lib/systemd/pod-mesh-ctl`. Every node runs a deterministic state-machine solver over shared MP-BGP IPv6 FlowSpec (SAFI 133) state exchanged with FRR `bgpd`, keeping placement consistent across the cluster without an external consensus daemon.
 
 ### Unit-native configuration (`pod-bgp.service`)
 
@@ -291,9 +292,15 @@ Unplaced atomic bundles (sorted by descending `CPUWeight`, then bundle ID) pick 
 
 ### Mesh CLI command reference
 
+`mesh-status` marshals single-node cluster state directly from the local FRR BGP RIB (`show bgp ipv6 unicast json` and `show bgp ipv6 flowspec detail json`), local reconciler hold-down state, and discovered `pod-mesh-*.service` units—reporting quorum, all hosts (including offline anchors and remaining memory/CPU headroom), each pod's owner and phase (`ready`, `running`, `claiming`, `draining`, `hold-down`, `stopped`, `unschedulable`, or `no-quorum`), and the deterministic next failover host (`-` when `stopped`, `unschedulable`, `no-quorum`, or no eligible host has headroom). `mesh-speak` and `mesh-bmp` are internal systemd socket handlers invoked by `mesh-node@.service` and `mesh-bmp.service`.
+
 ```sh
 # Bootstrap ephemeral /run/systemd/system/ mesh units, loopback route, and sockets
 sudo /usr/lib/systemd/pod-runtime mesh-bootstrap
+
+# Inspect cluster quorum, host headroom (including offline anchors), pod phase, and next failover host
+sudo /usr/lib/systemd/pod-runtime mesh-status
+sudo /usr/lib/systemd/pod-runtime mesh-status --json
 
 # Print resolved mesh configuration JSON (from pod-bgp.service or POD_MESH_CONFIG)
 sudo /usr/lib/systemd/pod-runtime mesh-config
@@ -314,6 +321,9 @@ sudo /usr/lib/systemd/pod-runtime mesh-notify refresh-capacity local
 # Drain or undrain the local host by withdrawing or restoring its svc=0 capacity record
 sudo /usr/lib/systemd/pod-runtime mesh-notify drain-node local
 sudo /usr/lib/systemd/pod-runtime mesh-notify undrain-node local
+
+# Run the Stage 2 readiness/liveness probe loop for a mesh pod (normally invoked by mesh-health@.service)
+sudo /usr/lib/systemd/pod-runtime mesh-health pod-mesh-a0
 ```
 
 ## Logging

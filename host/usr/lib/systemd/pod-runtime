@@ -30,6 +30,7 @@ Subcommands:
   mesh-unevict <unit>               Runtime-unmask and clear veto for mesh pod
   mesh-health <unit>                Run Stage 2 readiness/liveness probe for mesh pod
   mesh-config                       Print resolved mesh configuration as JSON
+  mesh-status [--json|-j]           Show cluster quorum, host headroom, and pod failover status
 EOF
     exit 1
 }
@@ -1660,6 +1661,9 @@ case "$cmd" in
         ;;
     mesh-config)
         exec /usr/lib/systemd/pod-mesh-ctl config "$@"
+        ;;
+    mesh-status)
+        exec /usr/lib/systemd/pod-mesh-ctl status "$@"
         ;;
     *)
         usage
