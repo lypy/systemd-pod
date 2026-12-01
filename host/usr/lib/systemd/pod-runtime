@@ -22,6 +22,12 @@ Subcommands:
   exec <app> <cmd> [args...]        Run a command inside a Stage 2 container
   enter                             Enter a Stage 2 container shell (pw_shell)
   stage2-post <app>                 Stamp Stage 2 UTS hostname
+  mesh-bootstrap                    Bootstrap MP-BGP SAFI 133 mesh units/sockets
+  mesh-speak                        Run SAFI 133 BGP speaker (systemd socket)
+  mesh-bmp                          Run FRR BMP solver consumer (systemd socket)
+  mesh-notify <act> <target> [v6]   Send mesh state notification
+  mesh-evict <unit>                 Veto, runtime-mask, and stop mesh pod
+  mesh-unevict <unit>               Runtime-unmask and clear veto for mesh pod
 EOF
     exit 1
 }
@@ -1628,6 +1634,24 @@ case "$cmd" in
         ;;
     stage2-post)
         cmd_stage2_post "$@"
+        ;;
+    mesh-bootstrap)
+        exec /usr/lib/systemd/pod-mesh-ctl bootstrap
+        ;;
+    mesh-speak)
+        exec /usr/lib/systemd/pod-mesh-ctl speak
+        ;;
+    mesh-bmp)
+        exec /usr/lib/systemd/pod-mesh-ctl bmp
+        ;;
+    mesh-notify)
+        exec /usr/lib/systemd/pod-mesh-ctl notify "$@"
+        ;;
+    mesh-evict)
+        exec /usr/lib/systemd/pod-mesh-ctl evict "$@"
+        ;;
+    mesh-unevict)
+        exec /usr/lib/systemd/pod-mesh-ctl unevict "$@"
         ;;
     *)
         usage
