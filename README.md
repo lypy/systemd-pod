@@ -226,7 +226,7 @@ sudo systemctl stop pod-bgp.service
 
 ## Deterministic clustering with MP-BGP SAFI 133
 
-`pod-runtime` exposes optional cluster-scheduling subcommands (`mesh-bootstrap`, `mesh-speak`, `mesh-bmp`, `mesh-notify`, `mesh-evict`, and `mesh-unevict`) that delegate directly to `/usr/lib/systemd/pod-mesh-ctl`. Every node runs its own deterministic graph solver over shared MP-BGP IPv6 FlowSpec (SAFI 133) state exchanged with FRR `bgpd`, keeping placement consistent across the cluster without a separate consensus daemon.
+`pod-runtime` exposes optional cluster-scheduling subcommands (`mesh-bootstrap`, `mesh-speak`, `mesh-bmp`, `mesh-notify`, `mesh-evict`, `mesh-unevict`, and `mesh-health`) that delegate directly to `/usr/lib/systemd/pod-mesh-ctl`. Every node runs a deterministic state-machine solver over shared MP-BGP IPv6 FlowSpec (SAFI 133) state exchanged with FRR `bgpd`, keeping placement consistent across the cluster without an external consensus daemon.
 
 ### Configuration (`/etc/systemd/pod-mesh.json`)
 
@@ -247,42 +247,56 @@ sudo systemctl stop pod-bgp.service
   "local_speaker_port": 1791,
   "bmp_listen": "127.0.0.1:1790",
   "bgp_pod": "pod-bgp",
-  "pre_withdraw_hook": ""
+  "pre_withdraw_hook": "",
+  "lease_ms": 12000,
+  "fence_stop_ms": 5000,
+  "intent_ms": 1500,
+  "takeover_hold_ms": 26000,
+  "gr_restart_sec": 15,
+  "health_interval_ms": 5000,
+  "health_startup_grace_ms": 45000,
+  "health_fail_threshold": 3
 }
 ```
 
-When `pre_withdraw_hook` is non-empty, `mesh-bootstrap` emits an `ExecStopPost=` hook that runs `<pre_withdraw_hook> "%N" --on-stop` before `mesh-notify withdraw %N`.
+Timing keys default to the Lean-verified production profile (`lease_ms=12000`, `fence_stop_ms=5000`, `intent_ms=1500`, `takeover_hold_ms=26000`, `gr_restart_sec=15`, `health_interval_ms=5000`, `health_startup_grace_ms=45000`, `health_fail_threshold=3`). When `pre_withdraw_hook` is non-empty, `mesh-bootstrap` emits an `ExecStopPost=` hook that runs `<pre_withdraw_hook> "%N" --on-stop` before `mesh-notify withdraw %N`.
 
 ### Ephemeral runtime units and sockets
 
-`pod-runtime mesh-bootstrap` is normally invoked via `ExecStartPost=` on the configured `bgp_pod` unit (`pod-bgp.service` by default) with FRR `bgpd -M bmp` enabled. It prepares `/run/systemd-pod-mesh/{stopped,vetoed}`, adds `local <local_speaker_v6>/128 dev lo` (default `fd00::2/128`) in the `local` routing table, reloads `systemd`, and starts the socket listeners generated under `/run/systemd/system/`:
+`pod-runtime mesh-bootstrap` is normally invoked via `ExecStartPost=` on the configured `bgp_pod` unit (`pod-bgp.service` by default) with FRR `bgpd -M bmp` enabled. It prepares `/run/systemd-pod-mesh/{stopped,vetoed,ready,claiming}`, adds `local <local_speaker_v6>/128 dev lo` (default `fd00::2/128`) in the `local` routing table, reloads `systemd`, and starts the persistent reconciler and socket listeners generated under `/run/systemd/system/` (decoupled from `BindsTo=pod-bgp.service` so `pod-bgp` restarts inside `lease_ms` and `gr_restart_sec` are hitless):
 
-* `mesh-quorum.target`: active only when the local host advertises its own capacity and sees at least two live anchor hosts in `/etc/systemd/pod-mesh.json`.
+* `mesh-quorum.target`: held active while strict majority anchor quorum holds (`2 * live_anchors > len(anchors)`) and for `lease_ms` (`12 s` monotonic lease) after quorum loss before fencing local pods within `fence_stop_ms` (`5 s`).
 * `mesh-elect@.target`: per-pod winner target (`BindsTo=mesh-quorum.target`, `After=mesh-quorum.target`, `Upholds=%i.service`).
-* `mesh-ready@.target`: cluster-wide readiness indicator active while quorum holds and an active claim (`state=2`) is present without a cluster-wide stop (`state=3`).
-* `pod-mesh-.service.d/10-mesh.conf`: drop-in (`BindsTo=mesh-elect@%N.target`, `After=mesh-elect@%N.target`) that preserves the `UnregisterMachine` `ExecStartPre=` and `ExecStopPost=` hooks from `10-defaults.conf` while appending `ExecStartPost=/usr/lib/systemd/pod-runtime mesh-notify announce %N`, an optional `pre_withdraw_hook` execution (`<hook> "%N" --on-stop`) when configured, and `ExecStopPost=/usr/lib/systemd/pod-runtime mesh-notify withdraw %N`.
-* `mesh-bmp.socket` and `mesh-bmp@.service`: socket-activated BMP consumer on `bmp_listen` (default `127.0.0.1:1790`, `Accept=yes`, `MaxConnections=4`). It filters BGP `KEEPALIVE` frames, coalesces update bursts within a bounded `0.35 s` window, and runs a `10 s` safety-net reconcile from `bgpd` JSON state (`show bgp ipv6 unicast json` and `show bgp ipv6 flowspec detail json`).
-* `mesh-node.socket` and `mesh-node@.service`: socket-activated local SAFI 133 BGP speaker on loopback-only `[<local_speaker_v6>]:<local_speaker_port>` (default `[fd00::2]:1791`, `FreeBind=yes`, `Accept=yes`, ASN `65098` by default). On reconnect it replays `/run/systemd-pod-mesh/` markers (`drained`, `stopped/`, `vetoed/`), active `pod-mesh-*.service` claims, and local masked-unit vetoes.
+* `mesh-ready@.target`: cluster-wide Stage 2 readiness indicator active while quorum holds and `state=2` (`READY`) is advertised without `state=3` (`STOPPED`).
+* `mesh-health@.service`: per-pod Stage 2 readiness/liveness probe (`pod-runtime mesh-health %i`) gating `ready` (`state=2`) on `POD_MESH_HEALTH_CMD` and triggering `mesh-evict` after `health_fail_threshold` consecutive failures or `health_startup_grace_ms` expiry.
+* `mesh-stepdown@.service`: oneshot failure handler (`pod-runtime mesh-evict %i`) wired via `OnFailure=` so start-limit or runtime failures withdraw `ELIGIBLE` and publish `VETOED`.
+* `pod-mesh-.service.d/10-mesh.conf`: drop-in (`BindsTo=mesh-elect@%N.target`, `After=mesh-elect@%N.target`, `Wants=mesh-health@%N.service`, `OnFailure=mesh-stepdown@%N.service`) emitting `announce` (`OWNED_RUNNING=6`) on start and `unready`, optional `pre_withdraw_hook`, and `withdraw` on stop.
+* `mesh-bmp.socket` and `mesh-bmp.service`: persistent `Accept=no` BMP consumer and monotonic-lease reconciler on `bmp_listen` (default `127.0.0.1:1790`), filtering `KEEPALIVE`s via zero-copy `memoryview`, coalescing bursts within `350 ms`, and waking on exact timer deadlines even if `bgpd` is temporarily disconnected.
+* `mesh-node.socket` and `mesh-node@.service`: socket-activated local SAFI 133 BGP speaker on `[<local_speaker_v6>]:<local_speaker_port>` (default `[fd00::2]:1791`, `FreeBind=yes`, `Accept=yes`, ASN `65098`), negotiating RFC 4724 Graceful Restart (Capability 64) and sending an SAFI 133 End-of-RIB (`MP_UNREACH_NLRI`) after replaying `/run/systemd-pod-mesh/` markers (`drained`, `stopped/`, `vetoed/`, `ready/`, `claiming/`), local `ELIGIBLE`/`VETOED` pod states, and active `pod-mesh-*.service` ownership.
 
 ### Mobile pod unit conventions
 
-Mesh-scheduled pod units are named `pod-mesh-<name>.service` and installed in `/usr/local/lib/systemd/system/` so `systemctl mask --runtime` (which writes under `/run/systemd/system/`) overrides them cleanly. Each unit defines:
+Mesh-scheduled pod units are named `pod-mesh-<name>.service` and installed in `/usr/local/lib/systemd/system/` so `systemctl mask --runtime` overrides them cleanly. Each unit defines:
 
 * `Environment=POD_MESH_V6=<ipv6>` (used as the FlowSpec destination prefix for that pod).
+* Optional Stage 2 health probe environment overrides: `POD_MESH_HEALTH_CMD`, `POD_MESH_HEALTH_INTERVAL_MS`, `POD_MESH_HEALTH_STARTUP_GRACE_MS`, and `POD_MESH_HEALTH_FAIL_THRESHOLD`.
 * Host-level `MemoryMax=`, `CPUQuota=`, and `CPUWeight=` directives parsed by the solver.
-* Optional `BindsTo=pod-mesh-<other>.service` (co-location) and `Conflicts=pod-mesh-<other>.service` (anti-affinity) ordering rules.
+* Optional `BindsTo=pod-mesh-<other>.service` (atomic co-location bundles whose memory/CPU are summed before placement) and `Conflicts=pod-mesh-<other>.service` (symmetrised anti-affinity across bundles).
 * No `[Install]` section, because `mesh-elect@pod-mesh-<name>.target` (`Upholds=`) drives activation.
 
 ### SAFI 133 record semantics and placement order
 
 Every node encodes cluster state into IPv6 FlowSpec NLRIs keyed by destination prefix, source host prefix, `svc`, and `state`:
 
-* `svc=0`, `state=2`: host allocatable memory (in `16 MiB` blocks) and CPU percentage computed from `/proc/meminfo` and CPU count minus `reserve_mem_mb` and `reserve_cpu_pct` from `/etc/systemd/pod-mesh.json`.
-* `svc=1`, `state=2`: active ownership claim advertised by the host currently running the pod.
-* `svc=1`, `state=3`: administrative cluster-wide stop preventing election on any host.
-* `svc=1`, `state=4`: local-mask or eviction veto preventing deadlocks when a host cannot run a pod (for example due to `systemctl mask`, `mesh-evict`, or unit masking on ineligible hosts).
+* `svc=0`, `state=2`: host allocatable memory (in `16 MiB` blocks) and CPU percentage computed from `/proc/meminfo` and CPU count minus `reserve_mem_mb` and `reserve_cpu_pct`.
+* `svc=1`, `state=1` (`ELIGIBLE`): positive eligibility advertised by hosts where the pod unit is installed, unmasked, and non-failed.
+* `svc=1`, `state=2` (`READY`): Stage 2 dataplane readiness advertised by the owner while `mesh-health` passes.
+* `svc=1`, `state=3` (`STOPPED`): administrative cluster-wide stop preventing election and dropping readiness everywhere.
+* `svc=1`, `state=4` (`VETOED`): local-mask, failed-unit, or eviction veto triggering `0 ms` graceful failover.
+* `svc=1`, `state=5` (`CLAIM_INTENT`): two-phase pre-start intent held for `intent_ms` (`1.5 s`) so concurrent in-partition claimants break ties deterministically by smallest `int(IPv6Address)` before starting any pod.
+* `svc=1`, `state=6` (`OWNED_RUNNING`): active Stage 1/2 ownership; ungraceful disappearance triggers a `takeover_hold_ms` (`26 s`) peer hold-down timer so the departing owner fences strictly before takeover.
 
-Unplaced pods (sorted with non-colocated pods first, descending `CPUWeight`, then unit name) pick an unvetoed host with sufficient remaining memory and CPU using the deterministic tuple `(-ratio, -mem, -cpu, host_cidr)`, where `ratio` is `(avail_mem / max_mem) + (avail_cpu / max_cpu)`.
+Unplaced atomic bundles (sorted by descending `CPUWeight`, then bundle ID) pick an explicitly `ELIGIBLE`, unvetoed, conflict-free host with sufficient remaining bundle memory and CPU using exact cross-multiplied integer arithmetic on `HostState` (`(rem_mem/max_mem + rem_cpu/max_cpu)`, `rem_mem`, `rem_cpu`, `int(addr)`).
 
 ### Mesh CLI command reference
 
@@ -293,7 +307,7 @@ sudo /usr/lib/systemd/pod-runtime mesh-bootstrap
 # Veto, runtime-mask, and stop a mesh pod on the local host so another node elects it
 sudo /usr/lib/systemd/pod-runtime mesh-evict pod-mesh-a0
 
-# Clear the local runtime mask and withdraw the eviction veto
+# Clear the local runtime mask, reset failed state, and restore positive eligibility
 sudo /usr/lib/systemd/pod-runtime mesh-unevict pod-mesh-a0
 
 # Stop or start a mesh pod across the entire cluster (pass explicit IPv6 before unit rollout)

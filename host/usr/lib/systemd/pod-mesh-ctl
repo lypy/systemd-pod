@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""MP-BGP SAFI 133 mesh control plane helper for systemd-pod."""
+"""Deterministic MP-BGP SAFI 133 mesh control plane helper for systemd-pod."""
+
+from __future__ import annotations
 
 import glob
 import json
@@ -8,12 +10,19 @@ import re
 import selectors
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from dataclasses import dataclass, field
+from enum import IntEnum
+from ipaddress import AddressValueError, IPv6Address
 from pathlib import Path
+from typing import Any, Final
 
 RUN_UNITS_DIR = Path("/run/systemd/system")
 STATE_DIR = Path("/run/systemd-pod-mesh")
@@ -25,13 +34,236 @@ UNIT_DIRS = [
     Path("/usr/local/lib/systemd/system"),
 ]
 
-BGP_MARKER = b"\xff" * 16
-LOCAL_ASN = 65098
+LOCAL_ASN: Final[int] = 65098
+BGP_MARKER: Final[bytes] = b"\xff" * 16
+BGP_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("!16sHB")
+BMP_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("!BIB")
+BMP_TLV_STRUCT: Final[struct.Struct] = struct.Struct("!HH")
+FLOWSPEC_NUMERIC_COMPONENTS: Final[struct.Struct] = struct.Struct("!BBB BBH BBH BBH")
+
+
+class ServiceKind(IntEnum):
+    HOST_CAPACITY = 0
+    POD_RECORD = 1
+
+
+class PodWireState(IntEnum):
+    ELIGIBLE = 1
+    READY = 2
+    STOPPED = 3
+    VETOED = 4
+    CLAIM_INTENT = 5
+    OWNED_RUNNING = 6
+
+
+class BmpMessageType(IntEnum):
+    ROUTE_MONITORING = 0
+    STATISTICS_REPORT = 1
+    PEER_DOWN = 2
+    PEER_UP = 3
+    INITIATION = 4
+    TERMINATION = 5
+    ROUTE_MIRRORING = 6
+
+
+@dataclass(frozen=True, slots=True)
+class TimingConfig:
+    lease_ms: int = 12_000
+    fence_stop_ms: int = 5_000
+    intent_ms: int = 1_500
+    takeover_hold_ms: int = 26_000
+    gr_restart_sec: int = 15
+    health_interval_ms: int = 5_000
+    health_startup_grace_ms: int = 45_000
+    health_fail_threshold: int = 3
+
+
+@dataclass(frozen=True, slots=True)
+class FlowSpecRule:
+    dst: IPv6Address
+    src: IPv6Address
+    state: PodWireState
+    svc: ServiceKind
+    mem_16m: int = 0
+    cpu_pct: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PodSpec:
+    name: str
+    v6: IPv6Address
+    masked: bool
+    failed: bool = False
+    req_mem_16m: int = 16
+    req_cpu_pct: int = 50
+    weight: int = 100
+    colocate: str = ""
+    conflicts: tuple[str, ...] = ()
+    health_cmd: str = ""
+    health_interval_ms: int = 0
+    health_startup_grace_ms: int = 0
+    health_fail_threshold: int = 0
+
+    @property
+    def dst(self) -> str:
+        return f"{self.v6}/128"
+
+
+@dataclass(frozen=True, slots=True)
+class PodBundle:
+    bundle_id: str
+    members: tuple[PodSpec, ...]
+    total_mem_16m: int
+    total_cpu_pct: int
+    weight: int
+    conflicts: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcilePlan:
+    systemd_actions: list[tuple[str, str]]
+    notify_actions: list[tuple[str, str]]
+    fence_units: list[str]
+    next_wakeup_ms: int
+
+
+@dataclass(slots=True)
+class HostState:
+    addr: IPv6Address
+    rem_mem: int
+    rem_cpu: int
+    max_mem: int
+    max_cpu: int
+
+    @property
+    def host_id(self) -> int:
+        return int(self.addr)
+
+    def deduct(self, mem_16m: int, cpu_pct: int) -> None:
+        self.rem_mem -= mem_16m
+        self.rem_cpu -= cpu_pct
+
+    def __lt__(self, other: HostState) -> bool:
+        num_self = (self.rem_mem * self.max_cpu + self.rem_cpu * self.max_mem) * (
+            other.max_mem * other.max_cpu
+        )
+        num_other = (other.rem_mem * other.max_cpu + other.rem_cpu * other.max_mem) * (
+            self.max_mem * self.max_cpu
+        )
+        if num_self != num_other:
+            return num_self > num_other
+        if self.rem_mem != other.rem_mem:
+            return self.rem_mem > other.rem_mem
+        if self.rem_cpu != other.rem_cpu:
+            return self.rem_cpu > other.rem_cpu
+        return self.host_id < other.host_id
+
+
+@dataclass(slots=True)
+class ReconcilerState:
+    last_confirmed_quorum_ms: int | None = None
+    quorum_active: bool = False
+    observed_owners: dict[str, IPv6Address] = field(default_factory=dict)
+    ungraceful_lost_ms: dict[str, int] = field(default_factory=dict)
+    claiming_since_ms: dict[str, int] = field(default_factory=dict)
+
+
+def mono_ms() -> int:
+    return time.monotonic_ns() // 1_000_000
+
+
+def parse_v6(raw: str) -> IPv6Address:
+    cleaned = re.sub(r"/off\s+\d+$", "", raw.strip())
+    addr_part = cleaned.split("/", 1)[0].strip()
+    return IPv6Address(addr_part)
 
 
 def canon_ipv6(addr: str) -> str:
-    raw = addr.split("/")[0].strip()
-    return socket.inet_ntop(socket.AF_INET6, socket.inet_pton(socket.AF_INET6, raw))
+    return str(parse_v6(addr))
+
+
+def atomic_write_text(target: Path, content: str, mode: int = 0o644) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def load_reconciler_state(now_ms: int | None = None) -> ReconcilerState:
+    path = STATE_DIR / "reconciler-state.json"
+    if not path.is_file():
+        return ReconcilerState()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ReconcilerState()
+    if not isinstance(raw, dict):
+        return ReconcilerState()
+
+    ref_ms = mono_ms() if now_ms is None else now_ms
+    last_q = raw.get("last_confirmed_quorum_ms")
+    q_active = bool(raw.get("quorum_active", False))
+    if not isinstance(last_q, int) or last_q < 0 or last_q > ref_ms:
+        last_q = None
+        q_active = False
+
+    observed: dict[str, IPv6Address] = {}
+    raw_obs = raw.get("observed_owners")
+    if isinstance(raw_obs, dict):
+        for k, v in raw_obs.items():
+            try:
+                observed[str(k)] = parse_v6(str(v))
+            except (AddressValueError, ValueError):
+                continue
+
+    lost: dict[str, int] = {}
+    raw_lost = raw.get("ungraceful_lost_ms")
+    if isinstance(raw_lost, dict):
+        for k, v in raw_lost.items():
+            if isinstance(v, int) and 0 <= v <= ref_ms:
+                lost[str(k)] = v
+
+    claiming: dict[str, int] = {}
+    raw_claiming = raw.get("claiming_since_ms")
+    if isinstance(raw_claiming, dict):
+        for k, v in raw_claiming.items():
+            if isinstance(v, int) and 0 <= v <= ref_ms:
+                claiming[str(k)] = v
+
+    return ReconcilerState(
+        last_confirmed_quorum_ms=last_q,
+        quorum_active=q_active,
+        observed_owners=observed,
+        ungraceful_lost_ms=lost,
+        claiming_since_ms=claiming,
+    )
+
+
+def save_reconciler_state(state: ReconcilerState) -> None:
+    payload = {
+        "last_confirmed_quorum_ms": state.last_confirmed_quorum_ms,
+        "quorum_active": state.quorum_active,
+        "observed_owners": {k: str(v) for k, v in state.observed_owners.items()},
+        "ungraceful_lost_ms": dict(state.ungraceful_lost_ms),
+        "claiming_since_ms": dict(state.claiming_since_ms),
+    }
+    atomic_write_text(
+        STATE_DIR / "reconciler-state.json",
+        json.dumps(payload, sort_keys=True),
+        mode=0o600,
+    )
 
 
 def parse_byte_size_16m(val: str, default_bytes: int = 268435456) -> int:
@@ -86,7 +318,7 @@ def _mesh_config_path() -> Path:
     return Path(env_path) if env_path else MESH_JSON_PATH
 
 
-def load_mesh_config() -> dict:
+def load_mesh_config() -> dict[str, Any]:
     cfg_path = _mesh_config_path()
     if not cfg_path.is_file():
         raise SystemExit(f"Mesh config file not found: {cfg_path}")
@@ -101,7 +333,7 @@ def load_mesh_config() -> dict:
         raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'self_v6'")
     try:
         self_v6 = canon_ipv6(self_v6_raw)
-    except OSError as exc:
+    except (AddressValueError, ValueError) as exc:
         raise SystemExit(f"Invalid 'self_v6' in {cfg_path}: {exc}") from exc
     raw_anchors = raw.get("anchors")
     if not isinstance(raw_anchors, list):
@@ -112,7 +344,7 @@ def load_mesh_config() -> dict:
     speaker_v6_raw = str(raw.get("local_speaker_v6") or "fd00::2").strip()
     try:
         speaker_v6 = canon_ipv6(speaker_v6_raw)
-    except OSError as exc:
+    except (AddressValueError, ValueError) as exc:
         raise SystemExit(f"Invalid 'local_speaker_v6' in {cfg_path}: {exc}") from exc
     return {
         "self_v6": self_v6,
@@ -125,10 +357,31 @@ def load_mesh_config() -> dict:
         "bmp_listen": str(raw.get("bmp_listen") or "127.0.0.1:1790").strip(),
         "bgp_pod": str(raw.get("bgp_pod") or "pod-bgp").strip(),
         "pre_withdraw_hook": str(raw.get("pre_withdraw_hook") or "").strip(),
+        "lease_ms": int(raw.get("lease_ms", 12_000)),
+        "fence_stop_ms": int(raw.get("fence_stop_ms", 5_000)),
+        "intent_ms": int(raw.get("intent_ms", 1_500)),
+        "takeover_hold_ms": int(raw.get("takeover_hold_ms", 26_000)),
+        "gr_restart_sec": int(raw.get("gr_restart_sec", 15)),
+        "health_interval_ms": int(raw.get("health_interval_ms", 5_000)),
+        "health_startup_grace_ms": int(raw.get("health_startup_grace_ms", 45_000)),
+        "health_fail_threshold": int(raw.get("health_fail_threshold", 3)),
     }
 
 
-def host_allocatable_resources(cfg: dict) -> tuple[int, int]:
+def timing_from_config(cfg: dict[str, Any]) -> TimingConfig:
+    return TimingConfig(
+        lease_ms=int(cfg.get("lease_ms", 12_000)),
+        fence_stop_ms=int(cfg.get("fence_stop_ms", 5_000)),
+        intent_ms=int(cfg.get("intent_ms", 1_500)),
+        takeover_hold_ms=int(cfg.get("takeover_hold_ms", 26_000)),
+        gr_restart_sec=int(cfg.get("gr_restart_sec", 15)),
+        health_interval_ms=int(cfg.get("health_interval_ms", 5_000)),
+        health_startup_grace_ms=int(cfg.get("health_startup_grace_ms", 45_000)),
+        health_fail_threshold=int(cfg.get("health_fail_threshold", 3)),
+    )
+
+
+def host_allocatable_resources(cfg: dict[str, Any]) -> tuple[int, int]:
     mem_total_kb = 0
     with open("/proc/meminfo", "r", encoding="utf-8") as f:
         for line in f:
@@ -168,52 +421,108 @@ def is_unit_masked_locally(unit_prefix: str) -> bool:
     return False
 
 
-def parse_unit_file_metadata(unit_prefix: str) -> dict | None:
+def is_unit_failed_locally(unit_prefix: str) -> bool:
+    uname = f"{unit_prefix}.service" if not unit_prefix.endswith(".service") else unit_prefix
+    try:
+        proc = subprocess.run(
+            ["/bin/systemctl", "show", "-p", "ActiveState", "-p", "Result", "--value", uname],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False
+    lines = [ln.strip() for ln in proc.stdout.splitlines()]
+    active_state = lines[0] if len(lines) >= 1 else ""
+    result = lines[1] if len(lines) >= 2 else ""
+    return active_state == "failed" or result == "start-limit-hit"
+
+
+def _parse_env_tokens(rhs: str) -> list[str]:
+    try:
+        return shlex.split(rhs)
+    except ValueError:
+        return [rhs]
+
+
+def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
     p = find_real_unit_file(unit_prefix)
     if not p:
         return None
-    v6 = ""
+    v6: IPv6Address | None = None
     mem_str = "infinity"
     cpu_str = "infinity"
     weight = 100
-    binds = []
-    conflicts = []
+    binds: list[str] = []
+    conflicts: list[str] = []
+    health_cmd = ""
+    health_interval_ms = 0
+    health_startup_grace_ms = 0
+    health_fail_threshold = 0
 
-    for raw_line in p.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
-            continue
-        m_v6 = re.search(r"POD_MESH_V6=([0-9a-fA-F:]+)", line)
-        if m_v6:
-            v6 = canon_ipv6(m_v6.group(1))
-        if line.startswith("MemoryMax="):
-            mem_str = line.split("=", 1)[1].strip()
-        elif line.startswith("MemoryHigh=") and mem_str == "infinity":
-            mem_str = line.split("=", 1)[1].strip()
-        elif line.startswith("CPUQuota="):
-            cpu_str = line.split("=", 1)[1].strip()
-        elif line.startswith("CPUWeight="):
-            try:
-                weight = int(line.split("=", 1)[1].strip())
-            except ValueError:
-                pass
-        elif line.startswith("BindsTo="):
-            binds.extend(line.split("=", 1)[1].split())
-        elif line.startswith("Conflicts="):
-            conflicts.extend(line.split("=", 1)[1].split())
-
+    files_to_parse: list[Path] = [p]
     for drop_dir in UNIT_DIRS:
         dd = drop_dir / f"{unit_prefix}.service.d"
         if dd.is_dir():
-            for conf in sorted(dd.glob("*.conf")):
-                for raw_line in conf.read_text(encoding="utf-8").splitlines():
-                    line = raw_line.strip()
-                    if line.startswith("BindsTo="):
-                        binds.extend(line.split("=", 1)[1].split())
-                    elif line.startswith("Conflicts="):
-                        conflicts.extend(line.split("=", 1)[1].split())
+            files_to_parse.extend(sorted(dd.glob("*.conf")))
 
-    if not v6:
+    for cfg_file in files_to_parse:
+        for raw_line in cfg_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if line.startswith("Environment="):
+                rhs = line.split("=", 1)[1].strip()
+                for tok in _parse_env_tokens(rhs):
+                    if tok.startswith("POD_MESH_V6="):
+                        try:
+                            v6 = parse_v6(tok.split("=", 1)[1])
+                        except (AddressValueError, ValueError):
+                            pass
+                    elif tok.startswith("POD_MESH_HEALTH_CMD="):
+                        health_cmd = tok.split("=", 1)[1].strip()
+                    elif tok.startswith("POD_MESH_HEALTH_INTERVAL_MS="):
+                        try:
+                            health_interval_ms = max(0, int(tok.split("=", 1)[1].strip()))
+                        except ValueError:
+                            pass
+                    elif tok.startswith("POD_MESH_HEALTH_STARTUP_GRACE_MS="):
+                        try:
+                            health_startup_grace_ms = max(0, int(tok.split("=", 1)[1].strip()))
+                        except ValueError:
+                            pass
+                    elif tok.startswith("POD_MESH_HEALTH_FAIL_THRESHOLD="):
+                        try:
+                            health_fail_threshold = max(0, int(tok.split("=", 1)[1].strip()))
+                        except ValueError:
+                            pass
+                if v6 is None:
+                    m_v6 = re.search(r"POD_MESH_V6=([0-9a-fA-F:]+)", line)
+                    if m_v6:
+                        try:
+                            v6 = parse_v6(m_v6.group(1))
+                        except (AddressValueError, ValueError):
+                            pass
+            elif line.startswith("MemoryMax="):
+                mem_str = line.split("=", 1)[1].strip()
+            elif line.startswith("MemoryHigh=") and mem_str == "infinity":
+                mem_str = line.split("=", 1)[1].strip()
+            elif line.startswith("CPUQuota="):
+                cpu_str = line.split("=", 1)[1].strip()
+            elif line.startswith("CPUWeight="):
+                try:
+                    weight = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif line.startswith("BindsTo="):
+                binds.extend(line.split("=", 1)[1].split())
+            elif line.startswith("Conflicts="):
+                conflicts.extend(line.split("=", 1)[1].split())
+
+    if v6 is None:
         return None
 
     colocate = ""
@@ -224,52 +533,119 @@ def parse_unit_file_metadata(unit_prefix: str) -> dict | None:
                 colocate = cand
                 break
 
-    anti = []
+    anti: list[str] = []
     for c in conflicts:
         if c.startswith("pod-mesh-") and c.endswith(".service"):
             cand = c[:-8]
             if cand != unit_prefix and cand not in anti:
                 anti.append(cand)
 
-    return {
-        "name": unit_prefix,
-        "v6": v6,
-        "dst": f"{v6}/128",
-        "masked": is_unit_masked_locally(unit_prefix),
-        "req_mem_16m": parse_byte_size_16m(mem_str),
-        "req_cpu_pct": parse_cpu_quota_pct(cpu_str),
-        "weight": weight,
-        "colocate": colocate,
-        "conflicts": anti,
-    }
+    return PodSpec(
+        name=unit_prefix,
+        v6=v6,
+        masked=is_unit_masked_locally(unit_prefix),
+        failed=is_unit_failed_locally(unit_prefix),
+        req_mem_16m=parse_byte_size_16m(mem_str),
+        req_cpu_pct=parse_cpu_quota_pct(cpu_str),
+        weight=weight,
+        colocate=colocate,
+        conflicts=tuple(anti),
+        health_cmd=health_cmd,
+        health_interval_ms=health_interval_ms,
+        health_startup_grace_ms=health_startup_grace_ms,
+        health_fail_threshold=health_fail_threshold,
+    )
 
 
-def discover_all_mesh_pods() -> list[dict]:
-    names = set()
+def discover_all_mesh_pods() -> list[PodSpec]:
+    names: set[str] = set()
     for d in UNIT_DIRS:
         for p in glob.glob(str(d / "pod-mesh-*.service")):
             names.add(Path(p).name[:-8])
-    pods = []
+    pods: list[PodSpec] = []
     for name in sorted(names):
         meta = parse_unit_file_metadata(name)
-        if meta:
+        if meta is not None:
             pods.append(meta)
-    pods.sort(key=lambda x: (1 if x["colocate"] else 0, -x["weight"], x["name"]))
+    pods.sort(key=lambda x: (1 if x.colocate else 0, -x.weight, x.name))
     return pods
 
 
+def build_pod_bundles(pods: list[PodSpec]) -> list[PodBundle]:
+    by_name = {p.name: p for p in pods}
+    root_of: dict[str, str] = {}
+    for p in pods:
+        cur = p.name
+        seen = {cur}
+        while by_name[cur].colocate and by_name[cur].colocate in by_name:
+            nxt = by_name[cur].colocate
+            if nxt in seen:
+                break
+            seen.add(nxt)
+            cur = nxt
+        root_of[p.name] = cur
+
+    grouped: dict[str, list[PodSpec]] = {}
+    for p in pods:
+        grouped.setdefault(root_of[p.name], []).append(p)
+
+    raw_conflicts: dict[str, set[str]] = {bid: set() for bid in grouped}
+    for bid, members in grouped.items():
+        for m in members:
+            for c in m.conflicts:
+                c_root = root_of.get(c, c)
+                if c_root != bid:
+                    raw_conflicts[bid].add(c_root)
+
+    # Symmetrise anti-affinity across existing bundles
+    for bid, cset in list(raw_conflicts.items()):
+        for other in cset:
+            if other in raw_conflicts and other != bid:
+                raw_conflicts[other].add(bid)
+
+    bundles: list[PodBundle] = []
+    for bid, members in grouped.items():
+        root_pod = by_name[bid]
+        children = sorted(
+            (m for m in members if m.name != bid),
+            key=lambda m: (-m.weight, m.name),
+        )
+        ordered_members = (root_pod, *children)
+        bundles.append(
+            PodBundle(
+                bundle_id=bid,
+                members=ordered_members,
+                total_mem_16m=sum(m.req_mem_16m for m in ordered_members),
+                total_cpu_pct=sum(m.req_cpu_pct for m in ordered_members),
+                weight=max(m.weight for m in ordered_members),
+                conflicts=frozenset(raw_conflicts[bid]),
+            )
+        )
+    bundles.sort(key=lambda b: (-b.weight, b.bundle_id))
+    return bundles
+
+
 def encode_safi133_nlri(
-    dst_v6: str, src_v6: str, state_code: int, svc_flag: int, mem_16m: int, cpu_pct: int
+    dst_v6: str | IPv6Address,
+    src_v6: str | IPv6Address,
+    state_code: int,
+    svc_flag: int,
+    mem_16m: int,
+    cpu_pct: int,
 ) -> bytes:
-    dst_bytes = socket.inet_pton(socket.AF_INET6, canon_ipv6(dst_v6))
-    src_bytes = socket.inet_pton(socket.AF_INET6, canon_ipv6(src_v6))
+    dst_bytes = (dst_v6 if isinstance(dst_v6, IPv6Address) else parse_v6(dst_v6)).packed
+    src_bytes = (src_v6 if isinstance(src_v6, IPv6Address) else parse_v6(src_v6)).packed
     body = (
-        b"\x01\x80\x00" + dst_bytes
-        + b"\x02\x80\x00" + src_bytes
-        + struct.pack("!BBB", 3, 0x81, state_code)
-        + struct.pack("!BBH", 5, 0x91, svc_flag)
-        + struct.pack("!BBH", 6, 0x91, mem_16m)
-        + struct.pack("!BBH", 10, 0x91, cpu_pct)
+        b"\x01\x80\x00"
+        + dst_bytes
+        + b"\x02\x80\x00"
+        + src_bytes
+        + FLOWSPEC_NUMERIC_COMPONENTS.pack(
+            3, 0x81, int(state_code),
+            5, 0x91, int(svc_flag),
+            6, 0x91, int(mem_16m),
+            10, 0x91, int(cpu_pct),
+        )
     )
     return struct.pack("!B", len(body)) + body
 
@@ -277,8 +653,8 @@ def encode_safi133_nlri(
 def build_safi133_update(
     is_withdraw: bool,
     svc_flag: int,
-    dst_v6: str,
-    src_v6: str,
+    dst_v6: str | IPv6Address,
+    src_v6: str | IPv6Address,
     state_code: int,
     mem_16m: int,
     cpu_pct: int,
@@ -293,16 +669,126 @@ def build_safi133_update(
         as_path = struct.pack("!BBBBBH", 0x40, 2, 4, 2, 1, local_asn)
         mp_reach = struct.pack("!HBBB", 2, 133, 0, 0) + nlri
         attrs = origin + as_path + struct.pack("!BBB", 0x80, 14, len(mp_reach)) + mp_reach
-    payload = struct.pack("!H", 0) + struct.pack("!H", len(attrs)) + attrs
-    return BGP_MARKER + struct.pack("!HB", 19 + len(payload), 2) + payload
+    payload = struct.pack("!HH", 0, len(attrs)) + attrs
+    return BGP_HEADER_STRUCT.pack(BGP_MARKER, 19 + len(payload), 2) + payload
 
 
-def build_bgp_open_and_keepalive(local_asn: int = LOCAL_ASN) -> bytes:
-    cap_mp = struct.pack("!BBBBHBB", 2, 6, 1, 4, 2, 0, 133)
-    open_body = struct.pack("!BHH4sB", 4, local_asn, 0, socket.inet_aton("127.0.0.2"), len(cap_mp)) + cap_mp
-    open_pdu = BGP_MARKER + struct.pack("!HB", 19 + len(open_body), 1) + open_body
-    keepalive_pdu = BGP_MARKER + struct.pack("!HB", 19, 4)
+def build_safi133_eor() -> bytes:
+    mp_unreach = struct.pack("!HB", 2, 133)
+    attrs = struct.pack("!BBB", 0x80, 15, len(mp_unreach)) + mp_unreach
+    payload = struct.pack("!HH", 0, len(attrs)) + attrs
+    return BGP_HEADER_STRUCT.pack(BGP_MARKER, 19 + len(payload), 2) + payload
+
+
+def build_bgp_open_and_keepalive(
+    local_asn: int = LOCAL_ASN,
+    gr_restart_sec: int = 15,
+) -> bytes:
+    caps = struct.pack("!BBBBHBB", 2, 6, 1, 4, 2, 0, 133)
+    if gr_restart_sec > 0:
+        caps += struct.pack(
+            "!BBBBHHBB",
+            2,
+            8,
+            64,
+            6,
+            gr_restart_sec & 0x0FFF,
+            2,
+            133,
+            0x80,
+        )
+    open_body = (
+        struct.pack("!BHH4sB", 4, local_asn, 0, socket.inet_aton("127.0.0.2"), len(caps))
+        + caps
+    )
+    open_pdu = BGP_HEADER_STRUCT.pack(BGP_MARKER, 19 + len(open_body), 1) + open_body
+    keepalive_pdu = BGP_HEADER_STRUCT.pack(BGP_MARKER, 19, 4)
     return open_pdu + keepalive_pdu
+
+
+def build_notify_packet(
+    action: str,
+    v6: IPv6Address | None,
+    src_v6: IPv6Address,
+    mem_16m: int,
+    cpu_pct: int,
+    local_asn: int = LOCAL_ASN,
+) -> bytes | None:
+    match (action, v6):
+        case ("drain-node", _):
+            return build_safi133_update(
+                True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+                PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn,
+            )
+        case ("undrain-node", _):
+            return build_safi133_update(
+                False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+                PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn,
+            )
+        case (_, None):
+            return None
+        case ("eligible", target_v6):
+            return build_safi133_update(
+                False, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.ELIGIBLE, 0, 0, local_asn=local_asn,
+            )
+        case ("ineligible", target_v6):
+            return build_safi133_update(
+                True, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.ELIGIBLE, 0, 0, local_asn=local_asn,
+            )
+        case ("claim", target_v6):
+            return build_safi133_update(
+                False, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.CLAIM_INTENT, 0, 0, local_asn=local_asn,
+            )
+        case ("unclaim", target_v6):
+            return build_safi133_update(
+                True, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.CLAIM_INTENT, 0, 0, local_asn=local_asn,
+            )
+        case ("announce", target_v6):
+            return build_safi133_update(
+                False, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn,
+            )
+        case ("withdraw", target_v6):
+            return build_safi133_update(
+                True, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn,
+            )
+        case ("ready", target_v6):
+            return build_safi133_update(
+                False, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.READY, 0, 0, local_asn=local_asn,
+            )
+        case ("unready", target_v6):
+            return build_safi133_update(
+                True, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.READY, 0, 0, local_asn=local_asn,
+            )
+        case ("stop-cluster", target_v6):
+            return build_safi133_update(
+                False, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.STOPPED, 0, 0, local_asn=local_asn,
+            )
+        case ("start-cluster", target_v6):
+            return build_safi133_update(
+                True, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.STOPPED, 0, 0, local_asn=local_asn,
+            )
+        case ("veto", target_v6):
+            return build_safi133_update(
+                False, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.VETOED, 0, 0, local_asn=local_asn,
+            )
+        case ("unveto", target_v6):
+            return build_safi133_update(
+                True, ServiceKind.POD_RECORD, target_v6, src_v6,
+                PodWireState.VETOED, 0, 0, local_asn=local_asn,
+            )
+        case _:
+            return None
 
 
 def write_all(fd: int, data: bytes) -> bool:
@@ -332,7 +818,7 @@ def read_bgp_pdu(fd: int) -> bytes | None:
     hdr = recv_exact(fd, 19)
     if not hdr or len(hdr) < 19:
         return None
-    plen = struct.unpack("!H", hdr[16:18])[0]
+    _, plen, _ = BGP_HEADER_STRUCT.unpack_from(hdr, 0)
     if plen > 19:
         rem = recv_exact(fd, plen - 19)
         if not rem:
@@ -341,11 +827,11 @@ def read_bgp_pdu(fd: int) -> bytes | None:
     return hdr
 
 
-def parse_frr_vtysh_stream(raw_out: str) -> tuple[dict, list[dict]]:
+def parse_frr_vtysh_stream(raw_out: str) -> tuple[dict[str, Any], list[FlowSpecRule]]:
     decoder = json.JSONDecoder()
     idx = 0
     n = len(raw_out)
-    docs = []
+    docs: list[Any] = []
     while idx < n:
         while idx < n and raw_out[idx].isspace():
             idx += 1
@@ -358,15 +844,18 @@ def parse_frr_vtysh_stream(raw_out: str) -> tuple[dict, list[dict]]:
         return {}, []
 
     unicast_routes = docs[0].get("routes", {}) if isinstance(docs[0], dict) else {}
-    rules_by_key = {}
+    unicast_v6s: set[IPv6Address] = set()
+    if isinstance(unicast_routes, dict):
+        for k in unicast_routes:
+            try:
+                unicast_v6s.add(parse_v6(str(k)))
+            except (AddressValueError, ValueError):
+                continue
 
-    def clean_prefix(p: str) -> str:
-        base = re.sub(r"/off\s+\d+$", "", p.strip())
-        addr, _, plen = base.partition("/")
-        return f"{canon_ipv6(addr)}/{plen or '128'}"
+    rules_by_key: dict[tuple[IPv6Address, IPv6Address, ServiceKind, PodWireState], FlowSpecRule] = {}
 
     def clean_int(val: str, default: int = 0) -> int:
-        s = val.replace("=", "").strip()
+        s = str(val).replace("=", "").strip()
         return int(s) if s.isdigit() else default
 
     for arr in docs[1:]:
@@ -375,137 +864,319 @@ def parse_frr_vtysh_stream(raw_out: str) -> tuple[dict, list[dict]]:
         for obj in arr:
             if not isinstance(obj, dict) or "to" not in obj or "from" not in obj:
                 continue
-            dst = clean_prefix(obj["to"])
-            src = clean_prefix(obj["from"])
-            if src not in unicast_routes:
+            try:
+                dst = parse_v6(str(obj["to"]))
+                src = parse_v6(str(obj["from"]))
+            except (AddressValueError, ValueError):
                 continue
-            state = clean_int(obj.get("proto", "= 2"), 2)
-            svc = clean_int(obj.get("dstp", "= 0"), 0)
+            if src not in unicast_v6s:
+                continue
+            try:
+                state = PodWireState(clean_int(obj.get("proto", "= 2"), 2))
+                svc = ServiceKind(clean_int(obj.get("dstp", "= 0"), 0))
+            except ValueError:
+                continue
             mem16 = clean_int(obj.get("srcp", "= 0"), 0)
             cpu = clean_int(obj.get("pktlen", "= 0"), 0)
             key = (dst, src, svc, state)
-            rules_by_key[key] = {
-                "dst": dst,
-                "src": src,
-                "state": state,
-                "svc": svc,
-                "mem16": mem16,
-                "cpu": cpu,
-            }
+            rules_by_key[key] = FlowSpecRule(
+                dst=dst,
+                src=src,
+                state=state,
+                svc=svc,
+                mem_16m=mem16,
+                cpu_pct=cpu,
+            )
     return unicast_routes, list(rules_by_key.values())
 
 
-def solve_mesh_actions(
-    self_v6_cidr: str, anchors: list[str], rules: list[dict], pods: list[dict]
-) -> list[tuple[str, str]]:
-    nodes = {}
+def compute_reconcile_plan(
+    self_v6: IPv6Address,
+    anchors: list[IPv6Address],
+    rules: list[FlowSpecRule],
+    pods: list[PodSpec],
+    state: ReconcilerState,
+    now_ms: int,
+    timing: TimingConfig,
+) -> ReconcilePlan:
+    nodes: dict[IPv6Address, HostState] = {}
     for r in rules:
-        if r["svc"] == 0 and r["state"] == 2 and r["mem16"] > 0:
-            nodes[r["src"]] = {
-                "mem": r["mem16"],
-                "cpu": r["cpu"],
-                "max_mem": r["mem16"],
-                "max_cpu": r["cpu"],
-            }
+        if r.svc == ServiceKind.HOST_CAPACITY and r.state == PodWireState.READY and r.mem_16m > 0:
+            nodes[r.src] = HostState(
+                addr=r.src,
+                rem_mem=r.mem_16m,
+                rem_cpu=r.cpu_pct,
+                max_mem=r.mem_16m,
+                max_cpu=r.cpu_pct,
+            )
 
     live_anchors = sum(1 for a in anchors if a in nodes)
-    has_quorum = (self_v6_cidr in nodes) and (live_anchors >= 2)
-    actions = [("start" if has_quorum else "stop", "mesh-quorum.target")]
+    raw_quorum = (self_v6 in nodes) and (2 * live_anchors > len(anchors))
 
-    owners = {}
-    for p in pods:
-        claiming_srcs = sorted(
-            r["src"]
-            for r in rules
-            if r["svc"] == 1 and r["dst"] == p["dst"] and r["state"] == 2 and r["src"] in nodes
+    if raw_quorum:
+        state.last_confirmed_quorum_ms = now_ms
+        state.quorum_active = True
+    elif (
+        state.quorum_active
+        and state.last_confirmed_quorum_ms is not None
+        and 0 <= (now_ms - state.last_confirmed_quorum_ms) < timing.lease_ms
+    ):
+        rem_lease = timing.lease_ms - (now_ms - state.last_confirmed_quorum_ms)
+        return ReconcilePlan(
+            systemd_actions=[("start", "mesh-quorum.target")],
+            notify_actions=[],
+            fence_units=[],
+            next_wakeup_ms=min(1000, max(200, rem_lease)),
         )
-        if claiming_srcs:
-            winner = claiming_srcs[0]
-            owners[p["name"]] = winner
-            nodes[winner]["mem"] -= p["req_mem_16m"]
-            nodes[winner]["cpu"] -= p["req_cpu_pct"]
+    else:
+        state.quorum_active = False
+        systemd_actions: list[tuple[str, str]] = [("stop", "mesh-quorum.target")]
+        for p in pods:
+            systemd_actions.append(("stop", f"mesh-ready@{p.name}.target"))
+            systemd_actions.append(("stop", f"mesh-elect@{p.name}.target"))
 
-    for p in pods:
-        is_stopped = any(
-            r["svc"] == 1 and r["dst"] == p["dst"] and r["state"] == 3 and r["src"] in nodes
+        bundles = build_pod_bundles(pods)
+        intent_set = {
+            r.dst
             for r in rules
-        )
-        if not has_quorum or is_stopped or p["name"] in owners:
-            continue
-
-        veto_hosts = {
-            r["src"]
-            for r in rules
-            if r["svc"] == 1 and r["dst"] == p["dst"] and r["state"] == 4 and r["src"] in nodes
+            if r.svc == ServiceKind.POD_RECORD
+            and r.state == PodWireState.CLAIM_INTENT
+            and r.src == self_v6
         }
-        if p["masked"]:
-            veto_hosts.add(self_v6_cidr)
+        notify_actions: list[tuple[str, str]] = []
+        unclaimed_names: set[str] = set()
+        for b in bundles:
+            if b.bundle_id in state.claiming_since_ms or any(m.v6 in intent_set for m in b.members):
+                for m in b.members:
+                    if m.name not in unclaimed_names:
+                        notify_actions.append(("unclaim", m.name))
+                        unclaimed_names.add(m.name)
+        state.claiming_since_ms.clear()
+        return ReconcilePlan(
+            systemd_actions=systemd_actions,
+            notify_actions=notify_actions,
+            fence_units=[p.name for p in pods],
+            next_wakeup_ms=10_000,
+        )
 
-        if p["colocate"]:
-            co_host = owners.get(p["colocate"])
-            if co_host and co_host in nodes and co_host not in veto_hosts:
-                owners[p["name"]] = co_host
-                nodes[co_host]["mem"] -= p["req_mem_16m"]
-                nodes[co_host]["cpu"] -= p["req_cpu_pct"]
+    # Index per-pod FlowSpec state from live nodes
+    by_v6: dict[IPv6Address, list[PodSpec]] = {}
+    for p in pods:
+        by_v6.setdefault(p.v6, []).append(p)
+
+    eligible_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    veto_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    intent_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    owned_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    ready_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
+    stopped_pods: dict[str, bool] = {p.name: False for p in pods}
+
+    for r in rules:
+        if r.svc != ServiceKind.POD_RECORD or r.src not in nodes:
+            continue
+        matched_pods = by_v6.get(r.dst)
+        if not matched_pods:
+            continue
+        for p in matched_pods:
+            match r.state:
+                case PodWireState.ELIGIBLE:
+                    eligible_srcs[p.name].add(r.src)
+                case PodWireState.VETOED:
+                    veto_srcs[p.name].add(r.src)
+                case PodWireState.CLAIM_INTENT:
+                    intent_srcs[p.name].add(r.src)
+                case PodWireState.OWNED_RUNNING:
+                    owned_srcs[p.name].add(r.src)
+                case PodWireState.READY:
+                    ready_srcs[p.name].add(r.src)
+                    owned_srcs[p.name].add(r.src)
+                case PodWireState.STOPPED:
+                    stopped_pods[p.name] = True
+
+    notify_actions = []
+    next_wakeup_ms = min(3_000, max(500, timing.lease_ms // 4))
+
+    # Reconcile local ELIGIBLE / VETOED drift for every local pod
+    for p in pods:
+        if p.masked or p.failed:
+            if self_v6 in eligible_srcs[p.name]:
+                notify_actions.append(("ineligible", p.name))
+            if self_v6 not in veto_srcs[p.name]:
+                notify_actions.append(("veto", p.name))
+        else:
+            if self_v6 not in eligible_srcs[p.name] and self_v6 not in veto_srcs[p.name]:
+                notify_actions.append(("eligible", p.name))
+
+    bundles = build_pod_bundles(pods)
+    owners: dict[str, IPv6Address] = {}
+    bundle_owners: dict[str, IPv6Address] = {}
+    held_bundles: set[str] = set()
+
+    # Pass 1 & 1b: Existing active owners and ungraceful vs graceful release tracking
+    for b in bundles:
+        root = b.members[0]
+        is_stopped = any(stopped_pods[m.name] for m in b.members)
+        active_owners = sorted(owned_srcs[root.name], key=int)
+        if active_owners:
+            winner = active_owners[0]
+            bundle_owners[b.bundle_id] = winner
+            for m in b.members:
+                owners[m.name] = winner
+            nodes[winner].deduct(b.total_mem_16m, b.total_cpu_pct)
+            state.observed_owners[b.bundle_id] = winner
+            state.ungraceful_lost_ms.pop(b.bundle_id, None)
+            if winner != self_v6 and (
+                b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]
+            ):
+                state.claiming_since_ms.pop(b.bundle_id, None)
+                for m in b.members:
+                    notify_actions.append(("unclaim", m.name))
+        else:
+            prev = state.observed_owners.get(b.bundle_id)
+            if prev is not None:
+                if is_stopped or prev in veto_srcs[root.name]:
+                    state.observed_owners.pop(b.bundle_id, None)
+                    state.ungraceful_lost_ms.pop(b.bundle_id, None)
+                else:
+                    lost_at = state.ungraceful_lost_ms.get(b.bundle_id)
+                    if lost_at is None or lost_at > now_ms:
+                        lost_at = now_ms
+                        state.ungraceful_lost_ms[b.bundle_id] = lost_at
+                    elapsed = now_ms - lost_at
+                    if elapsed < timing.takeover_hold_ms:
+                        held_bundles.add(b.bundle_id)
+                        rem_hold = timing.takeover_hold_ms - elapsed
+                        next_wakeup_ms = min(next_wakeup_ms, max(100, min(1000, rem_hold)))
+                        if b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]:
+                            state.claiming_since_ms.pop(b.bundle_id, None)
+                            for m in b.members:
+                                notify_actions.append(("unclaim", m.name))
+                    else:
+                        state.observed_owners.pop(b.bundle_id, None)
+                        state.ungraceful_lost_ms.pop(b.bundle_id, None)
+
+    # Pass 2: Deterministic placement & two-phase CLAIM_INTENT barrier
+    for b in bundles:
+        root = b.members[0]
+        is_stopped = any(stopped_pods[m.name] for m in b.members)
+        if b.bundle_id in bundle_owners:
+            continue
+        if is_stopped or b.bundle_id in held_bundles:
+            if b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]:
+                state.claiming_since_ms.pop(b.bundle_id, None)
+                for m in b.members:
+                    notify_actions.append(("unclaim", m.name))
             continue
 
-        conflict_hosts = {owners[c] for c in p["conflicts"] if c in owners}
-        forbidden = veto_hosts | conflict_hosts
+        eligible_hosts = set(nodes.keys())
+        for m in b.members:
+            eligible_hosts &= eligible_srcs[m.name] - veto_srcs[m.name]
+            if m.masked or m.failed:
+                eligible_hosts.discard(self_v6)
 
-        eligible = [
-            (
-                -((st["mem"] / st["max_mem"]) + (st["cpu"] / st["max_cpu"])),
-                -st["mem"],
-                -st["cpu"],
-                host_cidr,
-            )
-            for host_cidr, st in nodes.items()
-            if host_cidr not in forbidden
-            and st["mem"] >= p["req_mem_16m"]
-            and st["cpu"] >= p["req_cpu_pct"]
+        forbidden_hosts = {bundle_owners[cid] for cid in b.conflicts if cid in bundle_owners}
+        allowed_hosts = eligible_hosts - forbidden_hosts
+
+        valid_claimants = [
+            h
+            for h in intent_srcs[root.name]
+            if h in allowed_hosts
+            and nodes[h].rem_mem >= b.total_mem_16m
+            and nodes[h].rem_cpu >= b.total_cpu_pct
         ]
-        if eligible:
-            eligible.sort()
-            winner = eligible[0][3]
-            owners[p["name"]] = winner
-            nodes[winner]["mem"] -= p["req_mem_16m"]
-            nodes[winner]["cpu"] -= p["req_cpu_pct"]
+        if valid_claimants:
+            claim_winner = min(valid_claimants, key=int)
+            nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
+            if claim_winner == self_v6:
+                since = state.claiming_since_ms.get(b.bundle_id)
+                if since is None or since > now_ms:
+                    since = now_ms
+                    state.claiming_since_ms[b.bundle_id] = since
+                elapsed = now_ms - since
+                if elapsed >= timing.intent_ms:
+                    bundle_owners[b.bundle_id] = self_v6
+                    for m in b.members:
+                        owners[m.name] = self_v6
+                        notify_actions.append(("announce", m.name))
+                        notify_actions.append(("unclaim", m.name))
+                    state.claiming_since_ms.pop(b.bundle_id, None)
+                    state.observed_owners[b.bundle_id] = self_v6
+                else:
+                    rem_intent = timing.intent_ms - elapsed
+                    next_wakeup_ms = min(next_wakeup_ms, max(100, rem_intent))
+            else:
+                if b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]:
+                    state.claiming_since_ms.pop(b.bundle_id, None)
+                    for m in b.members:
+                        notify_actions.append(("unclaim", m.name))
+        else:
+            if b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]:
+                state.claiming_since_ms.pop(b.bundle_id, None)
+                for m in b.members:
+                    notify_actions.append(("unclaim", m.name))
 
+            candidates = [
+                nodes[h]
+                for h in allowed_hosts
+                if nodes[h].rem_mem >= b.total_mem_16m and nodes[h].rem_cpu >= b.total_cpu_pct
+            ]
+            winner_st = min(candidates, default=None)
+            if winner_st is not None:
+                winner_st.deduct(b.total_mem_16m, b.total_cpu_pct)
+                if winner_st.addr == self_v6:
+                    if timing.intent_ms <= 0:
+                        bundle_owners[b.bundle_id] = self_v6
+                        for m in b.members:
+                            owners[m.name] = self_v6
+                            notify_actions.append(("announce", m.name))
+                        state.observed_owners[b.bundle_id] = self_v6
+                    else:
+                        state.claiming_since_ms[b.bundle_id] = now_ms
+                        for m in b.members:
+                            notify_actions.append(("claim", m.name))
+                        next_wakeup_ms = min(next_wakeup_ms, timing.intent_ms)
+
+    # Pass 3: Emit systemd target actions
+    systemd_actions = [("start", "mesh-quorum.target")]
     for p in pods:
-        is_ready = any(
-            r["svc"] == 1 and r["dst"] == p["dst"] and r["state"] == 2 and r["src"] in nodes
-            for r in rules
+        p_stopped = stopped_pods[p.name]
+        p_ready = bool(ready_srcs[p.name]) and not p_stopped
+        p_elect = (
+            not p_stopped
+            and not p.masked
+            and not p.failed
+            and owners.get(p.name) == self_v6
         )
-        is_stopped = any(
-            r["svc"] == 1 and r["dst"] == p["dst"] and r["state"] == 3 and r["src"] in nodes
-            for r in rules
-        )
-        elect_local = (
-            has_quorum
-            and not is_stopped
-            and not p["masked"]
-            and owners.get(p["name"]) == self_v6_cidr
-        )
-        actions.append(("start" if (has_quorum and is_ready and not is_stopped) else "stop", f"mesh-ready@{p['name']}.target"))
-        actions.append(("start" if elect_local else "stop", f"mesh-elect@{p['name']}.target"))
+        systemd_actions.append(("start" if p_ready else "stop", f"mesh-ready@{p.name}.target"))
+        systemd_actions.append(("start" if p_elect else "stop", f"mesh-elect@{p.name}.target"))
 
-    return actions
+    return ReconcilePlan(
+        systemd_actions=systemd_actions,
+        notify_actions=notify_actions,
+        fence_units=[],
+        next_wakeup_ms=next_wakeup_ms,
+    )
 
 
 def cmd_bootstrap() -> None:
     cfg = load_mesh_config()
-    bgp_pod = str(cfg.get("bgp_pod") or "pod-bgp").strip()
-    if bgp_pod.endswith(".service"):
-        bgp_pod = bgp_pod[:-8]
-    bgp_unit = f"{bgp_pod}.service"
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
     speaker_v6 = canon_ipv6(str(cfg.get("local_speaker_v6") or "fd00::2"))
     speaker_port = int(cfg.get("local_speaker_port", 1791))
     pre_withdraw_hook = str(cfg.get("pre_withdraw_hook") or "").strip()
 
-    for sub in ("stopped", "vetoed"):
-        (STATE_DIR / sub).mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
+    for sub in ("stopped", "vetoed", "ready", "claiming"):
+        (STATE_DIR / sub).mkdir(parents=True, exist_ok=True)
+
+    bmp_sock_path = RUN_UNITS_DIR / "mesh-bmp.socket"
+    was_accept_yes = False
+    if bmp_sock_path.is_file():
+        try:
+            was_accept_yes = "Accept=yes" in bmp_sock_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            pass
 
     hook_line = ""
     if pre_withdraw_hook:
@@ -514,7 +1185,7 @@ def cmd_bootstrap() -> None:
         hook_line = f"ExecStopPost=-/bin/sh -c {shlex.quote(inner_cmd)}\n"
 
     (RUN_UNITS_DIR / "pod-mesh-.service.d").mkdir(parents=True, exist_ok=True)
-    units = {
+    units: dict[Path, str] = {
         RUN_UNITS_DIR / "mesh-quorum.target": (
             "[Unit]\nDescription=MP-BGP SAFI 133 Mesh Quorum Target\n"
         ),
@@ -525,219 +1196,502 @@ def cmd_bootstrap() -> None:
         RUN_UNITS_DIR / "mesh-ready@.target": (
             "[Unit]\nDescription=MP-BGP Cluster-Wide Readiness Indicator for %i\n"
         ),
+        RUN_UNITS_DIR / "mesh-health@.service": (
+            "[Unit]\nDescription=Stage 2 Readiness and Liveness Probe for %i\n"
+            "BindsTo=%i.service\nAfter=%i.service\nPartOf=%i.service\n\n"
+            "[Service]\nType=simple\n"
+            "ExecStart=/usr/lib/systemd/pod-runtime mesh-health %i\n"
+            "Restart=on-failure\nRestartSec=2s\n"
+        ),
+        RUN_UNITS_DIR / "mesh-stepdown@.service": (
+            "[Unit]\nDescription=Automatic Mesh Stepdown on Pod Failure for %i\n\n"
+            "[Service]\nType=oneshot\n"
+            "ExecStart=/usr/lib/systemd/pod-runtime mesh-evict %i\n"
+        ),
         RUN_UNITS_DIR / "pod-mesh-.service.d/10-mesh.conf": (
-            "[Unit]\nBindsTo=mesh-elect@%N.target\nAfter=mesh-elect@%N.target\n\n"
+            "[Unit]\nBindsTo=mesh-elect@%N.target\nAfter=mesh-elect@%N.target\n"
+            "Wants=mesh-health@%N.service\nOnFailure=mesh-stepdown@%N.service\n\n"
             "[Service]\n"
             "ExecStartPost=/usr/lib/systemd/pod-runtime mesh-notify announce %N\n"
+            "ExecStopPost=/usr/lib/systemd/pod-runtime mesh-notify unready %N\n"
             f"{hook_line}"
             "ExecStopPost=/usr/lib/systemd/pod-runtime mesh-notify withdraw %N\n"
         ),
         RUN_UNITS_DIR / "mesh-bmp.socket": (
-            "[Unit]\nDescription=FRR BMP Event Stream Socket\n"
-            f"BindsTo={bgp_unit}\nAfter={bgp_unit}\n\n"
-            f"[Socket]\nListenStream={bmp_listen}\nAccept=yes\nMaxConnections=4\n"
+            "[Unit]\nDescription=FRR BMP Event Stream Socket\n\n"
+            f"[Socket]\nListenStream={bmp_listen}\nAccept=no\nReusePort=yes\n"
         ),
-        RUN_UNITS_DIR / "mesh-bmp@.service": (
-            "[Unit]\nDescription=FRR BMP Event Consumer and Mesh Graph Solver\n"
-            f"BindsTo={bgp_unit}\nAfter={bgp_unit}\n\n"
-            "[Service]\nStandardInput=socket\nStandardOutput=null\nStandardError=journal\n"
-            "ExecStart=/usr/lib/systemd/pod-runtime mesh-bmp\n"
+        RUN_UNITS_DIR / "mesh-bmp.service": (
+            "[Unit]\nDescription=FRR BMP Event Consumer and Mesh Reconciler\n"
+            "Requires=mesh-bmp.socket\nAfter=network-online.target\n\n"
+            "[Service]\nExecStart=/usr/lib/systemd/pod-runtime mesh-bmp\n"
+            "Restart=always\nRestartSec=1s\n"
+            "StandardOutput=journal\nStandardError=journal\n"
         ),
         RUN_UNITS_DIR / "mesh-node.socket": (
-            "[Unit]\nDescription=Local SAFI 133 Host and Pod Claim Speaker Socket\n"
-            f"BindsTo={bgp_unit}\nAfter={bgp_unit}\n\n"
+            "[Unit]\nDescription=Local SAFI 133 Host and Pod Claim Speaker Socket\n\n"
             f"[Socket]\nListenStream=[{speaker_v6}]:{speaker_port}\nFreeBind=yes\nAccept=yes\n"
         ),
         RUN_UNITS_DIR / "mesh-node@.service": (
-            "[Unit]\nDescription=SAFI 133 Host Capacity and Pod Ownership Speaker\n"
-            f"BindsTo={bgp_unit}\nAfter={bgp_unit}\n\n"
+            "[Unit]\nDescription=SAFI 133 Host Capacity and Pod Ownership Speaker\n\n"
             "[Service]\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\n"
             "ExecStart=/usr/lib/systemd/pod-runtime mesh-speak\n"
         ),
     }
     for path, content in units.items():
-        path.write_text(content, encoding="utf-8")
+        atomic_write_text(path, content, mode=0o644)
+
+    (RUN_UNITS_DIR / "mesh-bmp@.service").unlink(missing_ok=True)
 
     ip_bin = shutil.which("ip") or "/usr/sbin/ip"
     subprocess.run(
         [ip_bin, "-6", "route", "replace", "local", f"{speaker_v6}/128", "dev", "lo"],
         check=True,
+        timeout=5,
     )
-    subprocess.run(["/bin/systemctl", "daemon-reload"], check=True)
+    subprocess.run(["/bin/systemctl", "daemon-reload"], check=True, timeout=15)
+
+    if was_accept_yes:
+        subprocess.run(
+            ["/bin/systemctl", "stop", "mesh-bmp@*.service"],
+            check=False,
+            timeout=10,
+        )
+        subprocess.run(
+            ["/bin/systemctl", "restart", "mesh-bmp.socket"],
+            check=False,
+            timeout=10,
+        )
+
     subprocess.run(
-        ["/bin/systemctl", "start", "--no-block", "mesh-bmp.socket", "mesh-node.socket"],
+        ["/bin/systemctl", "start", "--no-block", "mesh-bmp.socket", "mesh-bmp.service", "mesh-node.socket"],
         check=True,
+        timeout=15,
     )
+
+
+def _resolve_unit_v6(unit_prefix: str, explicit_v6: str = "") -> str:
+    if explicit_v6:
+        return canon_ipv6(explicit_v6)
+    if unit_prefix != "local":
+        meta = parse_unit_file_metadata(unit_prefix)
+        if meta is not None:
+            return str(meta.v6)
+        for sub in ("stopped", "vetoed", "ready", "claiming"):
+            sf = STATE_DIR / sub / unit_prefix
+            if sf.is_file():
+                try:
+                    raw = sf.read_text(encoding="utf-8").strip()
+                    if raw:
+                        return canon_ipv6(raw)
+                except (OSError, AddressValueError, ValueError):
+                    pass
+    return ""
 
 
 def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
-    for sub in ("stopped", "vetoed"):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    for sub in ("stopped", "vetoed", "ready", "claiming"):
         (STATE_DIR / sub).mkdir(parents=True, exist_ok=True)
-    unit_prefix = target[:-8] if target.endswith(".service") else target
-    v6 = canon_ipv6(explicit_v6) if explicit_v6 else ""
-    if not v6 and unit_prefix != "local":
-        meta = parse_unit_file_metadata(unit_prefix)
-        if meta:
-            v6 = meta["v6"]
 
-    if action == "stop-cluster":
-        if v6:
-            (STATE_DIR / "stopped" / unit_prefix).write_text(v6, encoding="utf-8")
-    elif action == "start-cluster":
-        sf = STATE_DIR / "stopped" / unit_prefix
-        if not v6 and sf.is_file():
-            v6 = sf.read_text(encoding="utf-8").strip()
-        sf.unlink(missing_ok=True)
-    elif action == "veto":
-        if v6:
-            (STATE_DIR / "vetoed" / unit_prefix).write_text(v6, encoding="utf-8")
-    elif action == "unveto":
-        vf = STATE_DIR / "vetoed" / unit_prefix
-        if not v6 and vf.is_file():
-            v6 = vf.read_text(encoding="utf-8").strip()
-        vf.unlink(missing_ok=True)
-    elif action == "drain-node":
-        (STATE_DIR / "drained").write_text("1", encoding="utf-8")
-    elif action == "undrain-node":
-        (STATE_DIR / "drained").unlink(missing_ok=True)
+    unit_prefix = target[:-8] if target.endswith(".service") else target
+    v6 = _resolve_unit_v6(unit_prefix, explicit_v6)
+
+    match action:
+        case "stop-cluster":
+            if v6:
+                atomic_write_text(STATE_DIR / "stopped" / unit_prefix, v6, mode=0o600)
+        case "start-cluster":
+            (STATE_DIR / "stopped" / unit_prefix).unlink(missing_ok=True)
+        case "veto":
+            if v6:
+                atomic_write_text(STATE_DIR / "vetoed" / unit_prefix, v6, mode=0o600)
+        case "unveto":
+            (STATE_DIR / "vetoed" / unit_prefix).unlink(missing_ok=True)
+        case "ready":
+            if v6:
+                atomic_write_text(STATE_DIR / "ready" / unit_prefix, v6, mode=0o600)
+        case "unready":
+            (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
+        case "claim":
+            if v6:
+                atomic_write_text(STATE_DIR / "claiming" / unit_prefix, v6, mode=0o600)
+        case "unclaim":
+            (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
+        case "withdraw":
+            (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
+            (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
+        case "drain-node":
+            atomic_write_text(STATE_DIR / "drained", "1", mode=0o600)
+        case "undrain-node":
+            (STATE_DIR / "drained").unlink(missing_ok=True)
+        case _:
+            pass
 
     if NOTIFY_SOCK.exists():
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        try:
-            s.setblocking(False)
-            msg = f"{action} {unit_prefix} {v6}".strip() if v6 else f"{action} {unit_prefix}"
-            s.sendto(msg.encode("utf-8"), str(NOTIFY_SOCK))
-        except OSError:
-            pass
-        finally:
-            s.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            try:
+                s.setblocking(False)
+                msg = f"{action} {unit_prefix} {v6}".strip() if v6 else f"{action} {unit_prefix}"
+                s.sendto(msg.encode("utf-8"), str(NOTIFY_SOCK))
+            except OSError:
+                pass
 
 
 def cmd_evict(target: str) -> None:
     unit_prefix = target[:-8] if target.endswith(".service") else target
-    cmd_notify("veto", unit_prefix)
-    subprocess.run(["/bin/systemctl", "mask", "--runtime", f"{unit_prefix}.service"], check=False)
-    subprocess.run(["/bin/systemctl", "stop", f"mesh-elect@{unit_prefix}.target"], check=False)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    (STATE_DIR / "vetoed").mkdir(parents=True, exist_ok=True)
+    v6 = _resolve_unit_v6(unit_prefix)
+    if v6:
+        atomic_write_text(STATE_DIR / "vetoed" / unit_prefix, v6, mode=0o600)
+
+    subprocess.run(
+        ["/bin/systemctl", "mask", "--runtime", f"{unit_prefix}.service"],
+        check=False,
+        timeout=10,
+    )
+    cmd_notify("unready", unit_prefix, v6)
+    cmd_notify("unclaim", unit_prefix, v6)
+    cmd_notify("ineligible", unit_prefix, v6)
+    cmd_notify("veto", unit_prefix, v6)
+    subprocess.run(
+        ["/bin/systemctl", "stop", f"mesh-elect@{unit_prefix}.target"],
+        check=False,
+        timeout=30,
+    )
+    cmd_notify("withdraw", unit_prefix, v6)
 
 
 def cmd_unevict(target: str) -> None:
     unit_prefix = target[:-8] if target.endswith(".service") else target
-    subprocess.run(["/bin/systemctl", "unmask", "--runtime", f"{unit_prefix}.service"], check=False)
-    cmd_notify("unveto", unit_prefix)
+    v6 = _resolve_unit_v6(unit_prefix)
+    subprocess.run(
+        ["/bin/systemctl", "unmask", "--runtime", f"{unit_prefix}.service"],
+        check=False,
+        timeout=10,
+    )
+    subprocess.run(
+        ["/bin/systemctl", "reset-failed", f"{unit_prefix}.service"],
+        check=False,
+        timeout=10,
+    )
+    cmd_notify("unveto", unit_prefix, v6)
+    cmd_notify("eligible", unit_prefix, v6)
+
+
+def cmd_health(target: str) -> None:
+    unit_prefix = target[:-8] if target.endswith(".service") else target
+    cfg = load_mesh_config()
+    timing = timing_from_config(cfg)
+    meta = parse_unit_file_metadata(unit_prefix)
+
+    health_cmd = meta.health_cmd if meta else ""
+    interval_ms = meta.health_interval_ms if (meta and meta.health_interval_ms > 0) else timing.health_interval_ms
+    startup_grace_ms = (
+        meta.health_startup_grace_ms
+        if (meta and meta.health_startup_grace_ms > 0)
+        else timing.health_startup_grace_ms
+    )
+    fail_threshold = (
+        meta.health_fail_threshold
+        if (meta and meta.health_fail_threshold > 0)
+        else timing.health_fail_threshold
+    )
+
+    stop_event = threading.Event()
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    if not health_cmd:
+        cmd_notify("ready", unit_prefix)
+        while not stop_event.wait(timeout=5.0):
+            pass
+        cmd_notify("unready", unit_prefix)
+        return
+
+    started_ms = mono_ms()
+    is_ready = False
+    has_ever_been_ready = False
+    consec_failures = 0
+    probe_timeout_sec = max(5.0, interval_ms / 1000.0)
+
+    while not stop_event.is_set():
+        probe_ok = False
+        try:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", health_cmd],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=probe_timeout_sec,
+            )
+            probe_ok = proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            probe_ok = False
+
+        if stop_event.is_set():
+            break
+
+        if probe_ok:
+            consec_failures = 0
+            if not is_ready:
+                is_ready = True
+                has_ever_been_ready = True
+                cmd_notify("ready", unit_prefix)
+        else:
+            if is_ready:
+                is_ready = False
+                cmd_notify("unready", unit_prefix)
+            if has_ever_been_ready:
+                consec_failures += 1
+                if consec_failures >= fail_threshold:
+                    cmd_evict(unit_prefix)
+                    return
+            elif (mono_ms() - started_ms) >= startup_grace_ms:
+                cmd_evict(unit_prefix)
+                return
+
+        stop_event.wait(timeout=max(0.2, interval_ms / 1000.0))
+
+    if is_ready:
+        cmd_notify("unready", unit_prefix)
 
 
 def cmd_speak() -> None:
     cfg = load_mesh_config()
-    src_v6 = canon_ipv6(cfg["self_v6"])
+    timing = timing_from_config(cfg)
+    src_v6 = parse_v6(cfg["self_v6"])
     local_asn = int(cfg.get("local_asn", LOCAL_ASN))
     mem_16m, cpu_pct = host_allocatable_resources(cfg)
 
-    for sub in ("stopped", "vetoed"):
-        (STATE_DIR / sub).mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
+    for sub in ("stopped", "vetoed", "ready", "claiming"):
+        (STATE_DIR / sub).mkdir(parents=True, exist_ok=True)
 
     if not read_bgp_pdu(0):
         return
-    if not write_all(1, build_bgp_open_and_keepalive(local_asn=local_asn)):
+    if not write_all(
+        1,
+        build_bgp_open_and_keepalive(
+            local_asn=local_asn,
+            gr_restart_sec=timing.gr_restart_sec,
+        ),
+    ):
         return
     if not read_bgp_pdu(0):
         return
 
     if not (STATE_DIR / "drained").exists():
-        if not write_all(1, build_safi133_update(False, 0, src_v6, src_v6, 2, mem_16m, cpu_pct, local_asn=local_asn)):
+        if not write_all(
+            1,
+            build_safi133_update(
+                False,
+                ServiceKind.HOST_CAPACITY,
+                src_v6,
+                src_v6,
+                PodWireState.READY,
+                mem_16m,
+                cpu_pct,
+                local_asn=local_asn,
+            ),
+        ):
             return
 
-    active_out = subprocess.check_output(
+    local_pods = discover_all_mesh_pods()
+    advertised_veto_names: set[str] = set()
+    for p in local_pods:
+        if p.masked or p.failed:
+            state_code = PodWireState.VETOED
+            advertised_veto_names.add(p.name)
+        else:
+            state_code = PodWireState.ELIGIBLE
+        if not write_all(
+            1,
+            build_safi133_update(
+                False,
+                ServiceKind.POD_RECORD,
+                p.v6,
+                src_v6,
+                state_code,
+                0,
+                0,
+                local_asn=local_asn,
+            ),
+        ):
+            return
+
+    active_proc = subprocess.run(
         ["/bin/systemctl", "list-units", "pod-mesh-*.service", "--state=active", "--no-legend", "--plain"],
+        capture_output=True,
         text=True,
+        check=False,
+        timeout=5,
     )
-    for line in active_out.splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        p_pref = parts[0][:-8] if parts[0].endswith(".service") else parts[0]
-        meta = parse_unit_file_metadata(p_pref)
-        if meta:
-            if not write_all(1, build_safi133_update(False, 1, meta["v6"], src_v6, 2, 0, 0, local_asn=local_asn)):
+    if active_proc.returncode == 0:
+        for line in active_proc.stdout.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            p_pref = parts[0][:-8] if parts[0].endswith(".service") else parts[0]
+            meta = parse_unit_file_metadata(p_pref)
+            if meta is not None:
+                if not write_all(
+                    1,
+                    build_safi133_update(
+                        False,
+                        ServiceKind.POD_RECORD,
+                        meta.v6,
+                        src_v6,
+                        PodWireState.OWNED_RUNNING,
+                        0,
+                        0,
+                        local_asn=local_asn,
+                    ),
+                ):
+                    return
+                if (STATE_DIR / "ready" / p_pref).exists():
+                    if not write_all(
+                        1,
+                        build_safi133_update(
+                            False,
+                            ServiceKind.POD_RECORD,
+                            meta.v6,
+                            src_v6,
+                            PodWireState.READY,
+                            0,
+                            0,
+                            local_asn=local_asn,
+                        ),
+                    ):
+                        return
+
+    for sub, st_code in (
+        ("claiming", PodWireState.CLAIM_INTENT),
+        ("stopped", PodWireState.STOPPED),
+        ("vetoed", PodWireState.VETOED),
+    ):
+        for fpath in sorted((STATE_DIR / sub).glob("*")):
+            if sub == "vetoed" and fpath.name in advertised_veto_names:
+                continue
+            try:
+                raw_v6 = fpath.read_text(encoding="utf-8").strip()
+                if not raw_v6:
+                    continue
+                pv6 = parse_v6(raw_v6)
+            except (OSError, AddressValueError, ValueError):
+                continue
+            if not write_all(
+                1,
+                build_safi133_update(
+                    False,
+                    ServiceKind.POD_RECORD,
+                    pv6,
+                    src_v6,
+                    st_code,
+                    0,
+                    0,
+                    local_asn=local_asn,
+                ),
+            ):
                 return
 
-    for p in discover_all_mesh_pods():
-        if p["masked"]:
-            if not write_all(1, build_safi133_update(False, 1, p["v6"], src_v6, 4, 0, 0, local_asn=local_asn)):
-                return
-
-    for sf in (STATE_DIR / "stopped").glob("*"):
-        v6 = sf.read_text(encoding="utf-8").strip()
-        if v6:
-            if not write_all(1, build_safi133_update(False, 1, v6, src_v6, 3, 0, 0, local_asn=local_asn)):
-                return
+    if not write_all(1, build_safi133_eor()):
+        return
 
     NOTIFY_SOCK.unlink(missing_ok=True)
-    dgram = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    dgram.bind(str(NOTIFY_SOCK))
-    os.chmod(NOTIFY_SOCK, 0o600)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as dgram:
+        dgram.bind(str(NOTIFY_SOCK))
+        os.chmod(NOTIFY_SOCK, 0o600)
 
-    sel = selectors.DefaultSelector()
-    sel.register(0, selectors.EVENT_READ, "bgp")
-    sel.register(dgram, selectors.EVENT_READ, "notify")
+        with selectors.DefaultSelector() as sel:
+            sel.register(0, selectors.EVENT_READ, "bgp")
+            sel.register(dgram, selectors.EVENT_READ, "notify")
 
+            try:
+                while True:
+                    for key, _ in sel.select():
+                        if key.data == "bgp":
+                            if not read_bgp_pdu(0):
+                                return
+                        elif key.data == "notify":
+                            msg, _ = dgram.recvfrom(1024)
+                            tokens = msg.decode("utf-8", errors="ignore").strip().split()
+                            match tokens:
+                                case [act, p_pref, *rest]:
+                                    target_v6: IPv6Address | None = None
+                                    if rest:
+                                        try:
+                                            target_v6 = parse_v6(rest[0])
+                                        except (AddressValueError, ValueError):
+                                            target_v6 = None
+                                    if target_v6 is None and act not in ("drain-node", "undrain-node"):
+                                        resolved = _resolve_unit_v6(p_pref)
+                                        if resolved:
+                                            try:
+                                                target_v6 = parse_v6(resolved)
+                                            except (AddressValueError, ValueError):
+                                                target_v6 = None
+                                    pkt = build_notify_packet(
+                                        act,
+                                        target_v6,
+                                        src_v6,
+                                        mem_16m,
+                                        cpu_pct,
+                                        local_asn=local_asn,
+                                    )
+                                    if pkt is not None and not write_all(1, pkt):
+                                        return
+                                case _:
+                                    continue
+            finally:
+                NOTIFY_SOCK.unlink(missing_ok=True)
+
+
+def bmp_mirror_contains_update(payload: bytes | bytearray | memoryview) -> bool:
+    mv = memoryview(payload)
+    if len(mv) < 42:
+        return True
+    off = 42
+    while off + 4 <= len(mv):
+        tlv_type, tlv_len = BMP_TLV_STRUCT.unpack_from(mv, off)
+        off += 4
+        if off + tlv_len > len(mv):
+            break
+        val = mv[off : off + tlv_len]
+        off += tlv_len
+        if tlv_type == 0 and len(val) >= 19 and val[:16] == BGP_MARKER:
+            bgp_type = val[18]
+            if bgp_type == 4:
+                return False
+            return True
+    return False
+
+
+def _bmp_frame_should_reconcile(bmp_type_raw: int, payload: memoryview) -> bool:
     try:
-        while True:
-            for key, _ in sel.select():
-                if key.data == "bgp":
-                    if not read_bgp_pdu(0):
-                        return
-                elif key.data == "notify":
-                    msg, _ = dgram.recvfrom(1024)
-                    parts = msg.decode("utf-8", errors="ignore").strip().split()
-                    if len(parts) < 2:
-                        continue
-                    act, p_pref = parts[0], parts[1]
-                    explicit_v6 = canon_ipv6(parts[2]) if len(parts) >= 3 else ""
-                    if act == "drain-node":
-                        if not write_all(1, build_safi133_update(True, 0, src_v6, src_v6, 2, mem_16m, cpu_pct, local_asn=local_asn)):
-                            return
-                        continue
-                    if act == "undrain-node":
-                        if not write_all(1, build_safi133_update(False, 0, src_v6, src_v6, 2, mem_16m, cpu_pct, local_asn=local_asn)):
-                            return
-                        continue
-                    v6 = explicit_v6
-                    if not v6:
-                        meta = parse_unit_file_metadata(p_pref)
-                        v6 = meta["v6"] if meta else ""
-                    if not v6 and (STATE_DIR / "stopped" / p_pref).is_file():
-                        v6 = (STATE_DIR / "stopped" / p_pref).read_text(encoding="utf-8").strip()
-                    if not v6 and (STATE_DIR / "vetoed" / p_pref).is_file():
-                        v6 = (STATE_DIR / "vetoed" / p_pref).read_text(encoding="utf-8").strip()
-                    if not v6:
-                        continue
-                    if act == "announce":
-                        pkt = build_safi133_update(False, 1, v6, src_v6, 2, 0, 0, local_asn=local_asn)
-                    elif act == "withdraw":
-                        pkt = build_safi133_update(True, 1, v6, src_v6, 2, 0, 0, local_asn=local_asn)
-                    elif act == "stop-cluster":
-                        pkt = build_safi133_update(False, 1, v6, src_v6, 3, 0, 0, local_asn=local_asn)
-                    elif act == "start-cluster":
-                        pkt = build_safi133_update(True, 1, v6, src_v6, 3, 0, 0, local_asn=local_asn)
-                    elif act == "veto":
-                        pkt = build_safi133_update(False, 1, v6, src_v6, 4, 0, 0, local_asn=local_asn)
-                    elif act == "unveto":
-                        pkt = build_safi133_update(True, 1, v6, src_v6, 4, 0, 0, local_asn=local_asn)
-                    else:
-                        continue
-                    if not write_all(1, pkt):
-                        return
-    finally:
-        dgram.close()
-        NOTIFY_SOCK.unlink(missing_ok=True)
+        bmp_type = BmpMessageType(bmp_type_raw)
+    except ValueError:
+        return False
+    match bmp_type:
+        case BmpMessageType.ROUTE_MONITORING | BmpMessageType.PEER_DOWN | BmpMessageType.PEER_UP:
+            return True
+        case BmpMessageType.ROUTE_MIRRORING:
+            return bmp_mirror_contains_update(payload)
+        case _:
+            return False
 
 
 def read_one_bmp_frame(fd: int) -> tuple[bool, bool]:
     hdr = recv_exact(fd, 6)
     if not hdr or len(hdr) < 6:
         return (False, False)
-    _, mlen, bmp_type = struct.unpack("!BIB", hdr)
+    _, mlen, bmp_type_raw = BMP_HEADER_STRUCT.unpack_from(hdr, 0)
     if mlen < 6:
         return (False, False)
     payload = b""
@@ -745,107 +1699,278 @@ def read_one_bmp_frame(fd: int) -> tuple[bool, bool]:
         payload = recv_exact(fd, mlen - 6)
         if not payload or len(payload) < mlen - 6:
             return (False, False)
-    if bmp_type in (0, 2, 3):
-        return (True, True)
-    if bmp_type == 6:
-        if len(payload) < 42:
-            return (True, True)
-        off = 42
-        while off + 4 <= len(payload):
-            tlv_type, tlv_len = struct.unpack("!HH", payload[off : off + 4])
-            off += 4
-            val = payload[off : off + tlv_len]
-            off += tlv_len
-            if tlv_type == 0 and len(val) >= 19 and val[:16] == BGP_MARKER:
-                bgp_type = val[18]
-                if bgp_type == 4:
-                    return (True, False)
-                return (True, True)
-        return (True, False)
-    return (True, False)
+    with memoryview(payload) as mv:
+        return (True, _bmp_frame_should_reconcile(bmp_type_raw, mv))
 
 
-def reconcile_once() -> None:
-    cfg = load_mesh_config()
-    self_v6_cidr = f"{canon_ipv6(cfg['self_v6'])}/128"
-    anchors = [f"{canon_ipv6(a)}/128" for a in cfg.get("anchors", [])]
-    bgp_pod = str(cfg.get("bgp_pod") or "pod-bgp").strip()
-    if bgp_pod.endswith(".service"):
-        bgp_pod = bgp_pod[:-8]
+def consume_bmp_buffer(buf: bytearray) -> bool:
+    need_reconcile = False
+    while len(buf) >= 6:
+        _, mlen, bmp_type_raw = BMP_HEADER_STRUCT.unpack_from(buf, 0)
+        if mlen < 6:
+            raise ValueError(f"Invalid BMP message length: {mlen}")
+        if len(buf) < mlen:
+            break
+        with memoryview(buf) as mv:
+            if _bmp_frame_should_reconcile(bmp_type_raw, mv[6:mlen]):
+                need_reconcile = True
+        del buf[:mlen]
+    return need_reconcile
 
+
+def fence_local_pods(fence_units: list[str], fence_stop_ms: int) -> None:
+    if not fence_units:
+        return
     try:
         proc = subprocess.run(
             [
-                "/usr/bin/systemd-run", "-M", bgp_pod, "-q", "--collect", "--pipe", "--wait",
-                "pod-exec", "bgpd", "vtysh",
-                "-c", "show bgp ipv6 unicast json",
-                "-c", "show bgp ipv6 flowspec detail json",
+                "/bin/systemctl",
+                "list-units",
+                "pod-mesh-*.service",
+                "--state=active,activating,deactivating",
+                "--no-legend",
+                "--plain",
             ],
             capture_output=True,
             text=True,
             check=False,
-            timeout=10,
+            timeout=3,
         )
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return
     if proc.returncode != 0:
         return
 
-    _, rules = parse_frr_vtysh_stream(proc.stdout)
+    active_prefixes: set[str] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if parts:
+            u = parts[0]
+            active_prefixes.add(u[:-8] if u.endswith(".service") else u)
+
+    stop_timeout = max(1.0, fence_stop_ms / 1000.0)
+    for unit_prefix in fence_units:
+        if unit_prefix not in active_prefixes:
+            continue
+        try:
+            subprocess.run(
+                ["/bin/systemctl", "stop", f"mesh-elect@{unit_prefix}.target", f"{unit_prefix}.service"],
+                check=False,
+                timeout=stop_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            check_proc = subprocess.run(
+                ["/bin/systemctl", "is-active", "--quiet", f"{unit_prefix}.service"],
+                check=False,
+                timeout=2,
+            )
+            if check_proc.returncode == 0:
+                subprocess.run(
+                    ["/bin/systemctl", "kill", "--signal=SIGKILL", f"{unit_prefix}.service"],
+                    check=False,
+                    timeout=2,
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def reconcile_once(state: ReconcilerState | None = None) -> int:
+    cfg = load_mesh_config()
+    timing = timing_from_config(cfg)
+    self_v6 = parse_v6(cfg["self_v6"])
+    anchors = [parse_v6(a) for a in cfg.get("anchors", [])]
+    bgp_pod = str(cfg.get("bgp_pod") or "pod-bgp").strip()
+    if bgp_pod.endswith(".service"):
+        bgp_pod = bgp_pod[:-8]
+
+    now_ms = mono_ms()
+    if state is None:
+        state = load_reconciler_state(now_ms)
+
+    rules: list[FlowSpecRule] = []
+    try:
+        proc = subprocess.run(
+            [
+                "/usr/bin/systemd-run",
+                "-M",
+                bgp_pod,
+                "-q",
+                "--collect",
+                "--pipe",
+                "--wait",
+                "pod-exec",
+                "bgpd",
+                "vtysh",
+                "-c",
+                "show bgp ipv6 unicast json",
+                "-c",
+                "show bgp ipv6 flowspec detail json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            _, rules = parse_frr_vtysh_stream(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        rules = []
+
     pods = discover_all_mesh_pods()
-    for act, unit in solve_mesh_actions(self_v6_cidr, anchors, rules, pods):
-        subprocess.run(["/bin/systemctl", "--no-block", act, unit], check=False)
+    plan = compute_reconcile_plan(self_v6, anchors, rules, pods, state, now_ms, timing)
+    save_reconciler_state(state)
+
+    for act, unit_pref in plan.notify_actions:
+        cmd_notify(act, unit_pref)
+    for act, unit in plan.systemd_actions:
+        try:
+            subprocess.run(["/bin/systemctl", "--no-block", act, unit], check=False, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if plan.fence_units:
+        fence_local_pods(plan.fence_units, timing.fence_stop_ms)
+    return plan.next_wakeup_ms
+
+
+def _open_bmp_listen_socket(bmp_listen: str) -> socket.socket:
+    listen_fds = int(os.environ.get("LISTEN_FDS", "0") or "0")
+    listen_pid = int(os.environ.get("LISTEN_PID", "0") or "0")
+    if listen_fds >= 1 and (listen_pid == 0 or listen_pid == os.getpid()):
+        family = socket.AF_INET6 if bmp_listen.startswith("[") else socket.AF_INET
+        sock = socket.fromfd(3, family, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        return sock
+
+    if bmp_listen.startswith("["):
+        host_part, _, port_part = bmp_listen[1:].partition("]:")
+        family = socket.AF_INET6
+    else:
+        host_part, _, port_part = bmp_listen.rpartition(":")
+        family = socket.AF_INET
+    port = int(port_part)
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host_part, port))
+    sock.listen(8)
+    sock.setblocking(False)
+    return sock
+
+
+def compute_bmp_wait_ms(
+    now_ms: int,
+    next_reconcile_deadline_ms: int,
+    coalesce_deadline_ms: int | None,
+) -> int:
+    target_ms = (
+        min(next_reconcile_deadline_ms, coalesce_deadline_ms)
+        if coalesce_deadline_ms is not None
+        else next_reconcile_deadline_ms
+    )
+    return max(0, target_ms - now_ms)
 
 
 def cmd_bmp() -> None:
-    reconcile_once()
-    sel = selectors.DefaultSelector()
-    sel.register(0, selectors.EVENT_READ)
-    try:
-        while True:
-            events = sel.select(timeout=10.0)
-            if not events:
-                reconcile_once()
-                continue
-            ok, should_reconcile = read_one_bmp_frame(0)
-            if not ok:
-                return
-            need_reconcile = should_reconcile
-            deadline = time.monotonic() + 0.35
+    cfg = load_mesh_config()
+    bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
+    state = load_reconciler_state(mono_ms())
+    next_wake_ms = reconcile_once(state)
+    next_reconcile_deadline_ms = mono_ms() + next_wake_ms
+    coalesce_deadline_ms: int | None = None
+
+    with _open_bmp_listen_socket(bmp_listen) as listen_sock, selectors.DefaultSelector() as sel:
+        sel.register(listen_sock, selectors.EVENT_READ, "accept")
+        clients: dict[int, tuple[socket.socket, bytearray]] = {}
+
+        try:
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                if not sel.select(timeout=min(0.15, remaining)):
-                    break
-                ok, sr = read_one_bmp_frame(0)
-                if not ok:
-                    return
-                need_reconcile |= sr
-            if need_reconcile:
-                reconcile_once()
-    finally:
-        sel.close()
+                wait_ms = compute_bmp_wait_ms(
+                    mono_ms(),
+                    next_reconcile_deadline_ms,
+                    coalesce_deadline_ms,
+                )
+                events = sel.select(timeout=wait_ms / 1000.0)
+
+                for key, _ in events:
+                    if key.data == "accept":
+                        try:
+                            conn, _ = listen_sock.accept()
+                            conn.setblocking(False)
+                            clients[conn.fileno()] = (conn, bytearray())
+                            sel.register(conn, selectors.EVENT_READ, "client")
+                        except OSError:
+                            pass
+                    else:
+                        conn = key.fileobj
+                        assert isinstance(conn, socket.socket)
+                        fd = conn.fileno()
+                        _, buf = clients[fd]
+                        closed = False
+                        try:
+                            while True:
+                                chunk = conn.recv(65536)
+                                if not chunk:
+                                    closed = True
+                                    break
+                                buf.extend(chunk)
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            closed = True
+
+                        try:
+                            if buf and consume_bmp_buffer(buf):
+                                if coalesce_deadline_ms is None:
+                                    coalesce_deadline_ms = mono_ms() + 350
+                        except ValueError:
+                            closed = True
+
+                        if closed:
+                            sel.unregister(conn)
+                            clients.pop(fd, None)
+                            conn.close()
+
+                now = mono_ms()
+                if (
+                    not events
+                    or now >= next_reconcile_deadline_ms
+                    or (coalesce_deadline_ms is not None and now >= coalesce_deadline_ms)
+                ):
+                    next_wake_ms = reconcile_once(state)
+                    coalesce_deadline_ms = None
+                    next_reconcile_deadline_ms = mono_ms() + next_wake_ms
+        finally:
+            for conn, _ in list(clients.values()):
+                try:
+                    sel.unregister(conn)
+                except Exception:
+                    pass
+                conn.close()
 
 
 def main() -> None:
     if len(sys.argv) < 2:
-        sys.exit("Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict>")
-    sub = sys.argv[1]
-    if sub == "bootstrap":
-        cmd_bootstrap()
-    elif sub == "speak":
-        cmd_speak()
-    elif sub == "bmp":
-        cmd_bmp()
-    elif sub == "notify" and len(sys.argv) >= 4:
-        cmd_notify(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) >= 5 else "")
-    elif sub == "evict" and len(sys.argv) >= 3:
-        cmd_evict(sys.argv[2])
-    elif sub == "unevict" and len(sys.argv) >= 3:
-        cmd_unevict(sys.argv[2])
-    else:
-        sys.exit(f"Unknown or incomplete subcommand: {sys.argv[1:]}")
+        sys.exit("Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict|health>")
+    match sys.argv[1:]:
+        case ["bootstrap"]:
+            cmd_bootstrap()
+        case ["speak"]:
+            cmd_speak()
+        case ["bmp"]:
+            cmd_bmp()
+        case ["notify", act, target]:
+            cmd_notify(act, target, "")
+        case ["notify", act, target, explicit_v6]:
+            cmd_notify(act, target, explicit_v6)
+        case ["evict", target]:
+            cmd_evict(target)
+        case ["unevict", target]:
+            cmd_unevict(target)
+        case ["health", target]:
+            cmd_health(target)
+        case _:
+            sys.exit(f"Unknown or incomplete subcommand: {sys.argv[1:]}")
 
 
 if __name__ == "__main__":
