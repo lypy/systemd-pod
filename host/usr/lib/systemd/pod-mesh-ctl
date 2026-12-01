@@ -717,6 +717,9 @@ def build_notify_packet(
     match (action, v6):
         case ("drain-node", _):
             return build_safi133_update(
+                False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+                PodWireState.STOPPED, 0, 0, local_asn=local_asn,
+            ) + build_safi133_update(
                 True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
                 PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn,
             )
@@ -724,6 +727,9 @@ def build_notify_packet(
             return build_safi133_update(
                 False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
                 PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn,
+            ) + build_safi133_update(
+                True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+                PodWireState.STOPPED, 0, 0, local_asn=local_asn,
             )
         case (_, None):
             return None
@@ -898,10 +904,22 @@ def compute_reconcile_plan(
     state: ReconcilerState,
     now_ms: int,
     timing: TimingConfig,
+    local_drained: bool = False,
 ) -> ReconcilePlan:
+    drained_nodes: set[IPv6Address] = {
+        r.src
+        for r in rules
+        if r.svc == ServiceKind.HOST_CAPACITY and r.state == PodWireState.STOPPED
+    }
     nodes: dict[IPv6Address, HostState] = {}
     for r in rules:
-        if r.svc == ServiceKind.HOST_CAPACITY and r.state == PodWireState.READY and r.mem_16m > 0:
+        if (
+            r.svc == ServiceKind.HOST_CAPACITY
+            and r.state == PodWireState.READY
+            and r.mem_16m > 0
+            and r.cpu_pct > 0
+            and r.src not in drained_nodes
+        ):
             nodes[r.src] = HostState(
                 addr=r.src,
                 rem_mem=r.mem_16m,
@@ -910,14 +928,16 @@ def compute_reconcile_plan(
                 max_cpu=r.cpu_pct,
             )
 
-    live_anchors = sum(1 for a in anchors if a in nodes)
-    raw_quorum = (self_v6 in nodes) and (2 * live_anchors > len(anchors))
+    live_hosts = set(nodes.keys()) | drained_nodes
+    live_anchors = sum(1 for a in anchors if a in live_hosts)
+    raw_quorum = (self_v6 in live_hosts) and (2 * live_anchors > len(anchors))
 
     if raw_quorum:
         state.last_confirmed_quorum_ms = now_ms
         state.quorum_active = True
     elif (
-        state.quorum_active
+        not local_drained
+        and state.quorum_active
         and state.last_confirmed_quorum_ms is not None
         and 0 <= (now_ms - state.last_confirmed_quorum_ms) < timing.lease_ms
     ):
@@ -926,7 +946,7 @@ def compute_reconcile_plan(
             systemd_actions=[("start", "mesh-quorum.target")],
             notify_actions=[],
             fence_units=[],
-            next_wakeup_ms=min(1000, max(200, rem_lease)),
+            next_wakeup_ms=min(1000, max(50, rem_lease)),
         )
     else:
         state.quorum_active = False
@@ -972,7 +992,7 @@ def compute_reconcile_plan(
     stopped_pods: dict[str, bool] = {p.name: False for p in pods}
 
     for r in rules:
-        if r.svc != ServiceKind.POD_RECORD or r.src not in nodes:
+        if r.svc != ServiceKind.POD_RECORD or r.src not in live_hosts:
             continue
         matched_pods = by_v6.get(r.dst)
         if not matched_pods:
@@ -1014,27 +1034,34 @@ def compute_reconcile_plan(
 
     # Pass 1 & 1b: Existing active owners and ungraceful vs graceful release tracking
     for b in bundles:
-        root = b.members[0]
         is_stopped = any(stopped_pods[m.name] for m in b.members)
-        active_owners = sorted(owned_srcs[root.name], key=int)
+        active_owners = sorted({h for m in b.members for h in owned_srcs[m.name]}, key=int)
         if active_owners:
             winner = active_owners[0]
             bundle_owners[b.bundle_id] = winner
-            for m in b.members:
-                owners[m.name] = winner
-            nodes[winner].deduct(b.total_mem_16m, b.total_cpu_pct)
+            if winner in nodes:
+                nodes[winner].deduct(b.total_mem_16m, b.total_cpu_pct)
             state.observed_owners[b.bundle_id] = winner
             state.ungraceful_lost_ms.pop(b.bundle_id, None)
-            if winner != self_v6 and (
-                b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]
-            ):
+            winner_vetoed = (
+                winner in drained_nodes
+                or any(winner in veto_srcs[m.name] for m in b.members)
+                or (
+                    winner == self_v6
+                    and (local_drained or any(m.masked or m.failed for m in b.members))
+                )
+            )
+            if not is_stopped and not winner_vetoed:
+                for m in b.members:
+                    owners[m.name] = winner
+            if b.bundle_id in state.claiming_since_ms or any(self_v6 in intent_srcs[m.name] for m in b.members):
                 state.claiming_since_ms.pop(b.bundle_id, None)
                 for m in b.members:
                     notify_actions.append(("unclaim", m.name))
         else:
             prev = state.observed_owners.get(b.bundle_id)
             if prev is not None:
-                if is_stopped or prev in veto_srcs[root.name]:
+                if is_stopped or prev in drained_nodes or any(prev in veto_srcs[m.name] for m in b.members):
                     state.observed_owners.pop(b.bundle_id, None)
                     state.ungraceful_lost_ms.pop(b.bundle_id, None)
                 else:
@@ -1047,7 +1074,7 @@ def compute_reconcile_plan(
                         held_bundles.add(b.bundle_id)
                         rem_hold = timing.takeover_hold_ms - elapsed
                         next_wakeup_ms = min(next_wakeup_ms, max(100, min(1000, rem_hold)))
-                        if b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]:
+                        if b.bundle_id in state.claiming_since_ms or any(self_v6 in intent_srcs[m.name] for m in b.members):
                             state.claiming_since_ms.pop(b.bundle_id, None)
                             for m in b.members:
                                 notify_actions.append(("unclaim", m.name))
@@ -1062,13 +1089,15 @@ def compute_reconcile_plan(
         if b.bundle_id in bundle_owners:
             continue
         if is_stopped or b.bundle_id in held_bundles:
-            if b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]:
+            if b.bundle_id in state.claiming_since_ms or any(self_v6 in intent_srcs[m.name] for m in b.members):
                 state.claiming_since_ms.pop(b.bundle_id, None)
                 for m in b.members:
                     notify_actions.append(("unclaim", m.name))
             continue
 
         eligible_hosts = set(nodes.keys())
+        if local_drained:
+            eligible_hosts.discard(self_v6)
         for m in b.members:
             eligible_hosts &= eligible_srcs[m.name] - veto_srcs[m.name]
             if m.masked or m.failed:
@@ -1087,6 +1116,7 @@ def compute_reconcile_plan(
         if valid_claimants:
             claim_winner = min(valid_claimants, key=int)
             nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
+            bundle_owners[b.bundle_id] = claim_winner
             if claim_winner == self_v6:
                 since = state.claiming_since_ms.get(b.bundle_id)
                 if since is None or since > now_ms:
@@ -1094,7 +1124,6 @@ def compute_reconcile_plan(
                     state.claiming_since_ms[b.bundle_id] = since
                 elapsed = now_ms - since
                 if elapsed >= timing.intent_ms:
-                    bundle_owners[b.bundle_id] = self_v6
                     for m in b.members:
                         owners[m.name] = self_v6
                         notify_actions.append(("announce", m.name))
@@ -1105,12 +1134,12 @@ def compute_reconcile_plan(
                     rem_intent = timing.intent_ms - elapsed
                     next_wakeup_ms = min(next_wakeup_ms, max(100, rem_intent))
             else:
-                if b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]:
+                if b.bundle_id in state.claiming_since_ms or any(self_v6 in intent_srcs[m.name] for m in b.members):
                     state.claiming_since_ms.pop(b.bundle_id, None)
                     for m in b.members:
                         notify_actions.append(("unclaim", m.name))
         else:
-            if b.bundle_id in state.claiming_since_ms or self_v6 in intent_srcs[root.name]:
+            if b.bundle_id in state.claiming_since_ms or any(self_v6 in intent_srcs[m.name] for m in b.members):
                 state.claiming_since_ms.pop(b.bundle_id, None)
                 for m in b.members:
                     notify_actions.append(("unclaim", m.name))
@@ -1123,9 +1152,9 @@ def compute_reconcile_plan(
             winner_st = min(candidates, default=None)
             if winner_st is not None:
                 winner_st.deduct(b.total_mem_16m, b.total_cpu_pct)
+                bundle_owners[b.bundle_id] = winner_st.addr
                 if winner_st.addr == self_v6:
                     if timing.intent_ms <= 0:
-                        bundle_owners[b.bundle_id] = self_v6
                         for m in b.members:
                             owners[m.name] = self_v6
                             notify_actions.append(("announce", m.name))
@@ -1487,21 +1516,30 @@ def cmd_speak() -> None:
     if not read_bgp_pdu(0):
         return
 
-    if not (STATE_DIR / "drained").exists():
-        if not write_all(
-            1,
-            build_safi133_update(
-                False,
-                ServiceKind.HOST_CAPACITY,
-                src_v6,
-                src_v6,
-                PodWireState.READY,
-                mem_16m,
-                cpu_pct,
-                local_asn=local_asn,
-            ),
-        ):
-            return
+    if (STATE_DIR / "drained").exists():
+        host_cap_pkt = build_safi133_update(
+            False,
+            ServiceKind.HOST_CAPACITY,
+            src_v6,
+            src_v6,
+            PodWireState.STOPPED,
+            0,
+            0,
+            local_asn=local_asn,
+        )
+    else:
+        host_cap_pkt = build_safi133_update(
+            False,
+            ServiceKind.HOST_CAPACITY,
+            src_v6,
+            src_v6,
+            PodWireState.READY,
+            mem_16m,
+            cpu_pct,
+            local_asn=local_asn,
+        )
+    if not write_all(1, host_cap_pkt):
+        return
 
     local_pods = discover_all_mesh_pods()
     advertised_veto_names: set[str] = set()
@@ -1721,6 +1759,9 @@ def consume_bmp_buffer(buf: bytearray) -> bool:
 def fence_local_pods(fence_units: list[str], fence_stop_ms: int) -> None:
     if not fence_units:
         return
+    deadline_ms = mono_ms() + max(500, fence_stop_ms)
+    list_timeout = min(1.0, max(0.3, (deadline_ms - mono_ms()) / 1000.0))
+    target_units = list(fence_units)
     try:
         proc = subprocess.run(
             [
@@ -1734,46 +1775,44 @@ def fence_local_pods(fence_units: list[str], fence_stop_ms: int) -> None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=3,
+            timeout=list_timeout,
+        )
+        if proc.returncode == 0:
+            active_prefixes: set[str] = set()
+            for line in proc.stdout.splitlines():
+                parts = line.split()
+                if parts:
+                    u = parts[0]
+                    active_prefixes.add(u[:-8] if u.endswith(".service") else u)
+            target_units = [u for u in fence_units if u in active_prefixes]
+            if not target_units:
+                return
+    except (OSError, subprocess.TimeoutExpired):
+        target_units = list(fence_units)
+
+    kill_reserve_ms = min(1_000, max(250, fence_stop_ms // 4))
+    units_to_stop = [u for p in target_units for u in (f"mesh-elect@{p}.target", f"{p}.service")]
+    service_units = [f"{p}.service" for p in target_units]
+
+    stop_budget_sec = max(0.25, ((deadline_ms - kill_reserve_ms) - mono_ms()) / 1000.0)
+    try:
+        subprocess.run(
+            ["/bin/systemctl", "stop", *units_to_stop],
+            check=False,
+            timeout=stop_budget_sec,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return
-    if proc.returncode != 0:
-        return
+        pass
 
-    active_prefixes: set[str] = set()
-    for line in proc.stdout.splitlines():
-        parts = line.split()
-        if parts:
-            u = parts[0]
-            active_prefixes.add(u[:-8] if u.endswith(".service") else u)
-
-    stop_timeout = max(1.0, fence_stop_ms / 1000.0)
-    for unit_prefix in fence_units:
-        if unit_prefix not in active_prefixes:
-            continue
-        try:
-            subprocess.run(
-                ["/bin/systemctl", "stop", f"mesh-elect@{unit_prefix}.target", f"{unit_prefix}.service"],
-                check=False,
-                timeout=stop_timeout,
-            )
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            check_proc = subprocess.run(
-                ["/bin/systemctl", "is-active", "--quiet", f"{unit_prefix}.service"],
-                check=False,
-                timeout=2,
-            )
-            if check_proc.returncode == 0:
-                subprocess.run(
-                    ["/bin/systemctl", "kill", "--signal=SIGKILL", f"{unit_prefix}.service"],
-                    check=False,
-                    timeout=2,
-                )
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    try:
+        subprocess.run(
+            ["/bin/systemctl", "kill", "--signal=SIGKILL", "--kill-who=all", *service_units],
+            capture_output=True,
+            check=False,
+            timeout=max(0.5, (deadline_ms - mono_ms()) / 1000.0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def reconcile_once(state: ReconcilerState | None = None) -> int:
@@ -1785,9 +1824,17 @@ def reconcile_once(state: ReconcilerState | None = None) -> int:
     if bgp_pod.endswith(".service"):
         bgp_pod = bgp_pod[:-8]
 
-    now_ms = mono_ms()
+    probe_start_ms = mono_ms()
     if state is None:
-        state = load_reconciler_state(now_ms)
+        state = load_reconciler_state(probe_start_ms)
+
+    was_quorum_active = state.quorum_active
+    prev_last_quorum_ms = state.last_confirmed_quorum_ms
+
+    vtysh_timeout = 5.0
+    if was_quorum_active and prev_last_quorum_ms is not None:
+        rem_lease_ms = timing.lease_ms - max(0, probe_start_ms - prev_last_quorum_ms)
+        vtysh_timeout = max(0.5, min(5.0, rem_lease_ms / 1000.0)) if rem_lease_ms > 0 else 0.5
 
     rules: list[FlowSpecRule] = []
     try:
@@ -1811,7 +1858,7 @@ def reconcile_once(state: ReconcilerState | None = None) -> int:
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=vtysh_timeout,
         )
         if proc.returncode == 0:
             _, rules = parse_frr_vtysh_stream(proc.stdout)
@@ -1819,7 +1866,20 @@ def reconcile_once(state: ReconcilerState | None = None) -> int:
         rules = []
 
     pods = discover_all_mesh_pods()
-    plan = compute_reconcile_plan(self_v6, anchors, rules, pods, state, now_ms, timing)
+    now_ms = mono_ms()
+    local_drained = (STATE_DIR / "drained").exists()
+    plan = compute_reconcile_plan(
+        self_v6,
+        anchors,
+        rules,
+        pods,
+        state,
+        now_ms,
+        timing,
+        local_drained=local_drained,
+    )
+    if state.quorum_active and state.last_confirmed_quorum_ms == now_ms:
+        state.last_confirmed_quorum_ms = probe_start_ms
     save_reconciler_state(state)
 
     for act, unit_pref in plan.notify_actions:
@@ -1830,7 +1890,11 @@ def reconcile_once(state: ReconcilerState | None = None) -> int:
         except (OSError, subprocess.TimeoutExpired):
             pass
     if plan.fence_units:
-        fence_local_pods(plan.fence_units, timing.fence_stop_ms)
+        fence_budget_ms = timing.fence_stop_ms
+        if was_quorum_active and prev_last_quorum_ms is not None:
+            overrun_ms = max(0, (mono_ms() - prev_last_quorum_ms) - timing.lease_ms)
+            fence_budget_ms = max(500, timing.fence_stop_ms - overrun_ms)
+        fence_local_pods(plan.fence_units, fence_budget_ms)
     return plan.next_wakeup_ms
 
 
