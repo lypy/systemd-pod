@@ -136,9 +136,7 @@ sudo systemd-run -u pod-vlan-ping $(/usr/lib/systemd/pod-runtime execute \
 
 ### Persistent unit files
 
-Persistent pods are standard `systemd` unit files named `pod-<name>.service` with an `[X-Pod]` section. On startup, `pod-runtime execute` reads the unit file (plus any matching drop-ins across systemd search paths),
-normalises `[X-Pod]` in memory with zero duplicate spec files under `/run/pods/`, and launches Stage 1 and Stage 2.
-Transient pods launched via `systemd-run` pass `SetCredential=pod.spec:`, which systemd mounts at `$CREDENTIALS_DIRECTORY/pod.spec` in RAM and `pod-runtime execute` normalises in memory.
+Persistent pods are standard `systemd` unit files named `pod-<name>.service` with an `[X-Pod]` section.
 
 ```ini
 [Unit]
