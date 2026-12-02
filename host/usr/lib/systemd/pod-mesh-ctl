@@ -1753,7 +1753,7 @@ def marshal_cluster_status(
             primary = owners[0]
             if primary in drained_nodes or primary in vetoed_set:
                 phase = "draining"
-            elif ready_on:
+            elif primary in ready_srcs.get(dst, set()):
                 phase = "ready"
             else:
                 phase = "running"
@@ -1840,7 +1840,8 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
         f"bgp as-path access-list as-mesh-local-only permit {as_local_regex}",
     ]
     if remote_spokes:
-        pre_lines.append("bgp as-path access-list as-mesh-one-hop permit ^([0-9]+)?$")
+        as_one_hop_regex = "^([0-9]+)?$" if local_is_ibgp else f"^([0-9]+ )?{local_asn}$"
+        pre_lines.append(f"bgp as-path access-list as-mesh-one-hop permit {as_one_hop_regex}")
     pre_lines.extend([
         "!",
         "route-map rm-mesh-fs-in permit 10",
