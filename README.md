@@ -225,112 +225,323 @@ sudo systemctl stop pod-bgp.service
 | `--directive=<[Unit.|Service.]Key=Value>` | none | App | Append a native `[Service]` (default) or `[Unit]` (`Unit.` prefix) directive |
 | `---` | none | Delimiter | Close the current application block
 
-## Deterministic clustering with MP-BGP SAFI 133
+## Clustering and automatic pod failover
 
-`pod-runtime` exposes optional cluster-scheduling subcommands (`mesh-bootstrap`, `mesh-speak`, `mesh-bmp`, `mesh-notify`, `mesh-evict`, `mesh-unevict`, `mesh-health`, `mesh-config`, `mesh-status`, `mesh-compose-frr`, `mesh-reload-frr`, and `mesh-sync-firewall`) that delegate directly to `/usr/lib/systemd/pod-mesh-ctl`. Every node runs a deterministic state-machine solver over shared MP-BGP IPv6 FlowSpec (SAFI 133) state exchanged with FRR `bgpd`, keeping placement consistent across the cluster without an external consensus daemon.
+`systemd-pod` includes an optional leaderless scheduler (`pod-mesh-ctl`) for running mobile pods across a cluster of hosts. Instead of running an external consensus store, each host exchanges node capacity and pod ownership records over its local FRR `bgpd` daemon using MP-BGP IPv6 FlowSpec (SAFI 133).
 
-### Unit-native configuration (`pod-bgp.service`)
+Every host runs the same placement solver against its local BGP routing table. When a host fails or enters maintenance drain, the surviving hosts elect the node with the highest free memory and CPU headroom and start the pod there through standard `systemd` target dependencies.
 
-By default, `pod-mesh-ctl` reads cluster settings directly from `Environment=` directives on `pod-bgp.service` (or `POD_MESH_BGP_POD`) and its `.service.d/*.conf` drop-ins across `/etc/systemd/system`, `/run/systemd/system`, and `/usr/local/lib/systemd/system`. Both `POD_MESH_SELF_V6` and a comma/whitespace-separated `POD_MESH_ANCHORS` list are required:
+### Quickstart: 3-node cluster setup
+
+In a 3-node cluster (`2001:db8::1`, `2001:db8::2`, and `2001:db8::3`), all three hosts act as quorum anchors and peer with each other in a full mesh.
+
+#### 1. Enable clustering on `pod-bgp.service`
+
+Add each host's IPv6 loopback (`POD_MESH_SELF_V6`), the list of quorum anchor hosts (`POD_MESH_ANCHORS`), and the `mesh-bootstrap` post-start hook to `pod-bgp.service` on all three hosts:
 
 ```ini
+# /etc/systemd/system/pod-bgp.service (on Host 1: 2001:db8::1)
 [Service]
 Environment=POD_MESH_SELF_V6=2001:db8::1
 Environment=POD_MESH_ANCHORS=2001:db8::1,2001:db8::2,2001:db8::3
-Environment=POD_MESH_LOCAL_SPEAKER_V6=fd00::2
+ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
 ```
 
-Supported optional `Environment=` overrides on `pod-bgp.service`:
-
-* Topology and peering role: `POD_MESH_ROLE` (`anchor` when `POD_MESH_SELF_V6` is in `POD_MESH_ANCHORS`, else `spoke`) and `POD_MESH_SPOKES` (comma/whitespace-separated discrete spoke loopbacks). Anchors form discrete eBGP hub-to-hub (`mesh-hubs`) and hub-to-spoke (`mesh-spokes`, 1-hop AS-path filtered) sessions; spokes peer exclusively with `POD_MESH_ANCHORS` (`mesh-hubs`).
-* Speaker, FRR composition, and daemon wiring: `POD_MESH_LOCAL_ASN` (unset by default, auto-mirroring FRR's 4-byte ASN from its BGP `OPEN` for zero-config iBGP), `POD_MESH_LOCAL_SPEAKER_V6` (`fd00::2`), `POD_MESH_LOCAL_SPEAKER_PORT` (`1791`), `POD_MESH_BMP_LISTEN` (`127.0.0.1:1790`), `POD_MESH_BGP_POD` (`pod-bgp`), `POD_MESH_FRR_BASE_DIR` (defaults to `SetCredential=host.bind.conf:src=<path>` on `pod-bgp.service` or `/etc/frr`), and global fallback `POD_MESH_PRE_WITHDRAW_HOOK` (empty by default).
-* Explicit reserve overrides: `POD_MESH_RESERVE_MEM_MB` and `POD_MESH_RESERVE_CPU_PCT` (unset by default; when unset, reserves are computed dynamically from static `pod-*.service` units).
-* Timing overrides (defaulting to the Lean-verified production profile): `POD_MESH_LEASE_MS` (`12000`), `POD_MESH_FENCE_STOP_MS` (`5000`), `POD_MESH_INTENT_MS` (`1500`), `POD_MESH_TAKEOVER_HOLD_MS` (`26000`), `POD_MESH_GR_RESTART_SEC` (`15`), `POD_MESH_GR_STALEPATH_SEC` (`20`), `POD_MESH_BGP_KEEPALIVE_SEC` (`2`), `POD_MESH_BGP_HOLD_SEC` (`6`), `POD_MESH_HEALTH_INTERVAL_MS` (`5000`), `POD_MESH_HEALTH_STARTUP_GRACE_MS` (`45000`), and `POD_MESH_HEALTH_FAIL_THRESHOLD` (`3`).
-
-For external tooling or legacy setups, setting `POD_MESH_CONFIG=/path/to/pod-mesh.json` loads JSON configuration directly (with `/etc/systemd/pod-mesh.json` also supported as a rolling-upgrade fallback when `POD_MESH_SELF_V6` / `POD_MESH_ANCHORS` are not set on `pod-bgp.service`). Run `pod-runtime mesh-config` (or `pod-mesh-ctl config`) to inspect the resolved configuration JSON.
-
-### Dynamic static-pod reserve deduction
-
-When `POD_MESH_RESERVE_MEM_MB` / `POD_MESH_RESERVE_CPU_PCT` are not explicitly pinned, `host_allocatable_resources()` starts from a Stage 0 / base OS floor (`STAGE0_FLOOR_MEM_16M=64` = `1024 MiB`, `STAGE0_FLOOR_CPU_PCT=50` = `50%` CPU) and adds the effective `MemoryMax=` (falling back to `MemoryHigh=`) and `CPUQuota=` of every unmasked `pod-*.service` unit and its `.service.d/*.conf` drop-ins (excluding `pod-mesh-*` units and `infinity` limits). Converting a static pod to `pod-mesh-*` or masking it automatically releases its reserved capacity; `pod-runtime mesh-notify refresh-capacity local` pushes updated `HOST_CAPACITY` (`svc=0`) using announce-before-withdraw without dropping quorum.
-
-### Ephemeral runtime units and sockets
-
-When `POD_MESH_ANCHORS` is set in the environment of `pod-bgp.service`, `pod-runtime start` automatically composes `/run/systemd-pod-mesh-frr/frr.conf` via `pod-mesh-ctl compose-frr` (substituting the `/vol/conf` bind mount with the composed FRR config containing discrete `mesh-local`, `mesh-hubs`, and `mesh-spokes` peering, `bmp targets pod-mesh`, and `ipv6 flowspec` policies) and injects `-M bmp` into `bgpd`'s Stage 2 `ExecStart=`. `pod-runtime mesh-bootstrap` is normally invoked via `ExecStartPost=` on `pod-bgp.service`. It prepares `/run/systemd-pod-mesh/{stopped,vetoed,ready,claiming}`, adds `local <local_speaker_v6>/128 dev lo` (default `fd00::2/128`) in the `local` routing table, synchronizes the `ip6tables` `POD-MESH-BGP` TCP/179 allowlist chain for configured peers (`mesh-sync-firewall`), reloads `systemd`, and starts the persistent reconciler and socket listeners generated under `/run/systemd/system/` (decoupled from `BindsTo=pod-bgp.service` so `pod-bgp` restarts inside `lease_ms` and `gr_restart_sec` are hitless):
-
-* `mesh-quorum.target`: held active while strict majority anchor quorum holds (`2 * live_anchors > len(anchors)`) and for `lease_ms` (`12 s` monotonic lease) after quorum loss before fencing local pods within `fence_stop_ms` (`5 s`).
-* `mesh-elect@.target`: per-pod winner target (`BindsTo=mesh-quorum.target`, `After=mesh-quorum.target`, `Upholds=%i.service`).
-* `mesh-ready@.target`: cluster-wide Stage 2 readiness indicator active while quorum holds and `state=2` (`READY`) is advertised without `state=3` (`STOPPED`).
-* `mesh-health@.service`: per-pod Stage 2 readiness/liveness probe (`pod-runtime mesh-health %i`) gating `ready` (`state=2`) on built-in Stage 0 probes (`POD_MESH_HEALTH_APPS`, `POD_MESH_HEALTH_BGP_AFI`, `POD_MESH_HEALTH_BGP_PEERS`) and/or `POD_MESH_HEALTH_CMD`, triggering `mesh-evict` after `health_fail_threshold` consecutive failures or `health_startup_grace_ms` expiry.
-* `mesh-stepdown@.service`: oneshot failure handler (`pod-runtime mesh-evict %i`) wired via `OnFailure=` so start-limit or runtime failures withdraw `ELIGIBLE` and publish `VETOED`.
-* `pod-mesh-.service.d/10-mesh.conf`: drop-in (`BindsTo=mesh-elect@%N.target`, `After=mesh-elect@%N.target`, `Wants=mesh-health@%N.service`, `OnFailure=mesh-stepdown@%N.service`) emitting `announce` (`OWNED_RUNNING=6`) on start and `unready`, an `ExecStopPost=` hook that runs per-pod `POD_MESH_PRE_WITHDRAW_HOOK` (falling back to global `pre_withdraw_hook` if configured) with `"%N" --on-stop`, and `withdraw` on stop.
-* `mesh-bmp.socket` and `mesh-bmp.service`: persistent `Accept=no` BMP consumer and monotonic-lease reconciler on `bmp_listen` (default `127.0.0.1:1790`), filtering `KEEPALIVE`s via zero-copy `memoryview`, coalescing bursts within `350 ms`, and waking on exact timer deadlines even if `bgpd` is temporarily disconnected.
-* `mesh-node.socket` and `mesh-node@.service`: socket-activated local SAFI 133 BGP speaker on `[<local_speaker_v6>]:<local_speaker_port>` (default `[fd00::2]:1791`, `FreeBind=yes`, `Accept=yes`), parsing FRR's incoming BGP `OPEN` (including RFC 6793 4-byte ASN Capability 65 and RFC 9072 extended optional parameters) to auto-mirror FRR's 4-byte ASN as an iBGP speaker (empty `AS_PATH` + `LOCAL_PREF=100`, `AS_TRANS=23456` in header when >65535), negotiating RFC 4724 Graceful Restart (Capability 64), and sending an SAFI 133 End-of-RIB (`MP_UNREACH_NLRI`) after replaying `/run/systemd-pod-mesh/` markers (`drained`, `stopped/`, `vetoed/`, `ready/`, `claiming/`), local `ELIGIBLE`/`VETOED` pod states, and active `pod-mesh-*.service` ownership.
-
-### Mobile pod unit conventions
-
-Mesh-scheduled pod units are named `pod-mesh-<name>.service` and installed in `/usr/local/lib/systemd/system/` so `systemctl mask --runtime` overrides them cleanly. Each unit defines:
-
-* `Environment=POD_MESH_V6=<ipv6>` (used as the FlowSpec destination prefix for that pod).
-* Optional per-pod `Environment=POD_MESH_PRE_WITHDRAW_HOOK=<executable>` (for example, pre-withdraw state replication on stateful pods, omitted on stateless pods).
-* Optional Stage 2 health probe environment overrides: `POD_MESH_HEALTH_APPS` (comma/whitespace-separated Stage 2 units checked via `systemctl -M <pod> is-active --quiet`), `POD_MESH_HEALTH_BGP_AFI` (`ipv4` or `ipv6`), `POD_MESH_HEALTH_BGP_PEERS` (comma/whitespace-separated BGP peer filter), `POD_MESH_HEALTH_CMD`, `POD_MESH_HEALTH_INTERVAL_MS`, `POD_MESH_HEALTH_STARTUP_GRACE_MS`, and `POD_MESH_HEALTH_FAIL_THRESHOLD`.
-* Host-level `MemoryMax=`, `CPUQuota=`, and `CPUWeight=` directives parsed by the solver.
-* Optional `BindsTo=pod-mesh-<other>.service` (atomic co-location bundles whose memory/CPU are summed before placement) and `Conflicts=pod-mesh-<other>.service` (symmetrised anti-affinity across bundles).
-* No `[Install]` section, because `mesh-elect@pod-mesh-<name>.target` (`Upholds=`) drives activation.
-
-### SAFI 133 record semantics and placement order
-
-Every node encodes cluster state into IPv6 FlowSpec NLRIs keyed by destination prefix, source host prefix, `svc`, and `state`:
-
-* `svc=0`, `state=2`: host allocatable memory (in `16 MiB` blocks) and CPU percentage computed from `/proc/meminfo` and CPU count minus explicit or dynamically derived static-pod reserves.
-* `svc=1`, `state=1` (`ELIGIBLE`): positive eligibility advertised by hosts where the pod unit is installed, unmasked, and non-failed.
-* `svc=1`, `state=2` (`READY`): Stage 2 dataplane readiness advertised by the owner while `mesh-health` passes.
-* `svc=1`, `state=3` (`STOPPED`): administrative cluster-wide stop preventing election and dropping readiness everywhere.
-* `svc=1`, `state=4` (`VETOED`): local-mask, failed-unit, or eviction veto triggering `0 ms` graceful failover.
-* `svc=1`, `state=5` (`CLAIM_INTENT`): two-phase pre-start intent held for `intent_ms` (`1.5 s`) so concurrent in-partition claimants break ties deterministically by smallest `int(IPv6Address)` before starting any pod.
-* `svc=1`, `state=6` (`OWNED_RUNNING`): active Stage 1/2 ownership; ungraceful disappearance triggers a `takeover_hold_ms` (`26 s`) peer hold-down timer so the departing owner fences strictly before takeover.
-
-Unplaced atomic bundles (sorted by descending `CPUWeight`, then bundle ID) pick an explicitly `ELIGIBLE`, unvetoed, conflict-free host with sufficient remaining bundle memory and CPU using exact cross-multiplied integer arithmetic on `HostState` (`(rem_mem/max_mem + rem_cpu/max_cpu)`, `rem_mem`, `rem_cpu`, `int(addr)`).
-
-### Mesh CLI command reference
-
-`mesh-status` marshals cluster state purely from the local FRR SAFI 133 BGP RIB (`show bgp ipv6 unicast json` and `show bgp ipv6 flowspec detail json`) plus configured offline `anchors`/`spokes`—reporting quorum, every host's role (`anchor`/`spoke`), status (`ready`/`drained`/`offline`), and allocatable memory/CPU, and every observed `pod_v6` with its owner, phase (`no-quorum`, `stopped`, `draining`, `ready`, `running`, `claiming`, or `unowned`), eligible hosts, and vetoed hosts. `mesh-speak` and `mesh-bmp` are internal systemd socket handlers invoked by `mesh-node@.service` and `mesh-bmp.service`.
+When `POD_MESH_ANCHORS` is present, `pod-runtime start` composes the mesh BGP peerings and BMP listener into `/run/systemd-pod-mesh-frr/frr.conf`, adds `-M bmp` to `bgpd`, opens TCP port 179 for the configured peers in the `POD-MESH-BGP` `ip6tables` chain, and starts the local mesh sockets:
 
 ```sh
-# Bootstrap ephemeral /run/systemd/system/ mesh units, loopback route, and sockets
-sudo /usr/lib/systemd/pod-runtime mesh-bootstrap
+sudo systemctl daemon-reload
+sudo systemctl restart pod-bgp.service
+```
 
-# Inspect cluster quorum, host roles/allocatable capacity, and pure SAFI 133 pod ownership/eligibility
+#### 2. Deploy a mobile pod unit
+
+Install mobile pod units in `/usr/local/lib/systemd/system/` with the `pod-mesh-` prefix on every host where the pod is allowed to run. Each unit declares a unique IPv6 identifier (`POD_MESH_V6`), resource budgets (`MemoryMax=` and `CPUQuota=`), and optional Stage 2 health checks. Omit the `[Install]` section because `mesh-elect@pod-mesh-<name>.target` starts and stops the unit:
+
+```ini
+# /usr/local/lib/systemd/system/pod-mesh-redis.service (installed on all 3 hosts)
+[Unit]
+Description=Mobile Redis pod
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Restart=always
+RestartSec=2s
+PrivateNetwork=yes
+
+Environment=POD_MESH_V6=2001:db8::30:1
+Environment=POD_MESH_HEALTH_APPS=bgpd,redis
+Environment=POD_MESH_HEALTH_BGP_AFI=ipv6
+MemoryMax=512M
+CPUQuota=100%
+CPUWeight=100
+
+SetCredential=pod.stage1:stage1-amd64-v3
+SetCredential=net.if.eth0:ifname=eth0,master=enp1s0,kind=vlan,vlan_id=30
+SetCredential=pod.app.zebra:frr-amd64-v3
+SetCredential=pod.app.bgpd:frr-amd64-v3
+SetCredential=pod.app.redis:redis-alpine
+
+ExecStart=/usr/lib/systemd/pod-runtime start
+```
+
+Reload `systemd` on each host so the reconciler discovers the unit:
+
+```sh
+sudo systemctl daemon-reload
+```
+
+#### 3. Check cluster status
+
+Run `pod-runtime mesh-status` on any host to inspect quorum, host capacity, and pod ownership:
+
+```sh
+$ sudo /usr/lib/systemd/pod-runtime mesh-status
+Observer: 2001:db8::1 | Quorum: ACTIVE (3/3 anchors)
+
+HOSTS:
+  HOST                 ROLE     STATUS     ALLOC_MEM      ALLOC_CPU
+  2001:db8::1          anchor   ready      62144 MiB      1050%
+  2001:db8::2          anchor   ready      45808 MiB      250%
+  2001:db8::3          anchor   ready      63216 MiB      750%
+
+PODS:
+  POD_V6                 OWNER              PHASE        ELIGIBLE                 VETOED
+  2001:db8::30:1         2001:db8::3        ready        2001:db8::1,2001:db8::2  -
+```
+
+---
+
+### Scaling beyond three hosts: anchor hubs and workload spokes
+
+For a cluster of three to five hosts, making every host an anchor works well. When scaling to larger fleets (or adding workload servers that undergo frequent maintenance), making every host an anchor creates two problems:
+
+1. **Quorum coupling to workload nodes:** Quorum requires a strict majority of anchors (`2 * live_anchors > total_anchors`). If 11 hosts were all configured as anchors, 6 hosts would need to remain online at all times to keep quorum.
+2. **Quadratic BGP connection growth:** An all-anchor full mesh requires $\frac{N(N-1)}{2}$ inter-host BGP sessions (120 sessions across 16 hosts).
+
+To solve both problems, `systemd-pod` supports a **hub-and-spoke** topology with two node roles:
+
+* **Anchor hubs (`role: anchor`):** A fixed triad of core hosts listed in `POD_MESH_ANCHORS` (`2001:db8::1`, `2001:db8::2`, `2001:db8::3`). Anchors vote in quorum, peer with the other anchors, peer with all spokes, and run pods.
+* **Workload spokes (`role: spoke`):** Additional hosts (`2001:db8::4`, `2001:db8::5`, etc.) that run mobile pods and advertise capacity, but do not vote in quorum and never open BGP sessions to other spokes.
+
+```text
+      Workload Spokes                              Anchor Hubs (Quorum Triad)
+  (3 BGP sessions per spoke)                    (Relay state between all spokes)
+
+  +------------------------+                    +------------------------------+
+  | Spoke 4 (2001:db8::4)  |-----+        +---->| Anchor 1 (2001:db8::1)       |<--+
+  +------------------------+     |        |     +------------------------------+   |
+                                 +--------+                    ^                   |
+  +------------------------+     |        |                    |                   |
+  | Spoke 5 (2001:db8::5)  |-----+--------+---->| Anchor 2 (2001:db8::2)       |   |
+  +------------------------+     |        |     +------------------------------+   |
+                                 |        |                    ^                   |
+  +------------------------+     |        |                    |                   |
+  | Spoke 6 (2001:db8::6)  |-----+        +---->| Anchor 3 (2001:db8::3)       |<--+
+  +------------------------+                    +------------------------------+
+```
+
+#### How BGP state distribution works between hubs and spokes
+
+`pod-mesh-ctl compose-frr` configures outbound `AS_PATH` filters on each role so every node receives a complete copy of the SAFI 133 table with zero routing loops and zero multi-hop path hunting:
+
+* **Spoke to Anchor (`mesh-hubs`):** Spokes advertise only their own locally originated records (empty `AS_PATH`, matching `^$`). A spoke never transits routes from one anchor hub back to another anchor hub.
+* **Anchor to Anchor (`mesh-hubs`):** Anchors advertise only their own locally originated records (`^$`) to the other anchors, because every anchor already receives spoke routes directly from each spoke.
+* **Anchor to Spoke (`mesh-spokes`):** Anchors advertise both their own records and any 1-hop records learned from other anchors or spokes (matching `^([0-9]+)?$`). When Spoke 4 claims a pod, all three anchors relay that claim down to Spoke 5 and Spoke 6 in one hop.
+
+#### Adding spoke nodes to an existing 3-anchor cluster
+
+To add two workload spokes (`2001:db8::4` and `2001:db8::5`) to the 3-node anchor cluster:
+
+1. **On each new spoke host (`2001:db8::4` and `2001:db8::5`):**
+   Point `POD_MESH_ANCHORS` to the three anchor hubs. Because `POD_MESH_SELF_V6` (`2001:db8::4`) is not in `POD_MESH_ANCHORS`, `pod-mesh-ctl` detects that the host is a `spoke` (or you can set `Environment=POD_MESH_ROLE=spoke`):
+
+   ```ini
+   # /etc/systemd/system/pod-bgp.service on Spoke 4 (2001:db8::4)
+   [Service]
+   Environment=POD_MESH_SELF_V6=2001:db8::4
+   Environment=POD_MESH_ROLE=spoke
+   Environment=POD_MESH_ANCHORS=2001:db8::1,2001:db8::2,2001:db8::3
+   ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
+   ```
+
+2. **On the three anchor hubs (`2001:db8::1`, `2001:db8::2`, and `2001:db8::3`):**
+   Add `POD_MESH_SPOKES` listing the spoke loopbacks:
+
+   ```ini
+   # /etc/systemd/system/pod-bgp.service on Anchor 1 (2001:db8::1)
+   [Service]
+   Environment=POD_MESH_SELF_V6=2001:db8::1
+   Environment=POD_MESH_ROLE=anchor
+   Environment=POD_MESH_ANCHORS=2001:db8::1,2001:db8::2,2001:db8::3
+   Environment=POD_MESH_SPOKES=2001:db8::4,2001:db8::5
+   ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
+   ```
+
+3. **Apply the changes on the anchors without restarting `pod-bgp.service`:**
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
+   sudo /usr/lib/systemd/pod-runtime mesh-reload-frr
+   ```
+
+   Running `pod-runtime mesh-status` from any anchor or spoke now displays all five hosts (`3` with `ROLE=anchor` and `2` with `ROLE=spoke`) and schedules mobile pods across the entire 5-node pool.
+
+---
+
+### Placement rules, capacity reserves, and affinity
+
+| Feature | How to configure it | Solver behaviour |
+| --- | --- | --- |
+| Static pod reserve deduction | Automatic by default (or override via `POD_MESH_RESERVE_MEM_MB` and `POD_MESH_RESERVE_CPU_PCT` on `pod-bgp.service`) | Subtracts a base OS floor (`1024 MiB` RAM, `50%` CPU) plus the `MemoryMax=` and `CPUQuota=` of all unmasked non-mesh `pod-*.service` units from `/proc/meminfo` and CPU count |
+| Host eligibility per pod | Install `pod-mesh-<name>.service` on eligible hosts (or run `systemctl mask` on ineligible hosts) | Only hosts advertising positive `ELIGIBLE` (`state=1`) without `VETOED` (`state=4`) are considered |
+| Co-location bundles | Add `BindsTo=pod-mesh-<parent>.service` to a child pod unit | Groups the parent and child into one atomic bundle, sums their `MemoryMax=` and `CPUQuota=`, and places them together on the same host |
+| Anti-affinity | Add `Conflicts=pod-mesh-<peer>.service` to a pod unit | Symmetrises the conflict and never places the two pods on the same host |
+
+---
+
+### Day-2 cluster operations
+
+#### Inspect cluster state and resolved configuration
+
+```sh
+# Human-readable cluster table from the local SAFI 133 RIB
 sudo /usr/lib/systemd/pod-runtime mesh-status
+
+# Machine-readable JSON output
 sudo /usr/lib/systemd/pod-runtime mesh-status --json
 
-# Compose runtime FRR config, test or reload inside bgpd, and sync POD-MESH-BGP ip6tables chain
-sudo /usr/lib/systemd/pod-runtime mesh-compose-frr [--src <dir>] [--dst <dir>]
-sudo /usr/lib/systemd/pod-runtime mesh-reload-frr [--test]
-sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
-
-# Print resolved mesh configuration JSON (from pod-bgp.service or POD_MESH_CONFIG)
+# Print the resolved local node configuration as JSON
 sudo /usr/lib/systemd/pod-runtime mesh-config
+```
 
-# Veto, runtime-mask, and stop a mesh pod on the local host so another node elects it
-sudo /usr/lib/systemd/pod-runtime mesh-evict pod-mesh-a0
+#### Move a pod off a specific host (evict and unevict)
 
-# Clear the local runtime mask, reset failed state, and restore positive eligibility
-sudo /usr/lib/systemd/pod-runtime mesh-unevict pod-mesh-a0
+```sh
+# Veto, runtime-mask, and stop the pod on this host so another host takes over
+sudo /usr/lib/systemd/pod-runtime mesh-evict pod-mesh-redis
 
-# Stop or start a mesh pod across the entire cluster (pass explicit IPv6 before unit rollout)
-sudo /usr/lib/systemd/pod-runtime mesh-notify stop-cluster pod-mesh-a0 [ipv6]
-sudo /usr/lib/systemd/pod-runtime mesh-notify start-cluster pod-mesh-a0 [ipv6]
+# Remove the local runtime mask, clear failed state, and restore eligibility
+# (the pod remains on its current owner without failing back)
+sudo /usr/lib/systemd/pod-runtime mesh-unevict pod-mesh-redis
+```
 
-# Recompute static-pod reserves and refresh HOST_CAPACITY announce-before-withdraw
-sudo /usr/lib/systemd/pod-runtime mesh-notify refresh-capacity local
+#### Stop or start a pod across the entire cluster
 
-# Drain or undrain the local host by withdrawing or restoring its svc=0 capacity record
+```sh
+# Stop the pod on all hosts and prevent failover
+# (pass the explicit IPv6 address if the unit file is not yet installed on this host)
+sudo /usr/lib/systemd/pod-runtime mesh-notify stop-cluster pod-mesh-redis [2001:db8::30:1]
+
+# Clear the cluster stop and allow election to resume
+sudo /usr/lib/systemd/pod-runtime mesh-notify start-cluster pod-mesh-redis [2001:db8::30:1]
+```
+
+#### Drain a host for maintenance
+
+```sh
+# Evacuate all mobile pods from the local host while keeping anchor quorum intact
 sudo /usr/lib/systemd/pod-runtime mesh-notify drain-node local
+
+# Restore host capacity and allow new pod placements
 sudo /usr/lib/systemd/pod-runtime mesh-notify undrain-node local
 
-# Run the Stage 2 readiness/liveness probe loop for a mesh pod (normally invoked by mesh-health@.service)
-sudo /usr/lib/systemd/pod-runtime mesh-health pod-mesh-a0
+# Recompute static pod reserves and publish updated host capacity without dropping quorum
+sudo /usr/lib/systemd/pod-runtime mesh-notify refresh-capacity local
 ```
+
+#### Reload host FRR configuration and firewall allowlist
+
+```sh
+# Re-compose /run/systemd-pod-mesh-frr/frr.conf from the base config and test syntax
+sudo /usr/lib/systemd/pod-runtime mesh-reload-frr --test
+
+# Apply FRR config changes live inside pod-bgp via frr-reload.py
+sudo /usr/lib/systemd/pod-runtime mesh-reload-frr
+
+# Re-populate the ip6tables POD-MESH-BGP TCP/179 peer allowlist chain
+sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
+```
+
+---
+
+### Configuration and protocol reference
+
+#### Host settings on `pod-bgp.service`
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `POD_MESH_SELF_V6` | required | Local host IPv6 loopback address |
+| `POD_MESH_ANCHORS` | required | Comma-separated or space-separated IPv6 loopbacks of quorum anchor hubs |
+| `POD_MESH_ROLE` | `anchor` if in `POD_MESH_ANCHORS`, else `spoke` | Node topology role (`anchor` or `spoke`) |
+| `POD_MESH_SPOKES` | empty | Comma-separated IPv6 loopbacks of spoke hosts (set on anchors; ignored on spokes) |
+| `POD_MESH_LOCAL_ASN` | auto-mirrored from FRR `OPEN` | Local speaker ASN (defaults to 4-byte iBGP matching host `bgpd`) |
+| `POD_MESH_LOCAL_SPEAKER_V6` | `fd00::2` | Loopback address for the local SAFI 133 speaker socket |
+| `POD_MESH_LOCAL_SPEAKER_PORT` | `1791` | TCP port for the local SAFI 133 speaker socket |
+| `POD_MESH_BMP_LISTEN` | `127.0.0.1:1790` | Local address and port for the FRR BMP event stream |
+| `POD_MESH_BGP_POD` | `pod-bgp` | Name of the host BGP container unit |
+| `POD_MESH_FRR_BASE_DIR` | `host.bind.conf` `src` or `/etc/frr` | Directory containing the base underlay `frr.conf` |
+| `POD_MESH_RESERVE_MEM_MB` | derived from static `pod-*.service` | Override static memory reserve in MiB |
+| `POD_MESH_RESERVE_CPU_PCT` | derived from static `pod-*.service` | Override static CPU reserve in percent |
+| `POD_MESH_PRE_WITHDRAW_HOOK` | empty | Global fallback executable run as `<hook> "<unit>" --on-stop` before claim withdrawal |
+| `POD_MESH_BGP_KEEPALIVE_SEC` | `2` | Keepalive interval in seconds on inter-host mesh BGP sessions |
+| `POD_MESH_BGP_HOLD_SEC` | `6` | Hold time in seconds on inter-host mesh BGP sessions |
+| `POD_MESH_GR_RESTART_SEC` | `15` | BGP Graceful Restart time in seconds |
+| `POD_MESH_GR_STALEPATH_SEC` | `20` | BGP Graceful Restart stale-path retention time in seconds |
+| `POD_MESH_LEASE_MS` | `12000` | Monotonic quorum lease duration in milliseconds before local pod self-fencing |
+| `POD_MESH_FENCE_STOP_MS` | `5000` | Maximum teardown budget in milliseconds before `SIGKILL` during self-fencing |
+| `POD_MESH_INTENT_MS` | `1500` | Two-phase pre-start claim window in milliseconds for tie-breaking |
+| `POD_MESH_TAKEOVER_HOLD_MS` | `26000` | Peer wait duration in milliseconds after an ungraceful owner disappearance |
+| `POD_MESH_HEALTH_INTERVAL_MS` | `5000` | Default interval in milliseconds between Stage 2 health probes |
+| `POD_MESH_HEALTH_STARTUP_GRACE_MS` | `45000` | Default startup grace window in milliseconds before health probe eviction |
+| `POD_MESH_HEALTH_FAIL_THRESHOLD` | `3` | Consecutive failed health probes after readiness before eviction |
+| `POD_MESH_CONFIG` | `/etc/systemd/pod-mesh.json` | Optional path to a JSON file supplying the keys above when unit variables are not used |
+
+#### Mobile pod settings on `pod-mesh-<name>.service`
+
+| Directive or environment variable | Default | Description |
+| --- | --- | --- |
+| `Environment=POD_MESH_V6=<ipv6>` | required | Unique IPv6 `/128` identifier for the pod in SAFI 133 FlowSpec records |
+| `MemoryMax=` | `256M` | Host-level memory budget deducted by the placement solver |
+| `CPUQuota=` | `50%` | Host-level CPU budget deducted by the placement solver |
+| `CPUWeight=` | `100` | Placement priority (higher-weight bundles are placed first) |
+| `BindsTo=pod-mesh-<other>.service` | none | Co-locate this pod on the same host as `<other>` as an atomic bundle |
+| `Conflicts=pod-mesh-<other>.service` | none | Never place this pod on the same host as `<other>` |
+| `Environment=POD_MESH_HEALTH_APPS=<csv>` | empty | Stage 2 units verified via `systemctl -M <pod> is-active --quiet` |
+| `Environment=POD_MESH_HEALTH_BGP_AFI=ipv4\|ipv6` | empty | Verify inner `bgpd` has at least one `Established` peer in this address family |
+| `Environment=POD_MESH_HEALTH_BGP_PEERS=<csv>` | all peers | Restrict the inner BGP health check to specific peer interfaces or addresses |
+| `Environment=POD_MESH_HEALTH_CMD=<cmd>` | empty | Custom shell health check run on the host in addition to built-in probes |
+| `Environment=POD_MESH_PRE_WITHDRAW_HOOK=<path>` | global default | Per-pod hook run as `<path> "<unit>" --on-stop` before withdrawing ownership |
+
+#### Runtime units and SAFI 133 protocol states
+
+`pod-runtime mesh-bootstrap` generates these ephemeral units under `/run/systemd/system/`:
+
+| Generated unit | Role |
+| --- | --- |
+| `mesh-quorum.target` | Active while majority anchor quorum holds (`2 * live_anchors > total_anchors`) and during the `12 s` quorum lease |
+| `mesh-elect@<pod>.target` | Active on the single winning host for `<pod>`; starts and upholds `<pod>.service` |
+| `mesh-ready@<pod>.target` | Active on all hosts in quorum while `<pod>` passes its Stage 2 health probe |
+| `mesh-health@<pod>.service` | Runs `pod-runtime mesh-health <pod>` while `<pod>.service` is active |
+| `mesh-stepdown@<pod>.service` | Triggered via `OnFailure=` to evict `<pod>` if it hits `StartLimitBurst` |
+| `pod-mesh-.service.d/10-mesh.conf` | Drop-in binding every `pod-mesh-*.service` unit to `mesh-elect@%N.target` and lifecycle hooks |
+| `mesh-bmp.socket` and `mesh-bmp.service` | Persistent BMP consumer on `127.0.0.1:1790` that drives the placement solver |
+| `mesh-node.socket` and `mesh-node@.service` | Local SAFI 133 BGP speaker on `[fd00::2]:1791` |
+
+Each state transition is encoded as an IPv6 FlowSpec rule (`dst = pod_v6`, `src = host_v6`):
+
+| `svc` | `state` | Name | Meaning |
+| --- | --- | --- | --- |
+| `0` | `2` | `HOST_CAPACITY READY` | Host is active and advertising allocatable memory (`16 MiB` blocks) and CPU (`%`) |
+| `0` | `3` | `HOST_CAPACITY STOPPED` | Host is drained (`drain-node`); retains quorum visibility while shedding mobile pods |
+| `1` | `1` | `ELIGIBLE` | Pod unit is installed, unmasked, and non-failed on this host |
+| `1` | `2` | `READY` | Pod is running on this host and passing its Stage 2 health probes |
+| `1` | `3` | `STOPPED` | Administrative cluster-wide stop (`stop-cluster`) |
+| `1` | `4` | `VETOED` | Host has evicted, masked, or failed this pod (triggers `0 ms` handover) |
+| `1` | `5` | `CLAIM_INTENT` | Pre-start `1.5 s` claim barrier used to resolve concurrent election races |
+| `1` | `6` | `OWNED_RUNNING` | Active pod ownership lock; ungraceful loss triggers a `26 s` peer hold-down timer |
 
 ## Logging
 
