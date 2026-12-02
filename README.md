@@ -237,17 +237,17 @@ In a 3-node cluster (`2001:db8::1`, `2001:db8::2`, and `2001:db8::3`), all three
 
 #### 1. Enable clustering on `pod-bgp.service`
 
-Add each host's IPv6 loopback (`POD_MESH_SELF_V6`), the list of quorum anchor hosts (`POD_MESH_ANCHORS`), and the `mesh-bootstrap` post-start hook to `pod-bgp.service` on all three hosts:
+Add each host's IPv6 loopback (`POD_MESH_SELF_V6`), the identical ordered cluster node list (`POD_MESH_NODES`), and the `mesh-bootstrap` post-start hook to `pod-bgp.service` on all three hosts:
 
 ```ini
 # /etc/systemd/system/pod-bgp.service (on Host 1: 2001:db8::1)
 [Service]
 Environment=POD_MESH_SELF_V6=2001:db8::1
-Environment=POD_MESH_ANCHORS=2001:db8::1,2001:db8::2,2001:db8::3
+Environment=POD_MESH_NODES=2001:db8::1,2001:db8::2,2001:db8::3
 ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
 ```
 
-When `POD_MESH_ANCHORS` is present, `pod-runtime start` composes the mesh BGP peerings and BMP listener into `/run/systemd-pod-mesh-frr/frr.conf`, adds `-M bmp` to `bgpd`, opens TCP port 179 for the configured peers in the `POD-MESH-BGP` `ip6tables` chain, and starts the local mesh sockets:
+When `POD_MESH_NODES` (or legacy `POD_MESH_ANCHORS`) is present, `pod-runtime start` composes the mesh BGP peerings and BMP target into `/run/systemd-pod-mesh-frr/frr.conf`, adds `-M bmp` to `bgpd`, opens TCP port 179 for the resolved peers in the `POD-MESH-BGP` `ip6tables` chain, and starts the local mesh sockets:
 
 ```sh
 sudo systemctl daemon-reload
@@ -313,47 +313,53 @@ PODS:
 
 ---
 
-### Scaling beyond three hosts: anchor hubs and workload spokes
+### Scaling beyond three hosts: flat `POD_MESH_NODES` and automatic spillover
 
-For a cluster of three to five hosts, making every host an anchor works well. When scaling to larger fleets (or adding workload servers that undergo frequent maintenance), making every host an anchor creates two problems:
+For a cluster of three hosts, all three act as quorum anchors. When scaling to larger fleets, making every host an anchor couples quorum to workload maintenance and causes quadratic BGP session growth ($\frac{N(N-1)}{2}$).
 
-1. **Quorum coupling to workload nodes:** Quorum requires a strict majority of anchors (`2 * live_anchors > total_anchors`). If 11 hosts were all configured as anchors, 6 hosts would need to remain online at all times to keep quorum.
-2. **Quadratic BGP connection growth:** An all-anchor full mesh requires $\frac{N(N-1)}{2}$ inter-host BGP sessions (120 sessions across 16 hosts).
+Instead of configuring roles manually, every host carries the same ordered `POD_MESH_NODES` list. `pod-mesh-ctl` maps consecutive 3-slot triads ($T_g = \text{nodes}[3g : 3g+3]$) into a bounded tree (maximum 3 levels, fan-out `K = POD_MESH_FANOUT_TRIADS`, default `32`):
 
-To solve both problems, `systemd-pod` supports a **hub-and-spoke** topology with two node roles:
-
-* **Anchor hubs (`role: anchor`):** A fixed triad of core hosts listed in `POD_MESH_ANCHORS` (`2001:db8::1`, `2001:db8::2`, `2001:db8::3`). Anchors vote in quorum, peer with the other anchors, peer with all spokes, and run pods.
-* **Workload spokes (`role: spoke`):** Additional hosts (`2001:db8::4`, `2001:db8::5`, etc.) that run mobile pods and advertise capacity, but do not vote in quorum and never open BGP sessions to other spokes.
+* **Level 0 (`T_0 = nodes[0..2]`, role `anchor`):** Fixed root triad providing strict majority quorum (`2 of 3`).
+* **Level 1 (`T_1 .. T_K`, up to `3K` hosts):** Direct spokes peering upward to `T_0` (2-level hub-and-spoke up to `3(1 + K)` hosts, `99` by default). Above that threshold, Level 1 triads automatically become `relay` nodes for Level 2 children.
+* **Level 2 (`T_{K+1} .. T_{K+K^2}`, role `spoke`):** Spillover leaf hosts peering upward to their Level 1 parent triad `T_{(g-1)//K}` (hard cap `3(1 + K + K^2)` slots).
+* **Slot-stable removals:** Replacing a decommissioned host with a tombstone token (`-`, `none`, or `null`) preserves all subsequent slot indices so downstream triads never shift during rolling reloads.
 
 ```mermaid
 flowchart TB
     Net[Network]
 
-    subgraph Mesh[Mesh]
+    subgraph Mesh[Mesh Topology from POD_MESH_NODES]
         direction TB
-        subgraph Anchors[Anchors]
+        subgraph L0["Level 0: Root Anchor Triad T0 (nodes[0..2], 2-of-3 Quorum)"]
             direction LR
-            A1[Anchor 1] <-.->|mesh-hubs| A2[Anchor 2]
+            A1[Anchor 0] <-.-> A2[Anchor 1] <-.-> A3[Anchor 2]
         end
 
-        subgraph Spokes[Spokes]
-            W1[Spoke 1]
-            W2[Spoke 2]
+        subgraph L1["Level 1: Spokes / Relays (T1..TK, up to 3K hosts)"]
+            direction LR
+            W1["T1 (nodes[3..5])"]
+            W2["T2 (nodes[6..8])"]
         end
 
-        Anchors -.->|mesh-spokes| Spokes
+        subgraph L2["Level 2: Automatic Spillover (> 3 + 3K hosts)"]
+            direction LR
+            S1["Child Triads of T1"]
+            S2["Child Triads of T2"]
+        end
+
+        L0 -.->|"2-level: mesh-spokes / 3-level: mesh-down"| L1
+        L1 -.->|"3-level spillover only: mesh-down"| L2
     end
 
     Net --- Mesh
 ```
 
-#### How BGP state distribution works between hubs and spokes
+#### How BGP state distribution works across tiers
 
-`pod-mesh-ctl compose-frr` configures outbound `AS_PATH` filters on each role so every node receives a complete copy of the SAFI 133 table with zero routing loops and zero multi-hop path hunting:
+`pod-mesh-ctl compose-frr` selects the outbound policy automatically from the cluster size:
 
-* **Spoke to Anchor (`mesh-hubs`):** Spokes advertise only their own locally originated records (empty `AS_PATH`, matching `^$`). A spoke never transits routes from one anchor hub back to another anchor hub.
-* **Anchor to Anchor (`mesh-hubs`):** Anchors advertise only their own locally originated records (`^$`) to the other anchors, because every anchor already receives spoke routes directly from each spoke.
-* **Anchor to Spoke (`mesh-spokes`):** Anchors advertise both their own records and any 1-hop records learned from other anchors or spokes (matching `^([0-9]+)?$`). When Spoke 4 claims a pod, all three anchors relay that claim down to Spoke 5 and Spoke 6 in one hop.
+* **2-level mode (`len(nodes) <= 3 * (1 + K)`):** Uses `AS_PATH` filters. Spokes and anchors advertise only locally originated records (`^$`) on `mesh-hubs`; anchors relay both local and 1-hop records (`^([0-9]+)?$`) downward on `mesh-spokes` with zero hub-to-hub bounce.
+* **3-level spillover mode (`len(nodes) > 3 * (1 + K)`):** Switches to peer groups `mesh-lateral`, `mesh-up`, and `mesh-down` with RFC 8092 large-community valley-free route-maps (`lc-mesh-any` stripped on ingress; `from-down` tagged `4294967295:133:1`, `from-lateral` `4294967295:133:2`, `from-up` `4294967295:133:3`). Local and `from-down` routes propagate uphill and laterally; `from-lateral` and `from-up` routes propagate strictly downhill (`mesh-down` only), preventing loops and valley bounce. Default timers and TTL scale automatically (`intent_ms = 3000`, `takeover_hold_ms = 32000`, `ebgp_multihop = 8`) unless explicitly overridden.
 
 #### Routing domains: unicast forwarding (SAFI 1) vs FlowSpec cluster state (SAFI 133)
 
@@ -362,7 +368,7 @@ A cluster host uses BGP for two distinct jobs inside the same host `bgpd` proces
 | Property | Unicast domain (AFI 1/2, SAFI 1) | FlowSpec state domain (AFI 2, SAFI 133) |
 | --- | --- | --- |
 | Primary role | Route live network traffic to host loopbacks and running pod VIPs | Replicate host capacity, pod eligibility, and ownership claims across cluster nodes |
-| BGP neighbours | Physical top-of-rack switches over point-to-point VLAN subinterfaces | Other cluster hosts (`mesh-hubs` and `mesh-spokes`) plus the local `pod-mesh-ctl` speaker on `[fd00::2]:1791` |
+| BGP neighbours | Physical top-of-rack switches over point-to-point VLAN subinterfaces | Cluster peers (`mesh-hubs`/`mesh-spokes`, or `mesh-lateral`/`mesh-up`/`mesh-down` in 3-level spillover) plus the local `pod-mesh-ctl` speaker on `[fd00::2]:1791` |
 | Linux kernel FIB impact | Installed by `zebra` into the kernel routing table for packet forwarding | Kept strictly in `bgpd` memory; never installed into the kernel forwarding table or nftables |
 | Role during a failure | Withdraws a dead host's `/128` loopback as soon as its physical switch link drops | Solver cross-checks every SAFI 133 record against the SAFI 1 table and ignores claims from unreachable hosts |
 
@@ -378,12 +384,12 @@ flowchart TB
     end
 
     subgraph PeerHosts["Remote Cluster Hosts"]
-        Peers["Peer bgpd Daemons<br/>(mesh-hubs and mesh-spokes)"]
+        Peers["Peer bgpd Daemons<br/>(2-level hubs/spokes or 3-level tree)"]
     end
 
     subgraph HostMesh["Host pod-mesh-ctl and systemd"]
         Speaker["1. mesh-node@.service<br/>(iBGP speaker on [fd00::2]:1791)"]
-        Reconciler["3. mesh-bmp.service<br/>(BMP listener on 127.0.0.1:1790 + Solver)"]
+        Reconciler["3. mesh-bmp.service<br/>(BMP 127.0.0.1:1790 + BmpRibCache + Solver)"]
         Targets["4. systemd Targets<br/>(mesh-quorum / mesh-elect@ / mesh-ready@)"]
         Health["5. mesh-health@.service<br/>(Stage 2 app and inner BGP probe)"]
     end
@@ -395,8 +401,8 @@ flowchart TB
     ToR <-->|"Physical VLAN links<br/>(SAFI 1 host loopbacks)"| SAFI1
     Speaker -->|"Injects local capacity (svc=0)<br/>and pod states (svc=1)"| SAFI133
     SAFI133 <-->|"2. Multihop eBGP over loopbacks<br/>(replicates SAFI 133 NLRIs)"| Peers
-    SAFI133 -->|"BMP route mirror<br/>wakes solver"| Reconciler
-    SAFI1 -.->|"Next-hop liveness check<br/>(vtysh unicast JSON)"| Reconciler
+    SAFI133 -->|"BMP mirror + stats<br/>(incremental updates)"| Reconciler
+    SAFI1 -.->|"BMP unicast monitor +<br/>direct bgpd.vty baseline"| Reconciler
     Reconciler ==>|"Starts or stops"| Targets
     Targets ==>|"Upholds="| MobilePod
     MobilePod -->|"Checks Stage 2 readiness"| Health
@@ -410,53 +416,36 @@ Instead of writing files to a shared database, `pod-mesh-ctl` packs scheduler fa
 
 1. **Local state injection (`[fd00::2]:1791`):**
    When `bgpd` starts, it opens an internal BGP session to `mesh-node.socket` (`pod-mesh-ctl speak`). The local speaker reads the host's free memory and CPU (after subtracting static `pod-*.service` reserves) and inspects all installed `/usr/local/lib/systemd/system/pod-mesh-*.service` units. It sends one SAFI 133 update for the host's capacity (`svc=0`, carrying memory and CPU in the FlowSpec port and length fields) and one SAFI 133 update per installed mobile pod (`svc=1, state=1` for `ELIGIBLE`, or `state=4` for `VETOED` if masked or failed).
-2. **Inter-host BGP replication (`mesh-hubs` and `mesh-spokes`):**
-   The host `bgpd` daemon propagates those SAFI 133 records to the other cluster hosts over multihop eBGP sessions bound to the hosts' `/128` loopbacks. Outbound `AS_PATH` filters ensure that local origin records travel from spokes to anchor hubs and from anchor hubs to spokes in a single relay hop without looping.
-3. **BMP event notification and SAFI 1 cross-checking (`127.0.0.1:1790`):**
-   Whenever a local or remote SAFI 133 record enters or leaves `bgpd`, FRR's BMP module mirrors the frame to `mesh-bmp.service` (`pod-mesh-ctl bmp`). The reconciler coalesces update bursts for `350 ms` and queries both `show bgp ipv6 unicast json` (SAFI 1) and `show bgp ipv6 flowspec detail json` (SAFI 133). Any FlowSpec rule whose originating host `/128` loopback is missing from the SAFI 1 unicast table is discarded immediately, tying control-plane validity directly to physical underlay reachability.
+2. **Inter-host BGP replication:**
+   The host `bgpd` daemon propagates those SAFI 133 records over multihop eBGP sessions bound to the hosts' `/128` loopbacks, using 2-level `AS_PATH` filters up to `3(1 + K)` hosts and 3-level RFC 8092 large-community valley-free route-maps above that threshold.
+3. **Incremental BMP RIB cache and SAFI 1 cross-checking (`127.0.0.1:1790`):**
+   FRR streams `bmp mirror` (raw SAFI 133 updates), `bmp monitor ipv6 unicast post-policy` (SAFI 1 `/128` changes), and `bmp stats interval 3000` heartbeats to `mesh-bmp.service`. `mesh-bmp.service` decodes incoming BGP `UPDATE` PDUs directly into an in-memory `BmpRibCache`, coalescing bursts for `350 ms`. Steady-state reconciles and lease ticks read from memory without shelling out to `vtysh`; baseline snapshots and `30 s` anti-entropy resyncs query `/run/pods/pod-bgp/vol/run/bgpd.vty` directly over `AF_UNIX` (falling back to `systemd-run ... vtysh` only if the socket is absent). Any FlowSpec rule whose originating host `/128` loopback is absent from SAFI 1 unicast is discarded immediately.
 4. **Deterministic solver and `systemd` target activation:**
-   Using the filtered SAFI 133 records, the solver verifies anchor quorum (`mesh-quorum.target`), deducts already-owned pod bundles (`state=6`), and scores remaining host headroom for any unowned pod bundle. If the local host wins election for `pod-mesh-redis`, it publishes a pre-start claim (`state=5`) for `1.5 s` to break any concurrent tie, then starts `mesh-elect@pod-mesh-redis.target`, which starts `pod-mesh-redis.service` via `Upholds=`.
+   Using the filtered SAFI 133 records, the solver verifies anchor quorum (`mesh-quorum.target`), deducts already-owned pod bundles (`state=6`), and scores remaining host headroom for any unowned pod bundle. If the local host wins election for `pod-mesh-redis`, it publishes a pre-start claim (`state=5`) for `1.5 s` (`3 s` in 3-level spillover) to break any concurrent tie, then starts `mesh-elect@pod-mesh-redis.target`, which starts `pod-mesh-redis.service` via `Upholds=`.
 5. **Dataplane convergence and SAFI 133 feedback:**
    When `pod-mesh-redis.service` starts in its own private network namespace, `ExecStartPost` notifies the local speaker to advertise active ownership (`state=6`, `OWNED_RUNNING`). Concurrently, `mesh-health@pod-mesh-redis.service` polls the pod's inner Stage 2 services and inner SAFI 1 BGP session to the physical switches. Once the pod's inner BGP session reaches `Established`, `mesh-health@` notifies the local speaker to advertise `state=2` (`READY`), which activates `mesh-ready@pod-mesh-redis.target` across every host in the cluster.
 
-#### Adding spoke nodes to an existing 3-anchor cluster
+#### Adding or decommissioning nodes
 
-To add two workload spokes (`2001:db8::4` and `2001:db8::5`) to the 3-node anchor cluster:
+To add two workload hosts (`2001:db8::4` and `2001:db8::5`) to an existing 3-node cluster, append them to the identical `POD_MESH_NODES` line on every host (no role or separate spoke list needed):
 
-1. **On each new spoke host (`2001:db8::4` and `2001:db8::5`):**
-   Point `POD_MESH_ANCHORS` to the three anchor hubs. Because `POD_MESH_SELF_V6` (`2001:db8::4`) is not in `POD_MESH_ANCHORS`, `pod-mesh-ctl` detects that the host is a `spoke` (or you can set `Environment=POD_MESH_ROLE=spoke`):
+```ini
+# /etc/systemd/system/pod-bgp.service (identical POD_MESH_NODES on all 5 hosts)
+[Service]
+Environment=POD_MESH_SELF_V6=2001:db8::4
+Environment=POD_MESH_NODES=2001:db8::1,2001:db8::2,2001:db8::3,2001:db8::4,2001:db8::5
+ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
+```
 
-   ```ini
-   # /etc/systemd/system/pod-bgp.service on Spoke 4 (2001:db8::4)
-   [Service]
-   Environment=POD_MESH_SELF_V6=2001:db8::4
-   Environment=POD_MESH_ROLE=spoke
-   Environment=POD_MESH_ANCHORS=2001:db8::1,2001:db8::2,2001:db8::3
-   ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
-   ```
+Apply the change on existing hosts without restarting `pod-bgp.service`:
 
-2. **On the three anchor hubs (`2001:db8::1`, `2001:db8::2`, and `2001:db8::3`):**
-   Add `POD_MESH_SPOKES` listing the spoke loopbacks:
+```sh
+sudo systemctl daemon-reload
+sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
+sudo /usr/lib/systemd/pod-runtime mesh-reload-frr
+```
 
-   ```ini
-   # /etc/systemd/system/pod-bgp.service on Anchor 1 (2001:db8::1)
-   [Service]
-   Environment=POD_MESH_SELF_V6=2001:db8::1
-   Environment=POD_MESH_ROLE=anchor
-   Environment=POD_MESH_ANCHORS=2001:db8::1,2001:db8::2,2001:db8::3
-   Environment=POD_MESH_SPOKES=2001:db8::4,2001:db8::5
-   ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
-   ```
-
-3. **Apply the changes on the anchors without restarting `pod-bgp.service`:**
-
-   ```sh
-   sudo systemctl daemon-reload
-   sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
-   sudo /usr/lib/systemd/pod-runtime mesh-reload-frr
-   ```
-
-   Running `pod-runtime mesh-status` from any anchor or spoke now displays all five hosts (`3` with `ROLE=anchor` and `2` with `ROLE=spoke`) and schedules mobile pods across the entire 5-node pool.
+When permanently removing a non-tail node, replace its entry in `POD_MESH_NODES` with `-` (for example `2001:db8::1,2001:db8::2,2001:db8::3,-,2001:db8::5`) before reloading so remaining hosts keep their slot indices. Running `pod-runtime mesh-status` displays all hosts with their resolved `ROLE` (`anchor`, `relay`, or `spoke`) and `tier`.
 
 ---
 
@@ -543,9 +532,10 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `POD_MESH_SELF_V6` | required | Local host IPv6 loopback address |
-| `POD_MESH_ANCHORS` | required | Comma-separated or space-separated IPv6 loopbacks of quorum anchor hubs |
-| `POD_MESH_ROLE` | `anchor` if in `POD_MESH_ANCHORS`, else `spoke` | Node topology role (`anchor` or `spoke`) |
-| `POD_MESH_SPOKES` | empty | Comma-separated IPv6 loopbacks of spoke hosts (set on anchors; ignored on spokes) |
+| `POD_MESH_NODES` | required (or legacy `POD_MESH_ANCHORS`) | Identical ordered slot-stable list of cluster IPv6 loopbacks (`-`/`none`/`null` for tombstoned slots); slots `0..2` form root anchor triad `T_0` |
+| `POD_MESH_FANOUT_TRIADS` | `32` | Child triads per parent triad (`3(1 + K)` 2-level threshold; `3(1 + K + K^2)` 3-level cap) |
+| `POD_MESH_EBGP_MULTIHOP` | `4` (2-level) / `8` (3-level spillover) | eBGP multihop TTL on inter-host mesh peer groups |
+| `POD_MESH_ANCHORS`, `POD_MESH_ROLE`, `POD_MESH_SPOKES` | legacy fallback | Optional legacy 2-level variables used only when `POD_MESH_NODES` is unset |
 | `POD_MESH_LOCAL_ASN` | auto-mirrored from FRR `OPEN` | Local speaker ASN (defaults to 4-byte iBGP matching host `bgpd`) |
 | `POD_MESH_LOCAL_SPEAKER_V6` | `fd00::2` | Loopback address for the local SAFI 133 speaker socket |
 | `POD_MESH_LOCAL_SPEAKER_PORT` | `1791` | TCP port for the local SAFI 133 speaker socket |
@@ -561,8 +551,8 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | `POD_MESH_GR_STALEPATH_SEC` | `20` | BGP Graceful Restart stale-path retention time in seconds |
 | `POD_MESH_LEASE_MS` | `12000` | Monotonic quorum lease duration in milliseconds before local pod self-fencing |
 | `POD_MESH_FENCE_STOP_MS` | `5000` | Maximum teardown budget in milliseconds before `SIGKILL` during self-fencing |
-| `POD_MESH_INTENT_MS` | `1500` | Two-phase pre-start claim window in milliseconds for tie-breaking |
-| `POD_MESH_TAKEOVER_HOLD_MS` | `26000` | Peer wait duration in milliseconds after an ungraceful owner disappearance |
+| `POD_MESH_INTENT_MS` | `1500` (2-level) / `3000` (3-level spillover) | Two-phase pre-start claim window in milliseconds for tie-breaking |
+| `POD_MESH_TAKEOVER_HOLD_MS` | `26000` (2-level) / `32000` (3-level spillover) | Peer wait duration in milliseconds after an ungraceful owner disappearance |
 | `POD_MESH_HEALTH_INTERVAL_MS` | `5000` | Default interval in milliseconds between Stage 2 health probes |
 | `POD_MESH_HEALTH_STARTUP_GRACE_MS` | `45000` | Default startup grace window in milliseconds before health probe eviction |
 | `POD_MESH_HEALTH_FAIL_THRESHOLD` | `3` | Consecutive failed health probes after readiness before eviction |
@@ -609,8 +599,8 @@ Each state transition is encoded as an IPv6 FlowSpec rule (`dst = pod_v6`, `src 
 | `1` | `2` | `READY` | Pod is running on this host and passing its Stage 2 health probes |
 | `1` | `3` | `STOPPED` | Administrative cluster-wide stop (`stop-cluster`) |
 | `1` | `4` | `VETOED` | Host has evicted, masked, or failed this pod (triggers `0 ms` handover) |
-| `1` | `5` | `CLAIM_INTENT` | Pre-start `1.5 s` claim barrier used to resolve concurrent election races |
-| `1` | `6` | `OWNED_RUNNING` | Active pod ownership lock; ungraceful loss triggers a `26 s` peer hold-down timer |
+| `1` | `5` | `CLAIM_INTENT` | Pre-start claim barrier (`1.5 s` in 2-level; `3 s` in 3-level spillover) used to resolve concurrent election races |
+| `1` | `6` | `OWNED_RUNNING` | Active pod ownership lock; ungraceful loss triggers peer hold-down (`26 s` in 2-level; `32 s` in 3-level spillover) |
 
 ## Logging
 
