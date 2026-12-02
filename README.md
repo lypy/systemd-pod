@@ -183,6 +183,8 @@ Pod-level keys must appear before the first `App=` line within a file (drop-ins 
 | `DNS=` | Pod | `--dns=<val>` | Comma-separated nameservers |
 | `Sysctl=` | Pod | `--sysctl=<val>` | Comma-separated sysctls (repeatable) |
 | `Caps=` | Pod | `--caps=<val>` | Pod bounding capability set |
+| `UserNS=` | Pod | `--user-ns=<val>` | User namespace mode (`no`, `pick`, or `<base>[:<count>]`) |
+| `Security=` | Pod or App | `--security=<val>` | Security preset (`baseline`, `hardened`, or `strict`) |
 | `Journal=` | Pod | `--journal=<val>` | `journald.conf(5)` settings (repeatable) |
 | `Volume=` | Pod | `--volume=<val>` | Pod volume declaration (repeatable) |
 | `App=` | App header | `<val>` (with `---` between apps) | Starts an application block (`<app>=<image>` or `<image>`) |
@@ -252,6 +254,8 @@ sudo systemctl stop pod-bgp.service
 | `--hostname=<name>` | pod `INVOCATION_ID` | Pod | Set Stage 1 hostname |
 | `--stage1=<image>` | auto-resolved `stage1-*` | Pod | Select Stage 1 image |
 | `--caps=<cap1,cap2>` | standard nspawn set | Pod | Set bounding capability set for the pod |
+| `--user-ns=<mode>` | `no` | Pod | Map container UIDs to an unprivileged host range (`no`, `pick`, or `<base>[:<count>]`) |
+| `--security=<preset>` | `baseline` | Pod or App | Apply security preset (`baseline`, `hardened`, or `strict`) |
 | `--journal=<k=v,...>` | `64M` max, `8M` file | Pod | Append native `journald.conf(5)` `[Journal]` settings (repeatable; `90-volatile.conf` locks `Storage=volatile`) |
 | `--volume=<name>,kind=empty[,mode=...,uid=...,gid=...]` | `mode=0755,uid=0,gid=0` | Pod | Create an empty shared tmpfs volume at `/vol/<name>` |
 | `--volume=<name>,kind=host,source=<path>[,target=...,ro=true]` | `target=/vol/<name>,ro=false` | Pod | Bind-mount a host directory into the pod |

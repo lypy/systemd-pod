@@ -424,6 +424,8 @@ _XPOD_POD_MAP: Final[dict[str, str]] = {
     "DNS": "--dns=",
     "Sysctl": "--sysctl=",
     "Caps": "--caps=",
+    "UserNS": "--user-ns=",
+    "Security": "--security=",
     "Journal": "--journal=",
     "Volume": "--volume=",
 }
@@ -445,6 +447,7 @@ _XPOD_APP_MAP: Final[dict[str, str]] = {
     "Group": "--group=",
     "WorkingDirectory": "--working-dir=",
     "Exec": "--exec=",
+    "Security": "--security=",
     "Env": "--env=",
     "Directive": "--directive=",
 }
