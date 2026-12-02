@@ -261,7 +261,7 @@ Environment=POD_MESH_NODES=2001:db8::1,2001:db8::2,2001:db8::3
 ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
 ```
 
-When `POD_MESH_NODES` (or legacy `POD_MESH_ANCHORS`) is present, `pod-runtime start` composes the mesh BGP peerings and BMP target into `/run/systemd-pod-mesh-frr/frr.conf`, adds `-M bmp` to `bgpd`, opens TCP port 179 for the resolved peers in the `POD-MESH-BGP` `ip6tables` chain, and starts the local mesh sockets:
+When `POD_MESH_NODES` is present, `pod-runtime start` composes the mesh BGP peerings and BMP target into `/run/systemd-pod-mesh-frr/frr.conf`, adds `-M bmp` to `bgpd`, opens TCP port 179 for the resolved peers in the `POD-MESH-BGP` `ip6tables` chain, and starts the local mesh sockets:
 
 ```sh
 sudo systemctl daemon-reload
@@ -547,10 +547,9 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `POD_MESH_SELF_V6` | required | Local host IPv6 loopback address |
-| `POD_MESH_NODES` | required (or legacy `POD_MESH_ANCHORS`) | Identical ordered slot-stable list of cluster IPv6 loopbacks (`-`/`none`/`null` for tombstoned slots); slots `0..2` form root anchor triad `T_0` |
+| `POD_MESH_NODES` | required | Identical ordered slot-stable list of cluster IPv6 loopbacks (`-`/`none`/`null` for tombstoned slots); slots `0..2` form root anchor triad `T_0` |
 | `POD_MESH_FANOUT_TRIADS` | `32` | Child triads per parent triad (`3(1 + K)` 2-level threshold; `3(1 + K + K^2)` 3-level cap) |
 | `POD_MESH_EBGP_MULTIHOP` | `4` (2-level) / `8` (3-level spillover) | eBGP multihop TTL on inter-host mesh peer groups |
-| `POD_MESH_ANCHORS`, `POD_MESH_ROLE`, `POD_MESH_SPOKES` | legacy fallback | Optional legacy 2-level variables used only when `POD_MESH_NODES` is unset |
 | `POD_MESH_LOCAL_ASN` | auto-mirrored from FRR `OPEN` | Local speaker ASN (defaults to 4-byte iBGP matching host `bgpd`) |
 | `POD_MESH_LOCAL_SPEAKER_V6` | `fd00::2` | Loopback address for the local SAFI 133 speaker socket |
 | `POD_MESH_LOCAL_SPEAKER_PORT` | `1791` | TCP port for the local SAFI 133 speaker socket |
@@ -571,7 +570,6 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | `POD_MESH_HEALTH_INTERVAL_MS` | `5000` | Default interval in milliseconds between Stage 2 health probes |
 | `POD_MESH_HEALTH_STARTUP_GRACE_MS` | `45000` | Default startup grace window in milliseconds before health probe eviction |
 | `POD_MESH_HEALTH_FAIL_THRESHOLD` | `3` | Consecutive failed health probes after readiness before eviction |
-| `POD_MESH_CONFIG` | `/etc/systemd/pod-mesh.json` | Optional path to a JSON file supplying the keys above when unit variables are not used |
 
 #### Mobile pod settings on `pod-mesh-<name>.service`
 

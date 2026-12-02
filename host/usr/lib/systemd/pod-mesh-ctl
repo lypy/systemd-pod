@@ -30,7 +30,6 @@ RUN_UNITS_DIR = Path("/run/systemd/system")
 STATE_DIR = Path("/run/systemd-pod-mesh")
 COMPOSED_FRR_DIR = Path("/run/systemd-pod-mesh-frr")
 NOTIFY_SOCK = STATE_DIR / "notify.sock"
-MESH_JSON_PATH = Path(os.environ.get("POD_MESH_CONFIG", "/etc/systemd/pod-mesh.json"))
 UNIT_DIRS = [
     Path("/etc/systemd/system"),
     Path("/run/systemd/system"),
@@ -496,36 +495,6 @@ def _resolve_frr_base_dir(bgp_unit: str, explicit_dir: str = "") -> Path:
     return Path("/etc/frr")
 
 
-def _dedup_canon_v6_list(items: list[str], source: str, field_name: str) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw_item in items:
-        t = str(raw_item).strip()
-        if not t:
-            continue
-        try:
-            c = canon_ipv6(t.split("/")[0])
-        except (AddressValueError, ValueError) as exc:
-            raise SystemExit(f"Invalid entry '{t}' in {source} {field_name}: {exc}") from exc
-        if c not in seen:
-            seen.add(c)
-            out.append(c)
-    return out
-
-
-def _validate_mesh_role(raw_role: str | None, self_v6: str, anchors: list[str], source: str) -> str:
-    role = (raw_role or "").strip().lower()
-    if not role:
-        role = "anchor" if self_v6 in anchors else "spoke"
-    if role not in ("anchor", "spoke"):
-        raise SystemExit(f"Invalid mesh role '{role}' in {source}: expected 'anchor' or 'spoke'")
-    if role == "anchor" and self_v6 not in anchors:
-        raise SystemExit(f"Invalid mesh role 'anchor' in {source}: self_v6 {self_v6} is not in anchors")
-    if role == "spoke" and self_v6 in anchors:
-        raise SystemExit(f"Invalid mesh role 'spoke' in {source}: self_v6 {self_v6} must not be in anchors")
-    return role
-
-
 def _parse_nodes_list(items: list[Any], source: str, field_name: str) -> list[str | None]:
     out: list[str | None] = []
     seen: set[str] = set()
@@ -646,129 +615,9 @@ def _resolve_mesh_topology(cfg: dict[str, Any]) -> dict[str, Any]:
     self_v6 = canon_ipv6(str(cfg["self_v6"]).split("/")[0])
     fanout_triads = int(cfg.get("fanout_triads") or DEFAULT_FANOUT_TRIADS)
     raw_nodes = cfg.get("nodes")
-    if isinstance(raw_nodes, list) and raw_nodes:
-        return compute_spillover_topology(raw_nodes, self_v6, fanout_triads=fanout_triads)
-
-    anchors = [canon_ipv6(str(a).split("/")[0]) for a in cfg.get("anchors", [])]
-    spokes = [canon_ipv6(str(s).split("/")[0]) for s in cfg.get("spokes", []) if canon_ipv6(str(s).split("/")[0]) not in anchors]
-    role = str(cfg.get("role") or ("anchor" if self_v6 in anchors else "spoke")).strip().lower()
-    if role == "anchor":
-        tier = 0
-        triad_peers = [h for h in anchors if h != self_v6]
-        mesh_up: list[str] = []
-        mesh_down = [s for s in spokes if s != self_v6]
-    else:
-        tier = 1
-        triad_peers = []
-        mesh_up = [h for h in anchors if h != self_v6]
-        mesh_down = []
-    return {
-        "self_v6": self_v6,
-        "tier": tier,
-        "role": role,
-        "spillover_active": False,
-        "fanout_triads": fanout_triads,
-        "nodes": None,
-        "anchors": anchors,
-        "spokes": spokes,
-        "triad_peers": triad_peers,
-        "mesh_up": mesh_up,
-        "mesh_down": mesh_down,
-    }
-
-
-def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
-    if not cfg_path.is_file():
-        raise SystemExit(f"Mesh config file not found: {cfg_path}")
-    try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"Failed to read mesh config {cfg_path}: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise SystemExit(f"Invalid mesh config in {cfg_path}: expected JSON object")
-    self_v6_raw = str(raw.get("self_v6") or "").strip()
-    if not self_v6_raw:
-        raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'self_v6'")
-    try:
-        self_v6 = canon_ipv6(self_v6_raw.split("/")[0])
-    except (AddressValueError, ValueError) as exc:
-        raise SystemExit(f"Invalid 'self_v6' in {cfg_path}: {exc}") from exc
-
-    fanout_triads = int(raw.get("fanout_triads", DEFAULT_FANOUT_TRIADS))
-    nodes_slots: list[str | None] | None = None
-    spillover_active = False
-    if raw.get("nodes") is not None:
-        if not isinstance(raw.get("nodes"), list):
-            raise SystemExit(f"Invalid 'nodes' in {cfg_path}: expected JSON list")
-        nodes_slots = _parse_nodes_list(raw["nodes"], str(cfg_path), "nodes")
-        try:
-            topo = compute_spillover_topology(nodes_slots, self_v6, fanout_triads=fanout_triads)
-        except ValueError as exc:
-            raise SystemExit(f"Invalid mesh topology in {cfg_path}: {exc}") from exc
-        anchors = topo["anchors"]
-        spokes = topo["spokes"]
-        role = topo["role"]
-        spillover_active = bool(topo["spillover_active"])
-    else:
-        raw_anchors = raw.get("anchors")
-        if not isinstance(raw_anchors, list):
-            raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'anchors' list")
-        anchors = _dedup_canon_v6_list(raw_anchors, str(cfg_path), "anchors")
-        if not anchors:
-            raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'anchors' list")
-        raw_spokes = raw.get("spokes", [])
-        if raw_spokes is None:
-            raw_spokes = []
-        if not isinstance(raw_spokes, list):
-            raise SystemExit(f"Invalid 'spokes' in {cfg_path}: expected JSON list")
-        spokes = _dedup_canon_v6_list(raw_spokes, str(cfg_path), "spokes")
-        role = _validate_mesh_role(str(raw.get("role") or ""), self_v6, anchors, str(cfg_path))
-
-    raw_asn = raw.get("local_asn")
-    local_asn = int(raw_asn) if raw_asn is not None and str(raw_asn).strip() != "" else None
-    speaker_v6_raw = str(raw.get("local_speaker_v6") or "fd00::2").strip()
-    try:
-        speaker_v6 = canon_ipv6(speaker_v6_raw)
-    except (AddressValueError, ValueError) as exc:
-        raise SystemExit(f"Invalid 'local_speaker_v6' in {cfg_path}: {exc}") from exc
-
-    default_intent_ms = SPILLOVER_DEFAULT_INTENT_MS if spillover_active else 1_500
-    default_takeover_ms = SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS if spillover_active else 26_000
-    default_multihop = DEFAULT_EBGP_MULTIHOP_SPILLOVER if spillover_active else DEFAULT_EBGP_MULTIHOP_2LEVEL
-    intent_ms = int(raw["intent_ms"]) if raw.get("intent_ms") is not None else default_intent_ms
-    takeover_hold_ms = int(raw["takeover_hold_ms"]) if raw.get("takeover_hold_ms") is not None else default_takeover_ms
-    ebgp_multihop = int(raw["ebgp_multihop"]) if raw.get("ebgp_multihop") is not None else default_multihop
-
-    return {
-        "self_v6": self_v6,
-        "anchors": anchors,
-        "spokes": spokes,
-        "nodes": nodes_slots,
-        "fanout_triads": fanout_triads,
-        "ebgp_multihop": ebgp_multihop,
-        "spillover_active": spillover_active,
-        "role": role,
-        "reserve_mem_mb": int(raw.get("reserve_mem_mb", 1024)),
-        "reserve_cpu_pct": int(raw.get("reserve_cpu_pct", 50)),
-        "local_asn": local_asn,
-        "local_speaker_v6": speaker_v6,
-        "local_speaker_port": int(raw.get("local_speaker_port", 1791)),
-        "bmp_listen": str(raw.get("bmp_listen") or "127.0.0.1:1790").strip(),
-        "bgp_pod": str(raw.get("bgp_pod") or DEFAULT_BGP_POD).strip(),
-        "frr_base_dir": str(raw.get("frr_base_dir") or "").strip(),
-        "bgp_keepalive_sec": int(raw.get("bgp_keepalive_sec", 2)),
-        "bgp_hold_sec": int(raw.get("bgp_hold_sec", 6)),
-        "gr_stalepath_sec": int(raw.get("gr_stalepath_sec", 20)),
-        "pre_withdraw_hook": str(raw.get("pre_withdraw_hook") or "").strip(),
-        "lease_ms": int(raw.get("lease_ms", 12_000)),
-        "fence_stop_ms": int(raw.get("fence_stop_ms", 5_000)),
-        "intent_ms": intent_ms,
-        "takeover_hold_ms": takeover_hold_ms,
-        "gr_restart_sec": int(raw.get("gr_restart_sec", 15)),
-        "health_interval_ms": int(raw.get("health_interval_ms", 5_000)),
-        "health_startup_grace_ms": int(raw.get("health_startup_grace_ms", 45_000)),
-        "health_fail_threshold": int(raw.get("health_fail_threshold", 3)),
-    }
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        raise ValueError("Mesh configuration requires non-empty 'nodes' list")
+    return compute_spillover_topology(raw_nodes, self_v6, fanout_triads=fanout_triads)
 
 
 def _env_int(env: dict[str, str], key: str, default: int) -> int:
@@ -777,43 +626,28 @@ def _env_int(env: dict[str, str], key: str, default: int) -> int:
 
 
 def load_mesh_config() -> dict[str, Any]:
-    env_path = os.environ.get("POD_MESH_CONFIG", "").strip()
-    if env_path:
-        return _load_mesh_config_json(Path(env_path))
-
     bgp_unit = os.environ.get("POD_MESH_BGP_POD", DEFAULT_BGP_POD).strip() or DEFAULT_BGP_POD
     parsed = _parse_unit_env_and_limits(bgp_unit)
     unit_env = parsed[0] if parsed is not None else {}
 
     raw_self = unit_env.get("POD_MESH_SELF_V6", "").strip()
     raw_nodes = unit_env.get("POD_MESH_NODES", "").strip()
-    raw_anchors = unit_env.get("POD_MESH_ANCHORS", "").strip()
-    if raw_self and (raw_nodes or raw_anchors):
+    if raw_self and raw_nodes:
         try:
             self_v6 = canon_ipv6(raw_self.split("/")[0])
         except (AddressValueError, ValueError) as exc:
             raise SystemExit(f"Invalid 'POD_MESH_SELF_V6' in {bgp_unit}: {exc}") from exc
 
         fanout_triads = _env_int(unit_env, "POD_MESH_FANOUT_TRIADS", DEFAULT_FANOUT_TRIADS)
-        nodes_slots: list[str | None] | None = None
-        spillover_active = False
-        if raw_nodes:
-            nodes_slots = _parse_nodes_list(re.split(r"[,\s]+", raw_nodes), bgp_unit, "POD_MESH_NODES")
-            try:
-                topo = compute_spillover_topology(nodes_slots, self_v6, fanout_triads=fanout_triads)
-            except ValueError as exc:
-                raise SystemExit(f"Invalid POD_MESH_NODES in {bgp_unit}: {exc}") from exc
-            anchors = topo["anchors"]
-            spokes = topo["spokes"]
-            role = topo["role"]
-            spillover_active = bool(topo["spillover_active"])
-        else:
-            anchors = _dedup_canon_v6_list(re.split(r"[,\s]+", raw_anchors), bgp_unit, "POD_MESH_ANCHORS")
-            if not anchors:
-                raise SystemExit(f"Incomplete mesh config in {bgp_unit}: missing non-empty 'POD_MESH_ANCHORS'")
-            raw_spokes = unit_env.get("POD_MESH_SPOKES", "").strip()
-            spokes = _dedup_canon_v6_list(re.split(r"[,\s]+", raw_spokes), bgp_unit, "POD_MESH_SPOKES") if raw_spokes else []
-            role = _validate_mesh_role(unit_env.get("POD_MESH_ROLE", ""), self_v6, anchors, bgp_unit)
+        nodes_slots = _parse_nodes_list(re.split(r"[,\s]+", raw_nodes), bgp_unit, "POD_MESH_NODES")
+        try:
+            topo = compute_spillover_topology(nodes_slots, self_v6, fanout_triads=fanout_triads)
+        except ValueError as exc:
+            raise SystemExit(f"Invalid POD_MESH_NODES in {bgp_unit}: {exc}") from exc
+        anchors = topo["anchors"]
+        spokes = topo["spokes"]
+        role = topo["role"]
+        spillover_active = bool(topo["spillover_active"])
 
         raw_asn = unit_env.get("POD_MESH_LOCAL_ASN", "").strip()
         local_asn = int(raw_asn) if raw_asn else None
@@ -860,12 +694,8 @@ def load_mesh_config() -> dict[str, Any]:
             "health_fail_threshold": _env_int(unit_env, "POD_MESH_HEALTH_FAIL_THRESHOLD", 3),
         }
 
-    if MESH_JSON_PATH.is_file():
-        return _load_mesh_config_json(MESH_JSON_PATH)
-
     raise SystemExit(
-        "Mesh configuration not found: set POD_MESH_SELF_V6 and POD_MESH_NODES "
-        "(or POD_MESH_ANCHORS) on pod-bgp.service or provide POD_MESH_CONFIG"
+        "Mesh configuration not found: set POD_MESH_SELF_V6 and POD_MESH_NODES on pod-bgp.service"
     )
 
 
@@ -2954,14 +2784,6 @@ def cmd_bootstrap() -> None:
     for sub in ("stopped", "vetoed", "ready", "claiming"):
         (STATE_DIR / sub).mkdir(parents=True, exist_ok=True)
 
-    bmp_sock_path = RUN_UNITS_DIR / "mesh-bmp.socket"
-    was_accept_yes = False
-    if bmp_sock_path.is_file():
-        try:
-            was_accept_yes = "Accept=yes" in bmp_sock_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            pass
-
     node_sock_path = RUN_UNITS_DIR / "mesh-node.socket"
     expected_node_listen = f"ListenStream=[{speaker_v6}]:{speaker_port}"
     restart_node_socket = False
@@ -3048,8 +2870,6 @@ def cmd_bootstrap() -> None:
     for path, content in units.items():
         atomic_write_text(path, content, mode=0o644)
 
-    (RUN_UNITS_DIR / "mesh-bmp@.service").unlink(missing_ok=True)
-
     ip_bin = shutil.which("ip") or "/usr/sbin/ip"
     subprocess.run(
         [ip_bin, "-6", "route", "replace", "local", f"{speaker_v6}/128", "dev", "lo"],
@@ -3058,18 +2878,6 @@ def cmd_bootstrap() -> None:
     )
     sync_mesh_firewall(cfg)
     subprocess.run(["/bin/systemctl", "daemon-reload"], check=True, timeout=15)
-
-    if was_accept_yes:
-        subprocess.run(
-            ["/bin/systemctl", "stop", "mesh-bmp@*.service"],
-            check=False,
-            timeout=10,
-        )
-        subprocess.run(
-            ["/bin/systemctl", "restart", "mesh-bmp.socket"],
-            check=False,
-            timeout=10,
-        )
 
     if restart_node_socket:
         subprocess.run(
