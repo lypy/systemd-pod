@@ -355,27 +355,69 @@ flowchart TB
 * **Anchor to Anchor (`mesh-hubs`):** Anchors advertise only their own locally originated records (`^$`) to the other anchors, because every anchor already receives spoke routes directly from each spoke.
 * **Anchor to Spoke (`mesh-spokes`):** Anchors advertise both their own records and any 1-hop records learned from other anchors or spokes (matching `^([0-9]+)?$`). When Spoke 4 claims a pod, all three anchors relay that claim down to Spoke 5 and Spoke 6 in one hop.
 
-#### Routing domains: unicast routes (SAFI 1) vs FlowSpec state (SAFI 133)
+#### Routing domains: unicast forwarding (SAFI 1) vs FlowSpec cluster state (SAFI 133)
 
-`pod-bgp.service` runs two distinct BGP address families inside the same `bgpd` daemon, bridging the physical underlay and the leaderless cluster control plane:
+A cluster host uses BGP for two distinct jobs inside the same host `bgpd` process (`pod-bgp.service`): forwarding network packets (SAFI 1) and replicating scheduler state (SAFI 133). Keeping these jobs in separate BGP address families allows the cluster to share network reachability and daemon health without polluting the Linux kernel routing table with scheduler metadata.
+
+| Property | Unicast domain (AFI 1/2, SAFI 1) | FlowSpec state domain (AFI 2, SAFI 133) |
+| --- | --- | --- |
+| Primary role | Route live network traffic to host loopbacks and running pod VIPs | Replicate host capacity, pod eligibility, and ownership claims across cluster nodes |
+| BGP neighbours | Physical top-of-rack switches over point-to-point VLAN subinterfaces | Other cluster hosts (`mesh-hubs` and `mesh-spokes`) plus the local `pod-mesh-ctl` speaker on `[fd00::2]:1791` |
+| Linux kernel FIB impact | Installed by `zebra` into the kernel routing table for packet forwarding | Kept strictly in `bgpd` memory; never installed into the kernel forwarding table or nftables |
+| Role during a failure | Withdraws a dead host's `/128` loopback as soon as its physical switch link drops | Solver cross-checks every SAFI 133 record against the SAFI 1 table and ignores claims from unreachable hosts |
 
 ```mermaid
 flowchart TB
-    subgraph Unicast[SAFI 1: Unicast Routes]
-        direction LR
-        HostBGP[Host Routing] <-->|Loopbacks| Fabric[Underlay Fabric]
-        PodBGP[Pod Routing] -->|Service prefixes| Fabric
+    subgraph Fabric["Physical Switch Fabric (SAFI 1 Unicast Only)"]
+        ToR["Spine / Leaf Switches"]
     end
 
-    subgraph FlowSpec[SAFI 133: Control Plane]
-        direction LR
-        MeshBGP[FlowSpec Mesh] <-->|State NLRIs| Speaker[Node Speaker]
-        MeshBGP -->|BMP| Solver[Placement Solver]
+    subgraph HostBGP["Host pod-bgp.service (FRR bgpd in Host Netns)"]
+        SAFI1["SAFI 1: IPv6 Unicast RIB<br/>(Host /128 loopbacks)"]
+        SAFI133["SAFI 133: IPv6 FlowSpec RIB<br/>(In-memory cluster state table)"]
     end
 
-    HostBGP -.->|Underlay reachability| MeshBGP
-    Solver ==>|Elects pod| PodBGP
+    subgraph PeerHosts["Remote Cluster Hosts"]
+        Peers["Peer bgpd Daemons<br/>(mesh-hubs and mesh-spokes)"]
+    end
+
+    subgraph HostMesh["Host pod-mesh-ctl and systemd"]
+        Speaker["1. mesh-node@.service<br/>(iBGP speaker on [fd00::2]:1791)"]
+        Reconciler["3. mesh-bmp.service<br/>(BMP listener on 127.0.0.1:1790 + Solver)"]
+        Targets["4. systemd Targets<br/>(mesh-quorum / mesh-elect@ / mesh-ready@)"]
+        Health["5. mesh-health@.service<br/>(Stage 2 app and inner BGP probe)"]
+    end
+
+    subgraph MobilePod["Mobile Pod pod-mesh-redis.service (Private VLAN Netns)"]
+        InnerBGP["Inner Stage 2 bgpd + Apps<br/>(Announces pod VIPs on SAFI 1)"]
+    end
+
+    ToR <-->|"Physical VLAN links<br/>(SAFI 1 host loopbacks)"| SAFI1
+    Speaker -->|"Injects local capacity (svc=0)<br/>and pod states (svc=1)"| SAFI133
+    SAFI133 <-->|"2. Multihop eBGP over loopbacks<br/>(replicates SAFI 133 NLRIs)"| Peers
+    SAFI133 -->|"BMP route mirror<br/>wakes solver"| Reconciler
+    SAFI1 -.->|"Next-hop liveness check<br/>(vtysh unicast JSON)"| Reconciler
+    Reconciler ==>|"Starts or stops"| Targets
+    Targets ==>|"Upholds="| MobilePod
+    MobilePod -->|"Checks Stage 2 readiness"| Health
+    Health -->|"Emits announce (state=6)<br/>and ready (state=2)"| Speaker
+    InnerBGP -->|"Dedicated pod VLAN<br/>(SAFI 1 service VIPs)"| ToR
 ```
+
+#### What happens inside the SAFI 133 domain
+
+Instead of writing files to a shared database, `pod-mesh-ctl` packs scheduler facts into 6-field IPv6 FlowSpec rules (`Destination Prefix`, `Source Prefix`, `IP Protocol`, `Destination Port`, `Source Port`, and `Packet Length`) and exchanges them with the local `bgpd` daemon. The control loop runs in five stages on every host:
+
+1. **Local state injection (`[fd00::2]:1791`):**
+   When `bgpd` starts, it opens an internal BGP session to `mesh-node.socket` (`pod-mesh-ctl speak`). The local speaker reads the host's free memory and CPU (after subtracting static `pod-*.service` reserves) and inspects all installed `/usr/local/lib/systemd/system/pod-mesh-*.service` units. It sends one SAFI 133 update for the host's capacity (`svc=0`, carrying memory and CPU in the FlowSpec port and length fields) and one SAFI 133 update per installed mobile pod (`svc=1, state=1` for `ELIGIBLE`, or `state=4` for `VETOED` if masked or failed).
+2. **Inter-host BGP replication (`mesh-hubs` and `mesh-spokes`):**
+   The host `bgpd` daemon propagates those SAFI 133 records to the other cluster hosts over multihop eBGP sessions bound to the hosts' `/128` loopbacks. Outbound `AS_PATH` filters ensure that local origin records travel from spokes to anchor hubs and from anchor hubs to spokes in a single relay hop without looping.
+3. **BMP event notification and SAFI 1 cross-checking (`127.0.0.1:1790`):**
+   Whenever a local or remote SAFI 133 record enters or leaves `bgpd`, FRR's BMP module mirrors the frame to `mesh-bmp.service` (`pod-mesh-ctl bmp`). The reconciler coalesces update bursts for `350 ms` and queries both `show bgp ipv6 unicast json` (SAFI 1) and `show bgp ipv6 flowspec detail json` (SAFI 133). Any FlowSpec rule whose originating host `/128` loopback is missing from the SAFI 1 unicast table is discarded immediately, tying control-plane validity directly to physical underlay reachability.
+4. **Deterministic solver and `systemd` target activation:**
+   Using the filtered SAFI 133 records, the solver verifies anchor quorum (`mesh-quorum.target`), deducts already-owned pod bundles (`state=6`), and scores remaining host headroom for any unowned pod bundle. If the local host wins election for `pod-mesh-redis`, it publishes a pre-start claim (`state=5`) for `1.5 s` to break any concurrent tie, then starts `mesh-elect@pod-mesh-redis.target`, which starts `pod-mesh-redis.service` via `Upholds=`.
+5. **Dataplane convergence and SAFI 133 feedback:**
+   When `pod-mesh-redis.service` starts in its own private network namespace, `ExecStartPost` notifies the local speaker to advertise active ownership (`state=6`, `OWNED_RUNNING`). Concurrently, `mesh-health@pod-mesh-redis.service` polls the pod's inner Stage 2 services and inner SAFI 1 BGP session to the physical switches. Once the pod's inner BGP session reaches `Established`, `mesh-health@` notifies the local speaker to advertise `state=2` (`READY`), which activates `mesh-ready@pod-mesh-redis.target` across every host in the cluster.
 
 #### Adding spoke nodes to an existing 3-anchor cluster
 
