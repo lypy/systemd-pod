@@ -136,7 +136,9 @@ sudo systemd-run -u pod-vlan-ping $(/usr/lib/systemd/pod-runtime execute \
 
 ### Persistent unit files
 
-Persistent pods are standard `systemd` unit files named `pod-<name>.service` with an `[X-Pod]` section. On startup, `pod-runtime execute` reads the unit file (plus any matching drop-ins across systemd search paths), normalises `[X-Pod]` into `/run/pods/<pod>/pod.spec` (`0600`), and launches Stage 1 and Stage 2. Transient pods launched via `systemd-run` continue to pass `SetCredential=pod.spec:` (which `pod-runtime execute` also normalises to `/run/pods/<pod>/pod.spec`).
+Persistent pods are standard `systemd` unit files named `pod-<name>.service` with an `[X-Pod]` section. On startup, `pod-runtime execute` reads the unit file (plus any matching drop-ins across systemd search paths),
+normalises `[X-Pod]` in memory with zero duplicate spec files under `/run/pods/`, and launches Stage 1 and Stage 2.
+Transient pods launched via `systemd-run` pass `SetCredential=pod.spec:`, which systemd mounts at `$CREDENTIALS_DIRECTORY/pod.spec` in RAM and `pod-runtime execute` normalises in memory.
 
 ```ini
 [Unit]
@@ -590,7 +592,7 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | `POD_MESH_LOCAL_SPEAKER_PORT` | `1791` | TCP port for the local SAFI 133 speaker socket |
 | `POD_MESH_BMP_LISTEN` | `127.0.0.1:1790` | Local address and port for the FRR BMP event stream |
 | `POD_MESH_BGP_POD` | `pod-bgp` | Name of the host BGP container unit |
-| `POD_MESH_FRR_BASE_DIR` | `--volume=conf,...` / `Volume=conf,...` `source`/`src` in `/run/pods/<pod>/pod.spec` or unit, else `/etc/frr` | Directory containing the base underlay `frr.conf` |
+| `POD_MESH_FRR_BASE_DIR` | `--volume=conf,...` / `Volume=conf,...` `source`/`src` in unit (`[X-Pod]` or `SetCredential=pod.spec:`), else `/etc/frr` | Directory containing the base underlay `frr.conf` |
 | `POD_MESH_RESERVE_MEM_MB` | derived from static `pod-*.service` | Override static memory reserve in MiB |
 | `POD_MESH_RESERVE_CPU_PCT` | derived from static `pod-*.service` | Override static CPU reserve in percent |
 | `POD_MESH_PRE_WITHDRAW_HOOK` | empty | Global fallback executable run as `<hook> "<unit>" --on-stop` before claim withdrawal |

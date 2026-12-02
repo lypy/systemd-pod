@@ -549,13 +549,6 @@ def _extract_pod_spec_tokens(unit_text: str) -> list[str]:
 
 def _load_pod_spec_tokens(unit_name: str) -> list[str]:
     unit_base = unit_name[:-8] if unit_name.endswith(".service") else unit_name
-    runtime_spec = RUN_PODS_DIR / unit_base / "pod.spec"
-    try:
-        if runtime_spec.is_file():
-            return [ln.strip() for ln in runtime_spec.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    except OSError:
-        pass
-
     files = _collect_unit_files(unit_base)
     if not files:
         return []

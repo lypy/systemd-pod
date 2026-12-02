@@ -1140,16 +1140,25 @@ spec_finish() {
     fi
 }
 
-parse_spec_file() {
-    spec_file="${1:-${CRED_DIR}/pod.spec}"
+parse_spec_stream() {
+    _spec_stream="$1"
     spec_reset "${2:-$SPEC_MODE}"
-    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
-        tok="${raw_line#"${raw_line%%[![:space:]]*}"}"
-        if [ "$in_cmd" -eq 0 ] && [ -z "$tok" ]; then
-            continue
-        fi
-        spec_step "$tok"
-    done < "$spec_file"
+    if [ -n "$_spec_stream" ]; then
+        _spec_stream="${_spec_stream%"${nl}"}"
+        while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+            if [ "$in_cmd" -eq 1 ]; then
+                tok="$raw_line"
+            else
+                tok="${raw_line#"${raw_line%%[![:space:]]*}"}"
+                if [ -z "$tok" ]; then
+                    continue
+                fi
+            fi
+            spec_step "$tok"
+        done <<__POD_SPEC_EOF__
+${_spec_stream}
+__POD_SPEC_EOF__
+    fi
     spec_finish
 }
 
@@ -1605,27 +1614,23 @@ execute_from_pod_spec() {
 
     RUN_DIR="${RUNTIME_DIRECTORY:-/run/pods/${MACHINE_NAME}}"
     mkdir -p -m 0755 "${RUN_DIR}"
-    POD_SPEC_FILE="${RUN_DIR}/pod.spec"
-    POD_SPEC_TMP="${RUN_DIR}/pod.spec.tmp.$$"
     if [ "$_exec_mode" = "spec" ]; then
-        if ! ( umask 077 && normalise_pod_spec_stream spec "${CRED_DIR}/pod.spec" > "${POD_SPEC_TMP}" ); then
-            rm -f "${POD_SPEC_TMP}"
-            exit 1
-        fi
+        spec_stream="$(normalise_pod_spec_stream spec "${CRED_DIR}/pod.spec" && printf '.')" || exit 1
     else
-        _old_ifs="$IFS"; set -f; IFS="$nl"
+        _old_ifs="$IFS"
+        case "$-" in *f*) _had_noglob=1 ;; *) _had_noglob=0; set -f ;; esac
+        IFS="$nl"
         # shellcheck disable=SC2086
         set -- $_unit_sources
-        IFS="$_old_ifs"; set +f
-        if ! ( umask 077 && normalise_pod_spec_stream unit "$@" > "${POD_SPEC_TMP}" ); then
-            rm -f "${POD_SPEC_TMP}"
-            exit 1
+        IFS="$_old_ifs"
+        if [ "$_had_noglob" -eq 0 ]; then
+            set +f
         fi
+        spec_stream="$(normalise_pod_spec_stream unit "$@" && printf '.')" || exit 1
     fi
-    chmod 0600 "${POD_SPEC_TMP}"
-    mv -f "${POD_SPEC_TMP}" "${POD_SPEC_FILE}"
+    spec_stream="${spec_stream%.}"
 
-    parse_spec_file "${POD_SPEC_FILE}" prepare
+    parse_spec_stream "${spec_stream}" prepare
 
     POD_HOSTNAME="$(printf '%s' "$SPEC_HOSTNAME" | tr -d ' \t\r\n')"
     if [ -z "$POD_HOSTNAME" ]; then
@@ -1751,7 +1756,7 @@ EOF
     mkdir -p "${STAGE1_ROOT}/opt/stage2"
     ensure_stage1_shell_alias "stage1" "/bin/bash"
 
-    parse_spec_file "${POD_SPEC_FILE}" stage2
+    parse_spec_stream "${spec_stream}" stage2
 
     if [ -n "$OS_APPS" ]; then
         os_pretty="Debian GNU/Linux" os_name="Debian GNU/Linux"
