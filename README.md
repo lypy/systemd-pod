@@ -36,7 +36,7 @@ Reserve the `pod-*.service` unit prefix on the host for container pods so that u
 
 ### Building the Stage 1 image
 
-Default stage 1 uses a debian minbase directory tree built with `debootstrap` and sealed with `pod-runtime seal`. On pod startup, `pod-runtime start` configures the state of the stage.
+Default stage 1 uses a debian minbase directory tree built with `debootstrap` and sealed with `pod-runtime seal`. On pod startup, `pod-runtime execute` configures the state of the stage.
 
 ```sh
 STAGE_ROOT="$(mktemp -d)"
@@ -50,7 +50,7 @@ sudo /usr/lib/systemd/pod-runtime seal "${STAGE_ROOT}" stage1-debian
 
 ```
 
-When `--stage1=` is omitted, `pod-runtime start` resolves `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` directory in `/var/lib/machines/`.
+When `--stage1=` is omitted, `pod-runtime execute` resolves `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` directory in `/var/lib/machines/`.
 
 ### Importing OCI images
 
@@ -108,7 +108,7 @@ Pods can be launched from the command line as transient units with `systemd-run`
 
 ### Transient pods
 
-`pod-runtime execute` validates command-line flags and emits `systemd-run` arguments (`--collect`, `-p PrivateNetwork=yes` when requested, `-p SetCredential=pod.spec:...`, and `/usr/lib/systemd/pod-runtime start`), passing each CLI argument directly through one per line:
+`pod-runtime execute` validates command-line flags and emits `systemd-run` arguments (`--collect`, `-p PrivateNetwork=yes` when requested, `-p SetCredential=pod.spec:...`, and `/usr/lib/systemd/pod-runtime execute`), passing each CLI argument directly through one per line:
 
 ```sh
 # Run a single image with its sealed defaults on the host network
@@ -170,7 +170,7 @@ SetCredential=pod.spec:\
   -f\n\
   /dev/null
 
-ExecStart=/usr/lib/systemd/pod-runtime start
+ExecStart=/usr/lib/systemd/pod-runtime execute
 
 [Install]
 WantedBy=multi-user.target
@@ -261,7 +261,7 @@ Environment=POD_MESH_NODES=2001:db8::1,2001:db8::2,2001:db8::3
 ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
 ```
 
-When `POD_MESH_NODES` is present, `pod-runtime start` composes the mesh BGP peerings and BMP target into `/run/systemd-pod-mesh-frr/frr.conf`, adds `-M bmp` to `bgpd`, opens TCP port 179 for the resolved peers in the `POD-MESH-BGP` `ip6tables` chain, and starts the local mesh sockets:
+When `POD_MESH_NODES` is present, `pod-runtime execute` composes the mesh BGP peerings and BMP target into `/run/systemd-pod-mesh-frr/frr.conf`, adds `-M bmp` to `bgpd`, opens TCP port 179 for the resolved peers in the `POD-MESH-BGP` `ip6tables` chain, and starts the local mesh sockets:
 
 ```sh
 sudo systemctl daemon-reload
@@ -298,7 +298,7 @@ SetCredential=pod.spec:\
   bgpd=frr-amd64-v3\n\
   redis=redis-alpine
 
-ExecStart=/usr/lib/systemd/pod-runtime start
+ExecStart=/usr/lib/systemd/pod-runtime execute
 ```
 
 Reload `systemd` on each host so the reconciler discovers the unit:

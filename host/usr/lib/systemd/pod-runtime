@@ -12,9 +12,9 @@ usage() {
 Usage: pod-runtime <subcommand> [args...]
 
 Subcommands:
-  start                             Start pod supervisor (invoked by systemd)
   inspect <image>                   Inspect sealed image extended attributes
-  execute [options] <image> ...     Emit systemd-run arguments for a transient pod
+  execute [options] <image> ...     Emit systemd-run args, or run Stage 0 supervisor
+                                    from ${CREDENTIALS_DIRECTORY}/pod.spec (with no args)
   seal <dir> <name> [options]       Seal a rootfs directory into .store/
   import <oci-ref> <name> [options] Import an OCI/Docker image and seal it
   gc [--status|--dry-run|--inspect <image>]
@@ -1143,9 +1143,9 @@ parse_spec_file() {
     spec_finish
 }
 
-# ---- Pod lifecycle: start ----
+# ---- Pod lifecycle: Stage 0 supervisor ----
 
-cmd_start() {
+execute_from_pod_spec() {
     [ -f "${CRED_DIR}/pod.spec" ] || die "Missing required credential: ${CRED_DIR}/pod.spec"
 
     INVOCATION_ID="${INVOCATION_ID:-$(systemd-id128 new)}"
@@ -1415,9 +1415,17 @@ EOF
         "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}"
 }
 
-# ---- Transient pod CLI generator: execute ----
+# ---- Pod execution & transient CLI generator: execute ----
 
 cmd_execute() {
+    if [ "$#" -eq 0 ]; then
+        if [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -f "${CREDENTIALS_DIRECTORY}/pod.spec" ]; then
+            execute_from_pod_spec
+            return 0
+        fi
+        die 'Missing pod arguments or ${CREDENTIALS_DIRECTORY}/pod.spec. Usage: pod-runtime execute [pod-options] <image|app=image> [app-options] [--- ...]'
+    fi
+
     spec_reset validate
     spec_val=""
     have_spec_arg=0
@@ -1442,7 +1450,7 @@ cmd_execute() {
     if [ "$priv_net" -eq 1 ]; then
         printf -- '-p\nPrivateNetwork=yes\n'
     fi
-    printf -- '-p\nSetCredential=pod.spec:%s\n/usr/lib/systemd/pod-runtime\nstart\n' "$spec_val"
+    printf -- '-p\nSetCredential=pod.spec:%s\n/usr/lib/systemd/pod-runtime\nexecute\n' "$spec_val"
 }
 
 # ---- Image lifecycle: seal, import, gc ----
@@ -1833,7 +1841,7 @@ esac
 cmd="${1:-}"
 shift || usage
 case "$cmd" in
-    start|inspect|execute|seal|import|gc|exec|enter)
+    inspect|execute|seal|import|gc|exec|enter)
         "cmd_${cmd}" "$@"
         ;;
     stage2-post)
