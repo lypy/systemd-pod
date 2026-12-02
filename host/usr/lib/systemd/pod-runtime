@@ -14,7 +14,7 @@ Usage: pod-runtime <subcommand> [args...]
 Subcommands:
   inspect <image>                   Inspect sealed image extended attributes
   execute [options] <image> ...     Emit systemd-run args, or run Stage 0 supervisor
-                                    from ${CREDENTIALS_DIRECTORY}/pod.spec (with no args)
+                                    from unit [X-Pod] or ${CREDENTIALS_DIRECTORY}/pod.spec
   seal <dir> <name> [options]       Seal a rootfs directory into .store/
   import <oci-ref> <name> [options] Import an OCI/Docker image and seal it
   gc [--status|--dry-run|--inspect <image>]
@@ -971,7 +971,12 @@ spec_step() {
             v_kind="empty" v_src="" v_dst="" v_ro="false" v_mode="0755" v_uid="0" v_gid="0"
             old_ifs="$IFS"; set -f; IFS=','
             for pair in $v_rest; do
+                case "$pair" in
+                    *[[:space:]]*) pair="$(printf '%s' "$pair" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" ;;
+                esac
                 k="${pair%%=*}"; v="${pair#*=}"
+                case "$k" in *[[:space:]]*) k="$(printf '%s' "$k" | sed 's/[[:space:]]*$//')" ;; esac
+                case "$v" in *[[:space:]]*) v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//')" ;; esac
                 case "$k" in
                     kind)        v_kind="$v" ;;
                     source|src)  v_src="$v" ;;
@@ -1009,7 +1014,12 @@ spec_step() {
             m_vol="" m_dst="" m_ro="false"
             old_ifs="$IFS"; set -f; IFS=','
             for pair in ${tok#--mount=}; do
+                case "$pair" in
+                    *[[:space:]]*) pair="$(printf '%s' "$pair" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" ;;
+                esac
                 k="${pair%%=*}"; v="${pair#*=}"
+                case "$k" in *[[:space:]]*) k="$(printf '%s' "$k" | sed 's/[[:space:]]*$//')" ;; esac
+                case "$v" in *[[:space:]]*) v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//')" ;; esac
                 case "$k" in
                     volume)      m_vol="$v" ;;
                     target|dst)  m_dst="$v" ;;
@@ -1143,16 +1153,447 @@ parse_spec_file() {
     spec_finish
 }
 
+# ---- Unit & [X-Pod] discovery ----
+
+resolve_calling_unit_id() {
+    if [ -n "${POD_NAME:-}" ]; then
+        printf '%s.service\n' "${POD_NAME%.service}"
+        return 0
+    fi
+    if [ -n "${RUNTIME_DIRECTORY:-}" ]; then
+        _rd="${RUNTIME_DIRECTORY%/}"
+        _rd_base="${_rd##*/}"
+        if [ -n "$_rd_base" ]; then
+            printf '%s.service\n' "${_rd_base%.service}"
+            return 0
+        fi
+    fi
+    if [ -r /proc/self/cgroup ]; then
+        _cg_path="$(awk -F: '
+            $1 == "0" && $2 == "" {
+                _p = substr($0, 4)
+                if (_p ~ /\.service(\/|$)/) { print _p; _found = 1; exit }
+            }
+            $2 == "name=systemd" && _v1 == "" {
+                _idx = index($0, "name=systemd:")
+                if (_idx > 0) _v1 = substr($0, _idx + 13)
+            }
+            END {
+                if (!_found && _v1 != "") print _v1
+            }
+        ' /proc/self/cgroup)"
+        if [ -n "$_cg_path" ]; then
+            _old_ifs="$IFS"; set -f; IFS='/'
+            for _seg in $_cg_path; do
+                case "$_seg" in
+                    *.service)
+                        IFS="$_old_ifs"; set +f
+                        printf '%s\n' "$_seg"
+                        return 0
+                        ;;
+                esac
+            done
+            IFS="$_old_ifs"; set +f
+        fi
+    fi
+    return 1
+}
+
+is_masked_target() {
+    [ -L "$1" ] || return 1
+    _tgt="$(readlink -f "$1" 2>/dev/null || true)"
+    [ "$_tgt" = "/dev/null" ]
+}
+
+collect_unit_sources() {
+    if [ -n "${POD_RUNTIME_UNIT_FILE:-}" ]; then
+        if [ ! -e "$POD_RUNTIME_UNIT_FILE" ] && [ ! -L "$POD_RUNTIME_UNIT_FILE" ]; then
+            die "pod-runtime: unit file '${POD_RUNTIME_UNIT_FILE}' not found"
+        fi
+        if is_masked_target "$POD_RUNTIME_UNIT_FILE"; then
+            die "pod-runtime: unit '${POD_RUNTIME_UNIT_FILE}' is masked"
+        fi
+        if [ ! -f "$POD_RUNTIME_UNIT_FILE" ]; then
+            die "pod-runtime: unit file '${POD_RUNTIME_UNIT_FILE}' is not a regular file"
+        fi
+        printf '%s\n' "$POD_RUNTIME_UNIT_FILE"
+        if [ -d "${POD_RUNTIME_UNIT_FILE}.d" ]; then
+            _confs=""
+            for _p in "${POD_RUNTIME_UNIT_FILE}.d"/*.conf; do
+                [ -e "$_p" ] || [ -L "$_p" ] || continue
+                _confs="${_confs}${_confs:+${nl}}${_p##*/}"
+            done
+            if [ -n "$_confs" ]; then
+                _sorted_confs="$(printf '%s\n' "$_confs" | LC_ALL=C sort -u)"
+                _old_ifs="$IFS"; set -f; IFS="$nl"
+                for _cname in $_sorted_confs; do
+                    IFS="$_old_ifs"; set +f
+                    _cp="${POD_RUNTIME_UNIT_FILE}.d/${_cname}"
+                    if is_masked_target "$_cp"; then
+                        IFS="$nl"; set -f
+                        continue
+                    fi
+                    if [ -f "$_cp" ]; then
+                        printf '%s\n' "$_cp"
+                    fi
+                    IFS="$nl"; set -f
+                done
+                IFS="$_old_ifs"; set +f
+            fi
+        fi
+        return 0
+    fi
+
+    _unit_id="${1:-}"
+    if [ -z "$_unit_id" ]; then
+        _unit_id="$(resolve_calling_unit_id)" || die "pod-runtime: unable to determine calling systemd unit"
+    fi
+
+    _cand_dirs=""
+    if [ -n "${POD_RUNTIME_UNIT_DIR:-}" ]; then
+        _old_ifs="$IFS"; set -f; IFS=':'
+        for _d in $POD_RUNTIME_UNIT_DIR; do
+            [ -n "$_d" ] || continue
+            _cand_dirs="${_cand_dirs}${_cand_dirs:+${nl}}${_d}"
+        done
+        IFS="$_old_ifs"; set +f
+    else
+        _cand_dirs="/etc/systemd/system${nl}/run/systemd/system${nl}/usr/local/lib/systemd/system${nl}/usr/lib/systemd/system${nl}/lib/systemd/system"
+    fi
+
+    _search_dirs=""
+    _seen_real=""
+    _old_ifs="$IFS"; set -f; IFS="$nl"
+    for _d in $_cand_dirs; do
+        IFS="$_old_ifs"; set +f
+        if [ -d "$_d" ]; then
+            _real="$(readlink -f "$_d" 2>/dev/null || printf '%s' "$_d")"
+            case "${nl}${_seen_real}${nl}" in
+                *"${nl}${_real}${nl}"*) ;;
+                *)
+                    _seen_real="${_seen_real}${_seen_real:+${nl}}${_real}"
+                    _search_dirs="${_search_dirs}${_search_dirs:+${nl}}${_d}"
+                    ;;
+            esac
+        fi
+        IFS="$nl"; set -f
+    done
+    IFS="$_old_ifs"; set +f
+
+    _base_unit=""
+    _old_ifs="$IFS"; set -f; IFS="$nl"
+    for _d in $_search_dirs; do
+        IFS="$_old_ifs"; set +f
+        _cand="${_d}/${_unit_id}"
+        if [ -e "$_cand" ] || [ -L "$_cand" ]; then
+            if is_masked_target "$_cand"; then
+                die "pod-runtime: unit '${_unit_id}' is masked"
+            fi
+            if [ -f "$_cand" ]; then
+                _base_unit="$_cand"
+                break
+            fi
+        fi
+        IFS="$nl"; set -f
+    done
+    IFS="$_old_ifs"; set +f
+
+    [ -n "$_base_unit" ] || die "pod-runtime: unit '${_unit_id}' not found"
+    printf '%s\n' "$_base_unit"
+
+    _stem="${_unit_id%.service}"
+    _dd_classes=""
+    case "$_stem" in
+        *-*)
+            _rem="$_stem"
+            _acc=""
+            while :; do
+                case "$_rem" in
+                    *-*)
+                        _part="${_rem%%-*}"
+                        _rem="${_rem#*-}"
+                        _acc="${_acc}${_part}-"
+                        _dd_classes="${_dd_classes}${_dd_classes:+${nl}}${_acc}.service.d"
+                        ;;
+                    *) break ;;
+                esac
+            done
+            ;;
+    esac
+    _dd_classes="${_dd_classes}${_dd_classes:+${nl}}${_unit_id}.d"
+
+    _old_ifs="$IFS"; set -f; IFS="$nl"
+    for _ddir in $_dd_classes; do
+        IFS="$_old_ifs"; set +f
+        _cnames=""
+        _ifs2="$IFS"; set -f; IFS="$nl"
+        for _d in $_search_dirs; do
+            IFS="$_ifs2"; set +f
+            if [ -d "${_d}/${_ddir}" ]; then
+                for _p in "${_d}/${_ddir}"/*.conf; do
+                    [ -e "$_p" ] || [ -L "$_p" ] || continue
+                    _cnames="${_cnames}${_cnames:+${nl}}${_p##*/}"
+                done
+            fi
+            IFS="$nl"; set -f
+        done
+        IFS="$_ifs2"; set +f
+
+        if [ -n "$_cnames" ]; then
+            _sorted_cnames="$(printf '%s\n' "$_cnames" | LC_ALL=C sort -u)"
+            _ifs2="$IFS"; set -f; IFS="$nl"
+            for _cname in $_sorted_cnames; do
+                IFS="$_ifs2"; set +f
+                _ifs3="$IFS"; set -f; IFS="$nl"
+                for _d in $_search_dirs; do
+                    IFS="$_ifs3"; set +f
+                    _cp="${_d}/${_ddir}/${_cname}"
+                    if [ -e "$_cp" ] || [ -L "$_cp" ]; then
+                        if is_masked_target "$_cp"; then
+                            break
+                        fi
+                        if [ -f "$_cp" ]; then
+                            printf '%s\n' "$_cp"
+                            break
+                        fi
+                    fi
+                    IFS="$nl"; set -f
+                done
+                IFS="$_ifs3"; set +f
+                IFS="$nl"; set -f
+            done
+            IFS="$_ifs2"; set +f
+        fi
+        IFS="$nl"; set -f
+    done
+    IFS="$_old_ifs"; set +f
+}
+
+normalise_pod_spec_stream() {
+    _mode="$1"
+    shift
+    if [ "$_mode" = "spec" ]; then
+        _spec_in="${1:-${CRED_DIR}/pod.spec}"
+        awk '{ sub(/^[ \t]+/, ""); print }' "$_spec_in"
+        return $?
+    fi
+    if [ "$_mode" != "unit" ]; then
+        die "pod-runtime: unknown spec mode '${_mode}'"
+    fi
+    [ "$#" -gt 0 ] || die "pod-runtime: no unit files supplied"
+    awk '
+    BEGIN {
+        pod_map["Stage1"]   = "--stage1="
+        pod_map["Hostname"] = "--hostname="
+        pod_map["Net"]      = "--net="
+        pod_map["DNS"]      = "--dns="
+        pod_map["Sysctl"]   = "--sysctl="
+        pod_map["Caps"]     = "--caps="
+        pod_map["Journal"]  = "--journal="
+        pod_map["Volume"]   = "--volume="
+
+        app_map["Name"]             = "--name="
+        app_map["Mount"]            = "--mount="
+        app_map["Bind"]             = "--bind="
+        app_map["BindRO"]           = "--bind-ro="
+        app_map["After"]            = "--after="
+        app_map["Before"]           = "--before="
+        app_map["Requires"]         = "--requires="
+        app_map["Memory"]           = "--memory="
+        app_map["MemoryHigh"]       = "--memory-high="
+        app_map["OOMPolicy"]        = "--oom-policy="
+        app_map["CPU"]              = "--cpu="
+        app_map["Tasks"]            = "--tasks="
+        app_map["User"]             = "--user="
+        app_map["Group"]            = "--group="
+        app_map["WorkingDirectory"] = "--working-dir="
+        app_map["Exec"]             = "--exec="
+        app_map["Env"]              = "--env="
+        app_map["Directive"]        = "--directive="
+
+        bool_map["NoSwap"]   = "--no-swap"
+        bool_map["ReadOnly"] = "--read-only"
+        bool_map["FailPod"]  = "--fail-pod"
+
+        any_app_seen = 0
+        in_xpod = 0
+        in_app = 0
+        cont = 0
+        buf = ""
+        cur_file = ""
+        start_lno = 0
+        failed = 0
+    }
+    function fail(msg) {
+        printf "pod-runtime: %s\n", msg > "/dev/stderr"
+        failed = 1
+        exit 1
+    }
+    function trim_left(s) {
+        sub(/^[ \t]+/, "", s)
+        return s
+    }
+    function trim_both(s) {
+        sub(/^[ \t]+/, "", s)
+        sub(/[ \t]+$/, "", s)
+        return s
+    }
+    function emit_kv(file, lno, raw,    eq, key, val, lval) {
+        eq = index(raw, "=")
+        if (eq == 0) {
+            fail("malformed [X-Pod] line (missing \047=\047) in " file ":" lno)
+        }
+        key = trim_both(substr(raw, 1, eq - 1))
+        val = trim_left(substr(raw, eq + 1))
+        if (key == "") {
+            fail("empty [X-Pod] key in " file ":" lno)
+        }
+        if (key in pod_map) {
+            if (in_app) {
+                fail("pod-level [X-Pod] key \047" key "\047 after App= in " file ":" lno)
+            }
+            if (val == "") {
+                fail("empty value for [X-Pod] key \047" key "\047 in " file ":" lno)
+            }
+            print pod_map[key] val
+            return
+        }
+        if (key == "App") {
+            if (val == "") {
+                fail("empty value for [X-Pod] key \047App\047 in " file ":" lno)
+            }
+            if (any_app_seen) {
+                print "---"
+            }
+            any_app_seen = 1
+            in_app = 1
+            print val
+            return
+        }
+        if (key in app_map) {
+            if (!in_app) {
+                fail("app-level [X-Pod] key \047" key "\047 before App= in " file ":" lno)
+            }
+            if (val == "") {
+                fail("empty value for [X-Pod] key \047" key "\047 in " file ":" lno)
+            }
+            print app_map[key] val
+            return
+        }
+        if (key == "AppCaps") {
+            if (!in_app) {
+                fail("app-level [X-Pod] key \047AppCaps\047 before App= in " file ":" lno)
+            }
+            if (val == "") {
+                print "--app-caps=none"
+            } else {
+                print "--app-caps=" val
+            }
+            return
+        }
+        if (key in bool_map) {
+            if (!in_app) {
+                fail("app-level [X-Pod] key \047" key "\047 before App= in " file ":" lno)
+            }
+            lval = tolower(trim_both(val))
+            if (lval == "yes" || lval == "true" || lval == "1" || lval == "on") {
+                print bool_map[key]
+            } else if (lval == "no" || lval == "false" || lval == "0" || lval == "off") {
+                # omit
+            } else {
+                fail("invalid boolean value \047" val "\047 for [X-Pod] key \047" key "\047 in " file ":" lno)
+            }
+            return
+        }
+        fail("unknown [X-Pod] key \047" key "\047 in " file ":" lno)
+    }
+    FNR == 1 {
+        if (NR > 1 && cont) {
+            emit_kv(cur_file, start_lno, buf)
+            cont = 0
+            buf = ""
+        }
+        cur_file = FILENAME
+        in_xpod = 0
+        in_app = 0
+    }
+    {
+        line = $0
+        sub(/\r$/, "", line)
+        if (cont) {
+            if (line ~ /^[ \t]*[#;]/) next
+            if (line ~ /^[ \t]*$/) {
+                emit_kv(cur_file, start_lno, buf)
+                cont = 0
+                buf = ""
+                next
+            }
+            sub(/^[ \t]+/, "", line)
+            if (line ~ /\\$/) {
+                sub(/[ \t]*\\$/, "", line)
+                buf = buf " " line
+                next
+            }
+            buf = buf " " line
+            emit_kv(cur_file, start_lno, buf)
+            cont = 0
+            buf = ""
+            next
+        }
+        if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*[#;]/) next
+        hdr = trim_both(line)
+        if (hdr ~ /^\[.*\]$/) {
+            in_xpod = (hdr == "[X-Pod]") ? 1 : 0
+            next
+        }
+        if (!in_xpod) next
+        start_lno = FNR
+        if (line ~ /\\$/) {
+            sub(/[ \t]*\\$/, "", line)
+            buf = line
+            cont = 1
+            next
+        }
+        emit_kv(cur_file, start_lno, line)
+    }
+    END {
+        if (!failed && cont) {
+            emit_kv(cur_file, start_lno, buf)
+        }
+    }
+    ' "$@"
+}
+
 # ---- Pod lifecycle: Stage 0 supervisor ----
 
 execute_from_pod_spec() {
-    [ -f "${CRED_DIR}/pod.spec" ] || die "Missing required credential: ${CRED_DIR}/pod.spec"
+    _exec_mode="${1:-spec}"
+    _unit_id=""
+    _unit_sources=""
+
+    if [ "$_exec_mode" = "spec" ]; then
+        [ -f "${CRED_DIR}/pod.spec" ] || die "Missing required credential: ${CRED_DIR}/pod.spec"
+    elif [ "$_exec_mode" = "unit" ]; then
+        if [ -z "${POD_RUNTIME_UNIT_FILE:-}" ]; then
+            _unit_id="$(resolve_calling_unit_id)" || die "pod-runtime: unable to determine calling systemd unit"
+        else
+            _ubase="${POD_RUNTIME_UNIT_FILE##*/}"
+            _unit_id="${_ubase%.service}.service"
+        fi
+        _unit_sources="$(collect_unit_sources "$_unit_id")"
+    else
+        die "pod-runtime: unknown execute mode '${_exec_mode}'"
+    fi
 
     INVOCATION_ID="${INVOCATION_ID:-$(systemd-id128 new)}"
     export INVOCATION_ID
 
     run_base="${RUNTIME_DIRECTORY:-}"
+    run_base="${run_base%/}"
     MACHINE_NAME="${POD_NAME:-${run_base##*/}}"
+    if [ -z "$MACHINE_NAME" ] && [ -n "$_unit_id" ]; then
+        MACHINE_NAME="${_unit_id%.service}"
+    fi
     if [ -z "$MACHINE_NAME" ]; then
         MACHINE_NAME="pod-${INVOCATION_ID}"
     fi
@@ -1162,15 +1603,35 @@ execute_from_pod_spec() {
     HOST_MACHINE_ID="$(read_trim /etc/machine-id)"
     POD_MACHINE_ID="$(printf '%s:%s' "${HOST_MACHINE_ID}" "${MACHINE_NAME}" | sha256sum | cut -c1-32)"
 
-    parse_spec_file "${CRED_DIR}/pod.spec" prepare
+    RUN_DIR="${RUNTIME_DIRECTORY:-/run/pods/${MACHINE_NAME}}"
+    mkdir -p -m 0755 "${RUN_DIR}"
+    POD_SPEC_FILE="${RUN_DIR}/pod.spec"
+    POD_SPEC_TMP="${RUN_DIR}/pod.spec.tmp.$$"
+    if [ "$_exec_mode" = "spec" ]; then
+        if ! ( umask 077 && normalise_pod_spec_stream spec "${CRED_DIR}/pod.spec" > "${POD_SPEC_TMP}" ); then
+            rm -f "${POD_SPEC_TMP}"
+            exit 1
+        fi
+    else
+        _old_ifs="$IFS"; set -f; IFS="$nl"
+        # shellcheck disable=SC2086
+        set -- $_unit_sources
+        IFS="$_old_ifs"; set +f
+        if ! ( umask 077 && normalise_pod_spec_stream unit "$@" > "${POD_SPEC_TMP}" ); then
+            rm -f "${POD_SPEC_TMP}"
+            exit 1
+        fi
+    fi
+    chmod 0600 "${POD_SPEC_TMP}"
+    mv -f "${POD_SPEC_TMP}" "${POD_SPEC_FILE}"
+
+    parse_spec_file "${POD_SPEC_FILE}" prepare
 
     POD_HOSTNAME="$(printf '%s' "$SPEC_HOSTNAME" | tr -d ' \t\r\n')"
     if [ -z "$POD_HOSTNAME" ]; then
         POD_HOSTNAME="${INVOCATION_ID}"
     fi
 
-    RUN_DIR="${RUNTIME_DIRECTORY:-/run/pods/${MACHINE_NAME}}"
-    mkdir -p -m 0755 "${RUN_DIR}"
     printf '%s\n' "${MACHINE_NAME}" > "${RUN_DIR}/machine-name"
     printf '%s\n' "${INVOCATION_ID}" > "${RUN_DIR}/invocation-id"
 
@@ -1290,7 +1751,7 @@ EOF
     mkdir -p "${STAGE1_ROOT}/opt/stage2"
     ensure_stage1_shell_alias "stage1" "/bin/bash"
 
-    parse_spec_file "${CRED_DIR}/pod.spec" stage2
+    parse_spec_file "${POD_SPEC_FILE}" stage2
 
     if [ -n "$OS_APPS" ]; then
         os_pretty="Debian GNU/Linux" os_name="Debian GNU/Linux"
@@ -1420,10 +1881,14 @@ EOF
 cmd_execute() {
     if [ "$#" -eq 0 ]; then
         if [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -f "${CREDENTIALS_DIRECTORY}/pod.spec" ]; then
-            execute_from_pod_spec
+            execute_from_pod_spec spec
             return 0
         fi
-        die 'Missing pod arguments or ${CREDENTIALS_DIRECTORY}/pod.spec. Usage: pod-runtime execute [pod-options] <image|app=image> [app-options] [--- ...]'
+        if [ -n "${INVOCATION_ID:-}" ] || [ -n "${POD_RUNTIME_UNIT_FILE:-}" ] || [ -n "${POD_RUNTIME_UNIT_DIR:-}" ]; then
+            execute_from_pod_spec unit
+            return 0
+        fi
+        die 'Missing pod arguments, $CREDENTIALS_DIRECTORY/pod.spec, or systemd unit context. Usage: pod-runtime execute [pod-options] <image|app=image> [app-options] [--- ...]'
     fi
 
     spec_reset validate

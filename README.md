@@ -108,7 +108,7 @@ Pods can be launched from the command line as transient units with `systemd-run`
 
 ### Transient pods
 
-`pod-runtime execute` validates command-line flags and emits `systemd-run` arguments (`--collect`, `-p PrivateNetwork=yes` when requested, `-p SetCredential=pod.spec:...`, and `/usr/lib/systemd/pod-runtime execute`), passing each CLI argument directly through one per line:
+`pod-runtime execute` validates command-line flags and emits `systemd-run` arguments (`--collect`, `-p PrivateNetwork=yes` when requested, `-p SetCredential=pod.spec:...`, and `/usr/lib/systemd/pod-runtime execute`) for transient `systemd-run` pods, passing each CLI argument directly through one per line:
 
 ```sh
 # Run a single image with its sealed defaults on the host network
@@ -136,7 +136,7 @@ sudo systemd-run -u pod-vlan-ping $(/usr/lib/systemd/pod-runtime execute \
 
 ### Persistent unit files
 
-As of 252 the means of parameterising containers is by overloading SetCredentials. Persistent pods are standard `systemd` unit files named `pod-<name>.service`. Configuration is passed directly via a single `SetCredential=pod.spec:` credential containing the same options and application blocks accepted by `pod-runtime execute`, encoded one argument per line with `\n\` line continuations:
+Persistent pods are standard `systemd` unit files named `pod-<name>.service` with an `[X-Pod]` section. On startup, `pod-runtime execute` reads the unit file (plus any matching drop-ins across systemd search paths), normalises `[X-Pod]` into `/run/pods/<pod>/pod.spec` (`0600`), and launches Stage 1 and Stage 2. Transient pods launched via `systemd-run` continue to pass `SetCredential=pod.spec:` (which `pod-runtime execute` also normalises to `/run/pods/<pod>/pod.spec`).
 
 ```ini
 [Unit]
@@ -148,34 +148,66 @@ Wants=network-online.target
 Restart=always
 RestartSec=2s
 PrivateNetwork=no
-
-SetCredential=pod.spec:\
-  --stage1=stage1-amd64-v3\n\
-  --caps=CAP_NET_ADMIN,CAP_NET_RAW,CAP_NET_BIND_SERVICE,CAP_SYS_ADMIN\n\
-  --volume=run,kind=empty,mode=0775,uid=106,gid=107\n\
-  --volume=conf,kind=host,source=/etc/frr,target=/vol/conf,readOnly=true\n\
-  zebra=frr-amd64-v3\n\
-  --mount=volume=run,target=/run/frr\n\
-  --mount=volume=conf,target=/etc/frr\n\
-  --exec=/usr/lib/frr/zebra -A 127.0.0.1 -f /dev/null\n\
-  ---\n\
-  bgpd=frr-amd64-v3\n\
-  --after=zebra\n\
-  --mount=volume=run,target=/run/frr\n\
-  --mount=volume=conf,target=/etc/frr\n\
-  --\n\
-  /usr/lib/frr/bgpd\n\
-  -A\n\
-  127.0.0.1\n\
-  -f\n\
-  /dev/null
-
 ExecStart=/usr/lib/systemd/pod-runtime execute
 
 [Install]
 WantedBy=multi-user.target
 
+[X-Pod]
+Stage1=stage1-amd64-v3
+Caps=CAP_NET_ADMIN,CAP_NET_RAW,CAP_NET_BIND_SERVICE,CAP_SYS_ADMIN
+Volume=run,kind=empty,mode=0775,uid=106,gid=107
+Volume=conf,kind=host,source=/etc/frr,target=/vol/conf,readOnly=true
+
+App=zebra=frr-amd64-v3
+Mount=volume=run,target=/run/frr
+Mount=volume=conf,target=/etc/frr
+Exec=/usr/lib/frr/zebra -A 127.0.0.1 -f /dev/null
+
+App=bgpd=frr-amd64-v3
+After=zebra
+Mount=volume=run,target=/run/frr
+Mount=volume=conf,target=/etc/frr
+Exec=/usr/lib/frr/bgpd -A 127.0.0.1 -f /dev/null
 ```
+
+#### `[X-Pod]` key reference
+
+Pod-level keys must appear before the first `App=` line within a file (drop-ins reset section state per file). Trailing `\` line continuations are unfolded with a single space, skipping intervening `#`/`;` comment lines.
+
+| `[X-Pod]` key | Scope | Equivalent `pod-runtime execute` token | Notes |
+| --- | --- | --- | --- |
+| `Stage1=` | Pod | `--stage1=<val>` | Stage 1 image name |
+| `Hostname=` | Pod | `--hostname=<val>` | Stage 1 hostname |
+| `Net=` | Pod | `--net=<val>` | `host`, `private`, or `<id>:<k=v,...>` |
+| `DNS=` | Pod | `--dns=<val>` | Comma-separated nameservers |
+| `Sysctl=` | Pod | `--sysctl=<val>` | Comma-separated sysctls (repeatable) |
+| `Caps=` | Pod | `--caps=<val>` | Pod bounding capability set |
+| `Journal=` | Pod | `--journal=<val>` | `journald.conf(5)` settings (repeatable) |
+| `Volume=` | Pod | `--volume=<val>` | Pod volume declaration (repeatable) |
+| `App=` | App header | `<val>` (with `---` between apps) | Starts an application block (`<app>=<image>` or `<image>`) |
+| `Name=` | App | `--name=<val>` | Override Stage 2 application name |
+| `Mount=` | App | `--mount=<val>` | Mount a declared pod volume |
+| `Bind=` | App | `--bind=<val>` | Read-write bind path `<src>:<dst>` |
+| `BindRO=` | App | `--bind-ro=<val>` | Read-only bind path `<src>:<dst>` |
+| `After=` | App | `--after=<val>` | Stage 2 `[Unit]` `After=` |
+| `Before=` | App | `--before=<val>` | Stage 2 `[Unit]` `Before=` |
+| `Requires=` | App | `--requires=<val>` | Stage 2 `[Unit]` `Requires=` |
+| `Memory=` | App | `--memory=<val>` | `MemoryMax=` |
+| `MemoryHigh=` | App | `--memory-high=<val>` | `MemoryHigh=` |
+| `OOMPolicy=` | App | `--oom-policy=<val>` | `OOMPolicy=` |
+| `CPU=` | App | `--cpu=<val>` | `CPUQuota=` |
+| `Tasks=` | App | `--tasks=<val>` | `TasksMax=` |
+| `User=` | App | `--user=<val>` | `User=` |
+| `Group=` | App | `--group=<val>` | `Group=` |
+| `WorkingDirectory=` | App | `--working-dir=<val>` | `WorkingDirectory=` |
+| `Exec=` | App | `--exec=<val>` | Override `ExecStart=` |
+| `AppCaps=` | App | `--app-caps=<val>` | Capability set (empty value emits `none`) |
+| `Env=` | App | `--env=<val>` | `KEY=VALUE` environment variable |
+| `Directive=` | App | `--directive=<val>` | `[Service]` (default) or `Unit.` directive |
+| `NoSwap=` | App | `--no-swap` | Boolean (`yes|true|1|on` emits; `no|false|0|off` omits) |
+| `ReadOnly=` | App | `--read-only` | Boolean (`yes|true|1|on` emits; `no|false|0|off` omits) |
+| `FailPod=` | App | `--fail-pod` | Boolean (`yes|true|1|on` emits; `no|false|0|off` omits) |
 
 ## Pod inspection and management
 
@@ -291,14 +323,17 @@ MemoryMax=512M
 CPUQuota=100%
 CPUWeight=100
 
-SetCredential=pod.spec:\
-  --stage1=stage1-amd64-v3\n\
-  --net=eth0:ifname=eth0,master=enp1s0,kind=vlan,vlan_id=30\n\
-  zebra=frr-amd64-v3\n\
-  bgpd=frr-amd64-v3\n\
-  redis=redis-alpine
-
 ExecStart=/usr/lib/systemd/pod-runtime execute
+
+[X-Pod]
+Stage1=stage1-amd64-v3
+Net=eth0:ifname=eth0,master=enp1s0,kind=vlan,vlan_id=30
+
+App=zebra=frr-amd64-v3
+
+App=bgpd=frr-amd64-v3
+
+App=redis=redis-alpine
 ```
 
 Reload `systemd` on each host so the reconciler discovers the unit:
@@ -555,7 +590,7 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | `POD_MESH_LOCAL_SPEAKER_PORT` | `1791` | TCP port for the local SAFI 133 speaker socket |
 | `POD_MESH_BMP_LISTEN` | `127.0.0.1:1790` | Local address and port for the FRR BMP event stream |
 | `POD_MESH_BGP_POD` | `pod-bgp` | Name of the host BGP container unit |
-| `POD_MESH_FRR_BASE_DIR` | `--volume=conf,...` `source`/`src` in `pod.spec` or `/etc/frr` | Directory containing the base underlay `frr.conf` |
+| `POD_MESH_FRR_BASE_DIR` | `--volume=conf,...` / `Volume=conf,...` `source`/`src` in `/run/pods/<pod>/pod.spec` or unit, else `/etc/frr` | Directory containing the base underlay `frr.conf` |
 | `POD_MESH_RESERVE_MEM_MB` | derived from static `pod-*.service` | Override static memory reserve in MiB |
 | `POD_MESH_RESERVE_CPU_PCT` | derived from static `pod-*.service` | Override static CPU reserve in percent |
 | `POD_MESH_PRE_WITHDRAW_HOOK` | empty | Global fallback executable run as `<hook> "<unit>" --on-stop` before claim withdrawal |
