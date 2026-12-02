@@ -50,7 +50,7 @@ sudo /usr/lib/systemd/pod-runtime seal "${STAGE_ROOT}" stage1-debian
 
 ```
 
-When `--stage1=` (`pod.stage1`) is omitted, `pod-runtime start` resolves `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` directory in `/var/lib/machines/`.
+When `--stage1=` is omitted, `pod-runtime start` resolves `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` directory in `/var/lib/machines/`.
 
 ### Importing OCI images
 
@@ -108,7 +108,7 @@ Pods can be launched from the command line as transient units with `systemd-run`
 
 ### Transient pods
 
-`pod-runtime execute` translates command-line flags into `systemd-run` arguments (`--collect`, `-p PrivateNetwork=yes` when requested, `-p SetCredential=...`, and `/usr/lib/systemd/pod-runtime start`):
+`pod-runtime execute` validates command-line flags and emits `systemd-run` arguments (`--collect`, `-p PrivateNetwork=yes` when requested, `-p SetCredential=pod.spec:...`, and `/usr/lib/systemd/pod-runtime start`), passing each CLI argument directly through one per line:
 
 ```sh
 # Run a single image with its sealed defaults on the host network
@@ -136,7 +136,7 @@ sudo systemd-run -u pod-vlan-ping $(/usr/lib/systemd/pod-runtime execute \
 
 ### Persistent unit files
 
-As of 252 the means of parameterising containers is by overloading SetCredentials. Persistent pods are standard `systemd` unit files named `pod-<name>.service`. Each `pod.app.<app>` credential places the image name on line 1 and `[Unit]` and `[Service]` INI overrides on subsequent lines:
+As of 252 the means of parameterising containers is by overloading SetCredentials. Persistent pods are standard `systemd` unit files named `pod-<name>.service`. Configuration is passed directly via a single `SetCredential=pod.spec:` credential containing the same options and application blocks accepted by `pod-runtime execute`, encoded one argument per line with `\n\` line continuations:
 
 ```ini
 [Unit]
@@ -149,12 +149,26 @@ Restart=always
 RestartSec=2s
 PrivateNetwork=no
 
-SetCredential=pod.stage1:stage1-amd64-v3
-SetCredential=pod.caps:CAP_NET_ADMIN,CAP_NET_RAW,CAP_NET_BIND_SERVICE,CAP_SYS_ADMIN
-SetCredential=vol.run:mode=0775,uid=106,gid=107
-SetCredential=host.bind.conf:src=/etc/frr,dst=/vol/conf,ro=true
-SetCredential=pod.app.zebra:frr-amd64-v3\n[Service]\nExecStart=\nExecStart=/usr/lib/frr/zebra -A 127.0.0.1 -f /dev/null\nBindPaths=/vol/run:/run/frr\nBindReadOnlyPaths=/vol/conf:/etc/frr
-SetCredential=pod.app.bgpd:frr-amd64-v3\n[Unit]\nAfter=zebra.service\n[Service]\nExecStart=\nExecStart=/usr/lib/frr/bgpd -A 127.0.0.1 -f /dev/null\nBindPaths=/vol/run:/run/frr\nBindReadOnlyPaths=/vol/conf:/etc/frr
+SetCredential=pod.spec:\
+  --stage1=stage1-amd64-v3\n\
+  --caps=CAP_NET_ADMIN,CAP_NET_RAW,CAP_NET_BIND_SERVICE,CAP_SYS_ADMIN\n\
+  --volume=run,kind=empty,mode=0775,uid=106,gid=107\n\
+  --volume=conf,kind=host,source=/etc/frr,target=/vol/conf,readOnly=true\n\
+  zebra=frr-amd64-v3\n\
+  --mount=volume=run,target=/run/frr\n\
+  --mount=volume=conf,target=/etc/frr\n\
+  --exec=/usr/lib/frr/zebra -A 127.0.0.1 -f /dev/null\n\
+  ---\n\
+  bgpd=frr-amd64-v3\n\
+  --after=zebra\n\
+  --mount=volume=run,target=/run/frr\n\
+  --mount=volume=conf,target=/etc/frr\n\
+  --\n\
+  /usr/lib/frr/bgpd\n\
+  -A\n\
+  127.0.0.1\n\
+  -f\n\
+  /dev/null
 
 ExecStart=/usr/lib/systemd/pod-runtime start
 
@@ -200,15 +214,15 @@ sudo systemctl stop pod-bgp.service
 | --- | --- | --- | --- |
 | `--net=host` | `host` | Pod | Use the host network namespace |
 | `--net=private`, `-n` | `false` | Pod | Allocate a private network namespace (`-p PrivateNetwork=yes`) |
-| `--net=<id>:<k=v,...>` | none | Pod | Allocate a private network namespace and configure interface `net.if.<id>` |
-| `--dns=<ip1,ip2>` | host `/etc/resolv.conf` | Pod | Set DNS servers via `net.dns` |
-| `--sysctl=<k=v,...>` | none | Pod | Allocate a private network namespace and set kernel sysctls via `net.sysctl` (repeatable) |
-| `--hostname=<name>` | pod `INVOCATION_ID` | Pod | Set Stage 1 hostname via `pod.hostname` |
-| `--stage1=<image>` | auto-resolved `stage1-*` | Pod | Select Stage 1 image via `pod.stage1` |
-| `--caps=<cap1,cap2>` | standard nspawn set | Pod | Set bounding capability set for the pod via `pod.caps` |
-| `--journal=<k=v,...>` | `64M` max, `8M` file | Pod | Append native `journald.conf(5)` `[Journal]` settings via `pod.journal` (repeatable; `90-volatile.conf` locks `Storage=volatile`) |
-| `--volume=<name>,kind=empty[,mode=...,uid=...,gid=...]` | `mode=0755,uid=0,gid=0` | Pod | Create an empty shared tmpfs volume at `/vol/<name>` via `vol.<name>` |
-| `--volume=<name>,kind=host,source=<path>[,target=...,ro=true]` | `target=/vol/<name>,ro=false` | Pod | Bind-mount a host directory into the pod via `host.bind.<name>` |
+| `--net=<id>:<k=v,...>` | none | Pod | Allocate a private network namespace and configure interface `<id>` |
+| `--dns=<ip1,ip2>` | host `/etc/resolv.conf` | Pod | Set DNS servers in Stage 1 `/etc/resolv.conf` |
+| `--sysctl=<k=v,...>` | none | Pod | Allocate a private network namespace and set kernel sysctls (repeatable) |
+| `--hostname=<name>` | pod `INVOCATION_ID` | Pod | Set Stage 1 hostname |
+| `--stage1=<image>` | auto-resolved `stage1-*` | Pod | Select Stage 1 image |
+| `--caps=<cap1,cap2>` | standard nspawn set | Pod | Set bounding capability set for the pod |
+| `--journal=<k=v,...>` | `64M` max, `8M` file | Pod | Append native `journald.conf(5)` `[Journal]` settings (repeatable; `90-volatile.conf` locks `Storage=volatile`) |
+| `--volume=<name>,kind=empty[,mode=...,uid=...,gid=...]` | `mode=0755,uid=0,gid=0` | Pod | Create an empty shared tmpfs volume at `/vol/<name>` |
+| `--volume=<name>,kind=host,source=<path>[,target=...,ro=true]` | `target=/vol/<name>,ro=false` | Pod | Bind-mount a host directory into the pod |
 | `<image>` or `<app>=<image>` | none | App | Start a Stage 2 application block |
 | `--name=<app>` | derived from `<image>` | App | Set or override the Stage 2 application name |
 | `--exec=<cmd>` or `-- <cmd> <args...>` | image `user.pod.unit` | App | Override `ExecStart=` for the application |
@@ -277,11 +291,12 @@ MemoryMax=512M
 CPUQuota=100%
 CPUWeight=100
 
-SetCredential=pod.stage1:stage1-amd64-v3
-SetCredential=net.if.eth0:ifname=eth0,master=enp1s0,kind=vlan,vlan_id=30
-SetCredential=pod.app.zebra:frr-amd64-v3
-SetCredential=pod.app.bgpd:frr-amd64-v3
-SetCredential=pod.app.redis:redis-alpine
+SetCredential=pod.spec:\
+  --stage1=stage1-amd64-v3\n\
+  --net=eth0:ifname=eth0,master=enp1s0,kind=vlan,vlan_id=30\n\
+  zebra=frr-amd64-v3\n\
+  bgpd=frr-amd64-v3\n\
+  redis=redis-alpine
 
 ExecStart=/usr/lib/systemd/pod-runtime start
 ```
@@ -541,7 +556,7 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | `POD_MESH_LOCAL_SPEAKER_PORT` | `1791` | TCP port for the local SAFI 133 speaker socket |
 | `POD_MESH_BMP_LISTEN` | `127.0.0.1:1790` | Local address and port for the FRR BMP event stream |
 | `POD_MESH_BGP_POD` | `pod-bgp` | Name of the host BGP container unit |
-| `POD_MESH_FRR_BASE_DIR` | `host.bind.conf` `src` or `/etc/frr` | Directory containing the base underlay `frr.conf` |
+| `POD_MESH_FRR_BASE_DIR` | `--volume=conf,...` `source`/`src` in `pod.spec` or `/etc/frr` | Directory containing the base underlay `frr.conf` |
 | `POD_MESH_RESERVE_MEM_MB` | derived from static `pod-*.service` | Override static memory reserve in MiB |
 | `POD_MESH_RESERVE_CPU_PCT` | derived from static `pod-*.service` | Override static CPU reserve in percent |
 | `POD_MESH_PRE_WITHDRAW_HOOK` | empty | Global fallback executable run as `<hook> "<unit>" --on-stop` before claim withdrawal |

@@ -418,19 +418,36 @@ def static_pods_reserved_resources() -> tuple[int, int]:
     return reserved_mem_16m, reserved_cpu_pct
 
 
+def _extract_pod_spec_tokens(unit_text: str) -> list[str]:
+    unfolded = re.sub(r"\\\r?\n[ \t]*", " ", unit_text)
+    tokens: list[str] = []
+    for raw_line in unfolded.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("SetCredential=pod.spec:"):
+            rhs = line.split(":", 1)[1]
+            tokens = [t.lstrip() for t in rhs.split("\\n") if t.lstrip()]
+    return tokens
+
+
 def _resolve_frr_rootfs(bgp_unit: str) -> Path | None:
     unit_prefix = bgp_unit[:-8] if bgp_unit.endswith(".service") else bgp_unit
     files = _collect_unit_files(unit_prefix)
     if files:
         img_name = ""
         for cfg_file in files:
-            for raw_line in cfg_file.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or line.startswith(";"):
+            in_cmd = False
+            for tok in _extract_pod_spec_tokens(cfg_file.read_text(encoding="utf-8")):
+                if in_cmd:
+                    if tok == "---":
+                        in_cmd = False
                     continue
-                if line.startswith("SetCredential=pod.app.bgpd:"):
-                    rhs = line.split(":", 1)[1].strip()
-                    head = re.split(r"\\n|\s+", rhs, maxsplit=1)[0].strip("\"'")
+                if tok == "--":
+                    in_cmd = True
+                    continue
+                if tok.startswith("bgpd="):
+                    head = tok.split("=", 1)[1].strip().strip("\"'")
                     if head:
                         img_name = head
         if img_name:
@@ -459,15 +476,20 @@ def _resolve_frr_base_dir(bgp_unit: str, explicit_dir: str = "") -> Path:
     if files:
         found: Path | None = None
         for cfg_file in files:
-            for raw_line in cfg_file.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or line.startswith(";"):
+            in_cmd = False
+            for tok in _extract_pod_spec_tokens(cfg_file.read_text(encoding="utf-8")):
+                if in_cmd:
+                    if tok == "---":
+                        in_cmd = False
                     continue
-                if line.startswith("SetCredential=host.bind.conf:"):
-                    rhs = line.split(":", 1)[1]
+                if tok == "--":
+                    in_cmd = True
+                    continue
+                if tok.startswith("--volume=conf,"):
+                    rhs = tok[len("--volume=conf,"):]
                     for part in rhs.split(","):
                         k, _, v = part.strip().partition("=")
-                        if k.strip() == "src" and v.strip():
+                        if k.strip() in ("source", "src") and v.strip():
                             found = Path(v.strip())
         if found is not None:
             return found

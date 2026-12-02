@@ -2,7 +2,7 @@
 set -eu
 
 CRED_DIR="${CREDENTIALS_DIRECTORY:-/run/credentials}"
-MACHINES_DIR="/var/lib/machines"
+MACHINES_DIR="${POD_RUNTIME_MACHINES_DIR:-/var/lib/machines}"
 STORE_BASE="${MACHINES_DIR}/.store"
 nl='
 '
@@ -81,6 +81,12 @@ mount_overlay() {
     ov_work="$3"
     ov_merged="$4"
     mkdir -p "$ov_merged" "$ov_upper" "$ov_work"
+    if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
+        if [ -d "$ov_lower" ]; then
+            cp -a "${ov_lower}/." "${ov_merged}/"
+        fi
+        return 0
+    fi
     mount -t overlay overlay \
         -o "lowerdir=${ov_lower},upperdir=${ov_upper},workdir=${ov_work}" \
         "$ov_merged"
@@ -161,14 +167,52 @@ resolve_default_stage1() {
 # ---- Host network setup ----
 
 setup_network() {
+    if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
+        if [ -n "$SPEC_NET_IFS" ]; then
+            while IFS= read -r net_line || [ -n "$net_line" ]; do
+                [ -n "$net_line" ] || continue
+                n_id="${net_line%%:*}"
+                n_spec="${net_line#*:}"
+                ifname="" master="" peer="" kind="vlan" vlan_id="" addr="" gw=""
+                old_ifs="$IFS"; set -f; IFS=','
+                for pair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
+                    k="${pair%%=*}"; v="${pair#*=}"
+                    case "$k" in
+                        ifname)  ifname="$v" ;;
+                        master)  master="$v" ;;
+                        peer)    peer="$v" ;;
+                        kind)    kind="$v" ;;
+                        vlan_id) vlan_id="$v" ;;
+                        addr)    addr="$v" ;;
+                        gw)      gw="$v" ;;
+                    esac
+                done
+                IFS="$old_ifs"; set +f
+                printf 'if %s ifname=%s kind=%s master=%s vlan_id=%s peer=%s addr=%s gw=%s\n' \
+                    "$n_id" "$ifname" "$kind" "$master" "$vlan_id" "$peer" "$addr" "$gw" \
+                    >> "${RUN_DIR}/stage-only-net.log"
+            done <<EOF
+${SPEC_NET_IFS}
+EOF
+        fi
+        if [ -n "$SPEC_SYSCTL" ]; then
+            while IFS= read -r sc_line || [ -n "$sc_line" ]; do
+                sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+                [ -n "$sc_line" ] || continue
+                printf '%s\n' "$sc_line" >> "${RUN_DIR}/stage-only-sysctl.log"
+            done <<EOF
+${SPEC_SYSCTL}
+EOF
+        fi
+        return 0
+    fi
+
     if [ "$(readlink /proc/self/ns/net)" = "$(readlink /proc/1/ns/net)" ]; then
-        for cred in "${CRED_DIR}"/net.if.*; do
-            if [ -f "$cred" ]; then
-                die "net.if.* credential (${cred##*/}) requires PrivateNetwork=yes on the pod service unit"
-            fi
-        done
-        if [ -f "${CRED_DIR}/net.sysctl" ]; then
-            die "net.sysctl credential requires PrivateNetwork=yes on the pod service unit"
+        if [ -n "$SPEC_NET_IFS" ]; then
+            die "net.if.* (--net=...) requires PrivateNetwork=yes on the pod service unit"
+        fi
+        if [ -n "$SPEC_SYSCTL" ]; then
+            die "net.sysctl (--sysctl=...) requires PrivateNetwork=yes on the pod service unit"
         fi
         return 0
     fi
@@ -176,66 +220,73 @@ setup_network() {
     ip link set dev lo up
     sysctl -q -w net.ipv4.ping_group_range="0 2147483647" 2>/dev/null || true
 
-    for cred in "${CRED_DIR}"/net.if.*; do
-        [ -f "$cred" ] || continue
-        ifname="" master="" peer="" kind="vlan" vlan_id="" addr="" gw=""
-        old_ifs="$IFS"; set -f; IFS=','
-        for pair in $(read_trim "$cred"); do
-            k="${pair%%=*}"; v="${pair#*=}"
-            case "$k" in
-                ifname)  ifname="$v" ;;
-                master)  master="$v" ;;
-                peer)    peer="$v" ;;
-                kind)    kind="$v" ;;
-                vlan_id) vlan_id="$v" ;;
-                addr)    addr="$v" ;;
-                gw)      gw="$v" ;;
-            esac
-        done
-        IFS="$old_ifs"; set +f
-
-        if [ "$kind" = "vlan" ]; then
-            vlan_attempt=0
-            while ! nsenter --net=/proc/1/ns/net \
-                ip link add link "$master" netns "$$" name "$ifname" type vlan id "$vlan_id" 2>/tmp/.pod-vlan-err.$$; do
-                vlan_attempt=$((vlan_attempt + 1))
-                if [ "$vlan_attempt" -ge 15 ]; then
-                    cat /tmp/.pod-vlan-err.$$ >&2 || true
-                    rm -f /tmp/.pod-vlan-err.$$
-                    exit 1
-                fi
-                sleep 0.2
+    if [ -n "$SPEC_NET_IFS" ]; then
+        while IFS= read -r net_line || [ -n "$net_line" ]; do
+            [ -n "$net_line" ] || continue
+            n_spec="${net_line#*:}"
+            ifname="" master="" peer="" kind="vlan" vlan_id="" addr="" gw=""
+            old_ifs="$IFS"; set -f; IFS=','
+            for pair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
+                k="${pair%%=*}"; v="${pair#*=}"
+                case "$k" in
+                    ifname)  ifname="$v" ;;
+                    master)  master="$v" ;;
+                    peer)    peer="$v" ;;
+                    kind)    kind="$v" ;;
+                    vlan_id) vlan_id="$v" ;;
+                    addr)    addr="$v" ;;
+                    gw)      gw="$v" ;;
+                esac
             done
-            rm -f /tmp/.pod-vlan-err.$$
-        elif [ "$kind" = "veth" ]; then
-            if [ -z "$peer" ]; then
-                peer="$(printf 'v-%.8s-%s' "${INVOCATION_ID}" "${ifname}" | cut -c1-15)"
-            fi
-            nsenter --net=/proc/1/ns/net ip link del "$peer" 2>/dev/null || true
-            nsenter --net=/proc/1/ns/net ip link add name "$peer" type veth peer name "$ifname" netns "$$"
-            if [ -n "$master" ]; then
-                nsenter --net=/proc/1/ns/net ip link set dev "$peer" master "$master"
-            fi
-            nsenter --net=/proc/1/ns/net ip link set dev "$peer" up
-        else
-            nsenter --net=/proc/1/ns/net ip link add link "$master" netns "$$" name "$ifname" type "$kind"
-        fi
+            IFS="$old_ifs"; set +f
 
-        ip link set dev "$ifname" up
-        if [ -n "$addr" ]; then
-            ip addr add "$addr" dev "$ifname"
-        fi
-        if [ -n "$gw" ]; then
-            ip route add default via "$gw" dev "$ifname"
-        fi
-    done
+            if [ "$kind" = "vlan" ]; then
+                vlan_attempt=0
+                while ! nsenter --net=/proc/1/ns/net \
+                    ip link add link "$master" netns "$$" name "$ifname" type vlan id "$vlan_id" </dev/null 2>/tmp/.pod-vlan-err.$$; do
+                    vlan_attempt=$((vlan_attempt + 1))
+                    if [ "$vlan_attempt" -ge 15 ]; then
+                        cat /tmp/.pod-vlan-err.$$ >&2 || true
+                        rm -f /tmp/.pod-vlan-err.$$
+                        exit 1
+                    fi
+                    sleep 0.2
+                done
+                rm -f /tmp/.pod-vlan-err.$$
+            elif [ "$kind" = "veth" ]; then
+                if [ -z "$peer" ]; then
+                    peer="$(printf 'v-%.8s-%s' "${INVOCATION_ID}" "${ifname}" | cut -c1-15)"
+                fi
+                nsenter --net=/proc/1/ns/net ip link del "$peer" </dev/null 2>/dev/null || true
+                nsenter --net=/proc/1/ns/net ip link add name "$peer" type veth peer name "$ifname" netns "$$" </dev/null
+                if [ -n "$master" ]; then
+                    nsenter --net=/proc/1/ns/net ip link set dev "$peer" master "$master" </dev/null
+                fi
+                nsenter --net=/proc/1/ns/net ip link set dev "$peer" up </dev/null
+            else
+                nsenter --net=/proc/1/ns/net ip link add link "$master" netns "$$" name "$ifname" type "$kind" </dev/null
+            fi
 
-    if [ -f "${CRED_DIR}/net.sysctl" ]; then
+            ip link set dev "$ifname" up
+            if [ -n "$addr" ]; then
+                ip addr add "$addr" dev "$ifname"
+            fi
+            if [ -n "$gw" ]; then
+                ip route add default via "$gw" dev "$ifname"
+            fi
+        done <<EOF
+${SPEC_NET_IFS}
+EOF
+    fi
+
+    if [ -n "$SPEC_SYSCTL" ]; then
         while IFS= read -r sc_line || [ -n "$sc_line" ]; do
             sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
             [ -n "$sc_line" ] || continue
             sysctl -q -w "$sc_line"
-        done < "${CRED_DIR}/net.sysctl"
+        done <<EOF
+${SPEC_SYSCTL}
+EOF
     fi
 }
 
@@ -554,249 +605,168 @@ ExecStart=/usr/lib/systemd/pod-runtime stage2-post %i
 EOF
 }
 
-# ---- Pod lifecycle: start ----
+# ---- Unified pod.spec parser & Stage 2 builder ----
 
-cmd_start() {
-    INVOCATION_ID="${INVOCATION_ID:-$(systemd-id128 new)}"
-    export INVOCATION_ID
+escape_spec_arg() {
+    esc_tab="$(printf '\t')"
+    printf '%s' "$1" | sed "s/\\\\/\\\\\\\\/g; s/ /\\\\x20/g; s/${esc_tab}/\\\\x09/g; s/\\*/\\\\x2a/g; s/?/\\\\x3f/g; s/\\[/\\\\x5b/g"
+}
 
-    run_base="${RUNTIME_DIRECTORY:-}"
-    MACHINE_NAME="${POD_NAME:-${run_base##*/}}"
-    if [ -z "$MACHINE_NAME" ]; then
-        MACHINE_NAME="pod-${INVOCATION_ID}"
+quote_systemd_arg() {
+    if [ -z "$1" ]; then
+        printf '""'
+        return 0
     fi
-    if ! printf '%s' "$MACHINE_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$'; then
-        die "Invalid pod machine name '${MACHINE_NAME}'"
+    q_pct="$(printf '%s' "$1" | sed 's/%/%%/g')"
+    case "$q_pct" in
+        *[[:space:]]*|*\"*|*\'*|*\\*|*\;*|*\$*|*\`*|*\|*)
+            printf '"%s"' "$(printf '%s' "$q_pct" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+            ;;
+        *)
+            printf '%s' "$q_pct"
+            ;;
+    esac
+}
+
+validate_app_name() {
+    if ! printf '%s' "$1" | grep -Eq '^[a-z][a-z0-9_-]{0,30}$'; then
+        die "pod-runtime: invalid application name '$1'"
     fi
-    HOST_MACHINE_ID="$(read_trim /etc/machine-id)"
-    POD_MACHINE_ID="$(printf '%s:%s' "${HOST_MACHINE_ID}" "${MACHINE_NAME}" | sha256sum | cut -c1-32)"
+    case "$1" in
+        root|stage1|nobody|messagebus|systemd-*|pod-uid-*|pod-gid-*)
+            die "pod-runtime: application name '$1' is reserved by Stage 1"
+            ;;
+    esac
+    case " ${SEEN_APPS} " in
+        *" $1 "*)
+            die "pod-runtime: duplicate application name '$1' in pod"
+            ;;
+    esac
+    SEEN_APPS="${SEEN_APPS:+${SEEN_APPS} }$1"
+}
 
-    POD_HOSTNAME=""
-    if [ -f "${CRED_DIR}/pod.hostname" ]; then
-        POD_HOSTNAME="$(read_trim "${CRED_DIR}/pod.hostname")"
-    fi
-    if [ -z "$POD_HOSTNAME" ]; then
-        POD_HOSTNAME="${INVOCATION_ID}"
-    fi
+is_file_bind_src() {
+    [ -f "${STAGE1_ROOT}$1" ] && return 0
+    [ -d "${STAGE1_ROOT}$1" ] && return 1
+    case "$1" in
+        /vol/*)
+            [ -f "${RUN_DIR}/vol/${1#/vol/}" ] && return 0
+            [ -d "${RUN_DIR}/vol/${1#/vol/}" ] && return 1
+            ;;
+    esac
+    [ -f "$1" ]
+}
 
-    RUN_DIR="${RUNTIME_DIRECTORY:-/run/pods/${MACHINE_NAME}}"
-    mkdir -p -m 0755 "${RUN_DIR}"
-    printf '%s\n' "${MACHINE_NAME}" > "${RUN_DIR}/machine-name"
-    printf '%s\n' "${INVOCATION_ID}" > "${RUN_DIR}/invocation-id"
-
-    setup_network
-
-    STAGE1_IMAGE=""
-    if [ -f "${CRED_DIR}/pod.stage1" ]; then
-        STAGE1_IMAGE="$(read_trim "${CRED_DIR}/pod.stage1")"
-    fi
-    if [ -z "$STAGE1_IMAGE" ]; then
-        STAGE1_IMAGE="$(resolve_default_stage1)"
-    fi
-    if [ ! -d "${MACHINES_DIR}/${STAGE1_IMAGE}" ]; then
-        die "Stage 1 image ${STAGE1_IMAGE} not found in ${MACHINES_DIR}"
-    fi
-    STAGE1_LOWER="$(readlink -f "${MACHINES_DIR}/${STAGE1_IMAGE}")"
-    printf '%s\n' "$(image_version "${STAGE1_LOWER}")" > "${RUN_DIR}/stage1-version"
-
-    STAGE1_ROOT="${RUN_DIR}/stage1"
-    mount_overlay "${STAGE1_LOWER}" "${RUN_DIR}/stage1-upper" "${RUN_DIR}/stage1-work" "${STAGE1_ROOT}"
-    emit_stage1_supervisor
-
-    printf '%s\n' "${POD_HOSTNAME}" > "${STAGE1_ROOT}/etc/hostname"
-    printf '%s\n' "${POD_MACHINE_ID}" > "${STAGE1_ROOT}/etc/machine-id"
-
-    rm -f "${STAGE1_ROOT}/etc/resolv.conf"
-    if [ -f "${CRED_DIR}/net.dns" ]; then
-        : > "${STAGE1_ROOT}/etc/resolv.conf"
-        old_ifs="$IFS"; set -f; IFS=','
-        for srv in $(read_trim "${CRED_DIR}/net.dns"); do
-            printf 'nameserver %s\n' "$srv" >> "${STAGE1_ROOT}/etc/resolv.conf"
-        done
-        IFS="$old_ifs"; set +f
-    else
-        cp /etc/resolv.conf "${STAGE1_ROOT}/etc/resolv.conf"
-    fi
-    cp "${STAGE1_ROOT}/etc/resolv.conf" "${RUN_DIR}/resolv.conf"
-
-    mkdir -p -m 0755 "${RUN_DIR}/vol" "${STAGE1_ROOT}/vol"
-    for cred in "${CRED_DIR}"/vol.*; do
-        [ -f "$cred" ] || continue
-        vdir="${RUN_DIR}/vol/${cred##*vol.}"
-        mode="0755" uid="0" gid="0"
-        old_ifs="$IFS"; set -f; IFS=','
-        for pair in $(read_trim "$cred"); do
-            k="${pair%%=*}"; v="${pair#*=}"
-            case "$k" in
-                mode) mode="$v" ;;
-                uid)  uid="$v" ;;
-                gid)  gid="$v" ;;
-            esac
-        done
-        IFS="$old_ifs"; set +f
-        mkdir -p "$vdir"
-        chmod "$mode" "$vdir"
-        chown "${uid}:${gid}" "$vdir"
-    done
-
-    MESH_ENABLED=0
-    if [ -n "${POD_MESH_NODES:-}" ] || [ -n "${POD_MESH_ANCHORS:-}" ]; then
-        MESH_ENABLED=1
-    fi
-
-    NSPAWN_HOST_BINDS=""
-    for cred in "${CRED_DIR}"/host.bind.*; do
-        [ -f "$cred" ] || continue
-        src="" dst="" ro="false"
-        old_ifs="$IFS"; set -f; IFS=','
-        for pair in $(read_trim "$cred"); do
-            k="${pair%%=*}"; v="${pair#*=}"
-            case "$k" in
-                src) src="$v" ;;
-                dst) dst="$v" ;;
-                ro)  ro="$v" ;;
-            esac
-        done
-        IFS="$old_ifs"; set +f
-        if [ "$MESH_ENABLED" -eq 1 ] && [ "$dst" = "/vol/conf" ] && [ -f "${src}/frr.conf" ]; then
-            /usr/lib/systemd/pod-mesh-ctl compose-frr --src "${src}" --dst /run/systemd-pod-mesh-frr
-            src="/run/systemd-pod-mesh-frr"
-        fi
-        if [ -d "$src" ]; then
-            mkdir -p "${STAGE1_ROOT}${dst}"
-        else
-            mkdir -p "${STAGE1_ROOT}${dst%/*}"
-            touch "${STAGE1_ROOT}${dst}"
-        fi
-        if [ "$ro" = "true" ]; then
-            NSPAWN_HOST_BINDS="${NSPAWN_HOST_BINDS} --bind-ro=${src}:${dst}"
-        else
-            NSPAWN_HOST_BINDS="${NSPAWN_HOST_BINDS} --bind=${src}:${dst}"
-        fi
-    done
-
-    is_file_bind_src() {
-        [ -f "${STAGE1_ROOT}$1" ] && return 0
-        [ -d "${STAGE1_ROOT}$1" ] && return 1
-        case "$1" in
-            /vol/*)
-                [ -f "${RUN_DIR}/vol/${1#/vol/}" ] && return 0
-                [ -d "${RUN_DIR}/vol/${1#/vol/}" ] && return 1
-                ;;
+prepare_bind_mountpoints() {
+    bp_old_ifs="$IFS"
+    case "$-" in *f*) bp_had_noglob=1 ;; *) bp_had_noglob=0; set -f ;; esac
+    IFS=' '
+    for bind_entry in $1; do
+        raw="${bind_entry#-}"
+        src="${raw%%:*}"
+        case "$raw" in
+            *:*) rest="${raw#*:}"; dst="${rest%%:*}" ;;
+            *)   dst="$src" ;;
         esac
-        [ -f "$1" ]
-    }
+        if [ -n "$dst" ]; then
+            if [ -f "${app_merged}${dst}" ] || is_file_bind_src "$src"; then
+                mkdir -p "${app_merged}${dst%/*}"
+                touch "${app_merged}${dst}"
+            else
+                mkdir -p "${app_merged}${dst}"
+            fi
+        fi
+    done
+    IFS="$bp_old_ifs"
+    if [ "$bp_had_noglob" -eq 0 ]; then
+        set +f
+    fi
+}
 
-    prepare_bind_mountpoints() {
-        bp_old_ifs="$IFS"
-        case "$-" in *f*) bp_had_noglob=1 ;; *) bp_had_noglob=0; set -f ;; esac
-        IFS=' '
-        for bind_entry in $1; do
-            raw="${bind_entry#-}"
-            src="${raw%%:*}"
-            case "$raw" in
-                *:*) rest="${raw#*:}"; dst="${rest%%:*}" ;;
-                *)   dst="$src" ;;
+apply_stage2_app() {
+    app_id="$1"
+    img_name="$2"
+    app_unit_ini="$3"
+    app_svc_ini="$4"
+
+    img_name="$(printf '%s' "$img_name" | tr -d ' \t\r')"
+    if [ -z "$img_name" ]; then
+        die "Missing image name for app '${app_id}'"
+    fi
+    if [ ! -d "${MACHINES_DIR}/${img_name}" ]; then
+        die "Stage 2 image ${img_name} not found in ${MACHINES_DIR}"
+    fi
+    img_dir="$(readlink -f "${MACHINES_DIR}/${img_name}")"
+
+    app_merged="${RUN_DIR}/app-rootfs/${app_id}"
+    app_target="/opt/stage2/${app_id}/rootfs"
+    mkdir -p "${STAGE1_ROOT}${app_target}"
+    printf '%s\n' "${img_name}" > "${STAGE1_ROOT}/opt/stage2/${app_id}/image"
+    printf '%s\n' "$(image_version "${img_dir}")" > "${STAGE1_ROOT}/opt/stage2/${app_id}/version"
+
+    mount_overlay "${img_dir}" "${RUN_DIR}/app-upper/${app_id}" "${RUN_DIR}/app-work/${app_id}" "${app_merged}"
+    mkdir -p "${app_merged}/etc" "${app_merged}/proc" "${app_merged}/sys" "${app_merged}/dev" "${app_merged}/run" "${app_merged}/tmp"
+    chmod 1777 "${app_merged}/tmp"
+    rm -f "${app_merged}/etc/resolv.conf" "${app_merged}/etc/hostname"
+    cp "${STAGE1_ROOT}/etc/resolv.conf" "${app_merged}/etc/resolv.conf"
+    cp "${STAGE1_ROOT}/etc/hostname" "${app_merged}/etc/hostname"
+
+    dropin_dir="${UNIT_DIR}/${app_id}.service.d"
+    mkdir -p "${dropin_dir}"
+    if xhas user.pod.unit "${img_dir}"; then
+        xget user.pod.unit "${img_dir}" > "${dropin_dir}/10-image.conf"
+    fi
+    {
+        if [ -n "$app_unit_ini" ]; then
+            printf '[Unit]\n%s\n' "$app_unit_ini"
+        fi
+        if [ -n "$app_svc_ini" ]; then
+            printf '[Service]\n%s\n' "$app_svc_ini"
+        fi
+    } | tr -d '\r' > "${dropin_dir}/20-credential.conf"
+    if [ "$MESH_ENABLED" -eq 1 ] && [ "$app_id" = "bgpd" ] && [ -f "${dropin_dir}/20-credential.conf" ]; then
+        if grep -q '^ExecStart=/usr/lib/frr/bgpd' "${dropin_dir}/20-credential.conf" && \
+           ! grep -q -- '-M bmp' "${dropin_dir}/20-credential.conf"; then
+            sed -i 's|^ExecStart=/usr/lib/frr/bgpd|ExecStart=/usr/lib/frr/bgpd -M bmp|' "${dropin_dir}/20-credential.conf"
+        fi
+    fi
+    if [ ! -s "${dropin_dir}/20-credential.conf" ]; then
+        rm -f "${dropin_dir}/20-credential.conf"
+    fi
+
+    env_line=""
+    if xhas user.pod.env "${img_dir}"; then
+        xget user.pod.env "${img_dir}" > "${UNIT_DIR}/${app_id}.env"
+        chmod 0644 "${UNIT_DIR}/${app_id}.env"
+        env_line="EnvironmentFile=-/etc/systemd/system/${app_id}.env"
+    fi
+
+    has_exec=0
+    for cfg in "${dropin_dir}/10-image.conf" "${dropin_dir}/20-credential.conf"; do
+        [ -f "$cfg" ] || continue
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                BindPaths=*|BindReadOnlyPaths=*)
+                    prepare_bind_mountpoints "${line#*=}"
+                    ;;
+                CapabilityBoundingSet=*|AmbientCapabilities=*)
+                    NEED_SETPCAP=1
+                    ;;
+                ExecStart=*)
+                    if [ -n "$(printf '%s' "${line#ExecStart=}" | tr -d ' \t')" ]; then
+                        has_exec=1
+                    else
+                        has_exec=0
+                    fi
+                    ;;
             esac
-            if [ -n "$dst" ]; then
-                if [ -f "${app_merged}${dst}" ] || is_file_bind_src "$src"; then
-                    mkdir -p "${app_merged}${dst%/*}"
-                    touch "${app_merged}${dst}"
-                else
-                    mkdir -p "${app_merged}${dst}"
-                fi
-            fi
-        done
-        IFS="$bp_old_ifs"
-        if [ "$bp_had_noglob" -eq 0 ]; then
-            set +f
-        fi
-    }
+        done < "$cfg"
+    done
+    if [ "$has_exec" -eq 0 ]; then
+        die "No effective ExecStart= for app '${app_id}' (${img_name})"
+    fi
 
-    NEED_SETUID_CAPS=0
-    NEED_SETPCAP=0
-    OS_APPS=""
-    OS_SEEN=","
-    OS_VER=""
-    NSPAWN_APP_BINDS=""
-    mkdir -p "${STAGE1_ROOT}/opt/stage2"
-    ensure_stage1_shell_alias "stage1" "/bin/bash"
-
-    for cred in "${CRED_DIR}"/pod.app.*; do
-        [ -f "$cred" ] || continue
-        app_id="${cred##*pod.app.}"
-        IFS= read -r img_name < "$cred" || true
-        img_name="$(printf '%s' "$img_name" | tr -d ' \t\r')"
-        if [ -z "$img_name" ]; then
-            die "Missing image name on line 1 of ${cred}"
-        fi
-        if [ ! -d "${MACHINES_DIR}/${img_name}" ]; then
-            die "Stage 2 image ${img_name} not found in ${MACHINES_DIR}"
-        fi
-        img_dir="$(readlink -f "${MACHINES_DIR}/${img_name}")"
-
-        app_merged="${RUN_DIR}/app-rootfs/${app_id}"
-        app_target="/opt/stage2/${app_id}/rootfs"
-        mkdir -p "${STAGE1_ROOT}${app_target}"
-        printf '%s\n' "${img_name}" > "${STAGE1_ROOT}/opt/stage2/${app_id}/image"
-        printf '%s\n' "$(image_version "${img_dir}")" > "${STAGE1_ROOT}/opt/stage2/${app_id}/version"
-
-        mount_overlay "${img_dir}" "${RUN_DIR}/app-upper/${app_id}" "${RUN_DIR}/app-work/${app_id}" "${app_merged}"
-        mkdir -p "${app_merged}/etc" "${app_merged}/proc" "${app_merged}/sys" "${app_merged}/dev" "${app_merged}/run" "${app_merged}/tmp"
-        chmod 1777 "${app_merged}/tmp"
-        rm -f "${app_merged}/etc/resolv.conf" "${app_merged}/etc/hostname"
-        cp "${STAGE1_ROOT}/etc/resolv.conf" "${app_merged}/etc/resolv.conf"
-        cp "${STAGE1_ROOT}/etc/hostname" "${app_merged}/etc/hostname"
-
-        dropin_dir="${UNIT_DIR}/${app_id}.service.d"
-        mkdir -p "${dropin_dir}"
-        if xhas user.pod.unit "${img_dir}"; then
-            xget user.pod.unit "${img_dir}" > "${dropin_dir}/10-image.conf"
-        fi
-        tail -n +2 "$cred" | tr -d '\r' > "${dropin_dir}/20-credential.conf"
-        if [ "$MESH_ENABLED" -eq 1 ] && [ "$app_id" = "bgpd" ] && [ -f "${dropin_dir}/20-credential.conf" ]; then
-            if grep -q '^ExecStart=/usr/lib/frr/bgpd' "${dropin_dir}/20-credential.conf" && \
-               ! grep -q -- '-M bmp' "${dropin_dir}/20-credential.conf"; then
-                sed -i 's|^ExecStart=/usr/lib/frr/bgpd|ExecStart=/usr/lib/frr/bgpd -M bmp|' "${dropin_dir}/20-credential.conf"
-            fi
-        fi
-        if [ ! -s "${dropin_dir}/20-credential.conf" ]; then
-            rm -f "${dropin_dir}/20-credential.conf"
-        fi
-
-        env_line=""
-        if xhas user.pod.env "${img_dir}"; then
-            xget user.pod.env "${img_dir}" > "${UNIT_DIR}/${app_id}.env"
-            chmod 0644 "${UNIT_DIR}/${app_id}.env"
-            env_line="EnvironmentFile=-/etc/systemd/system/${app_id}.env"
-        fi
-
-        has_exec=0
-        for cfg in "${dropin_dir}/10-image.conf" "${dropin_dir}/20-credential.conf"; do
-            [ -f "$cfg" ] || continue
-            while IFS= read -r line || [ -n "$line" ]; do
-                case "$line" in
-                    BindPaths=*|BindReadOnlyPaths=*)
-                        prepare_bind_mountpoints "${line#*=}"
-                        ;;
-                    CapabilityBoundingSet=*|AmbientCapabilities=*)
-                        NEED_SETPCAP=1
-                        ;;
-                    ExecStart=*)
-                        if [ -n "$(printf '%s' "${line#ExecStart=}" | tr -d ' \t')" ]; then
-                            has_exec=1
-                        else
-                            has_exec=0
-                        fi
-                        ;;
-                esac
-            done < "$cfg"
-        done
-        if [ "$has_exec" -eq 0 ]; then
-            die "No effective ExecStart= for app '${app_id}' (${img_name})"
-        fi
-
-        cat <<EOF > "${UNIT_DIR}/${app_id}.service"
+    cat <<EOF > "${UNIT_DIR}/${app_id}.service"
 [Unit]
 Description=Pod Stage 2 Application ${app_id} (${img_name})
 Wants=pod-stage2-post@${app_id}.service
@@ -818,22 +788,509 @@ RootDirectory=${app_target}
 ${env_line}
 EOF
 
-        case "$OS_SEEN" in
-            *,"${img_name}",*) ;;
-            *)
-                OS_SEEN="${OS_SEEN}${img_name},"
-                OS_APPS="${OS_APPS:+${OS_APPS},}${img_name}"
-                ;;
-        esac
-        if [ -z "$OS_VER" ] && [ -f "${app_merged}/etc/os-release" ]; then
-            OS_VER="$(sed -n 's/^VERSION_ID=//p' "${app_merged}/etc/os-release" | tr -d '"' | head -n 1)"
-        fi
+    case "$OS_SEEN" in
+        *,"${img_name}",*) ;;
+        *)
+            OS_SEEN="${OS_SEEN}${img_name},"
+            OS_APPS="${OS_APPS:+${OS_APPS},}${img_name}"
+            ;;
+    esac
+    if [ -z "$OS_VER" ] && [ -f "${app_merged}/etc/os-release" ]; then
+        OS_VER="$(sed -n 's/^VERSION_ID=//p' "${app_merged}/etc/os-release" | tr -d '"' | head -n 1)"
+    fi
 
-        sync_stage2_app_identity "${dropin_dir}" "${app_merged}" "${app_id}" "${img_name}"
-        ensure_stage1_shell_alias "${app_id}" "/usr/bin/pod-enter"
-        ln -sf "../${app_id}.service" "${UNIT_DIR}/pod-idle.target.wants/${app_id}.service"
-        NSPAWN_APP_BINDS="${NSPAWN_APP_BINDS} --bind=${app_merged}:${app_target}"
-    done
+    sync_stage2_app_identity "${dropin_dir}" "${app_merged}" "${app_id}" "${img_name}"
+    ensure_stage1_shell_alias "${app_id}" "/usr/bin/pod-enter"
+    ln -sf "../${app_id}.service" "${UNIT_DIR}/pod-idle.target.wants/${app_id}.service"
+    NSPAWN_APP_BINDS="${NSPAWN_APP_BINDS} --bind=${app_merged}:${app_target}"
+}
+
+spec_reset() {
+    SPEC_MODE="${1:-validate}"
+    SEEN_APPS=""
+    priv_net=0
+    vol_ro_list=" "
+    vol_dst_map=""
+    SPEC_HOSTNAME=""
+    SPEC_STAGE1=""
+    SPEC_DNS=""
+    SPEC_CAPS=""
+    SPEC_SYSCTL=""
+    SPEC_JOURNAL=""
+    SPEC_NET_IFS=""
+    SPEC_VOLS=""
+    SPEC_HOST_BINDS=""
+    cur_app=""
+    cur_img=""
+    unit_ini=""
+    svc_ini=""
+    cur_binds=""
+    cur_ro_binds=""
+    cur_has_exec=0
+    in_cmd=0
+    exec_cmd=""
+}
+
+require_open_app() {
+    if [ -z "$cur_img" ]; then
+        die "pod-runtime: application option '$1' must follow an image name"
+    fi
+}
+
+append_svc() {
+    case "${1%%=*}" in
+        ExecStart)
+            if [ "$cur_has_exec" -eq 0 ]; then
+                svc_ini="${svc_ini}${svc_ini:+${nl}}ExecStart="
+                cur_has_exec=1
+            fi
+            ;;
+    esac
+    svc_ini="${svc_ini}${svc_ini:+${nl}}$1"
+}
+
+append_directive() {
+    require_open_app "$1"
+    d_key="${1%%=*}"
+    case "$d_key" in
+        Unit.*)
+            unit_ini="${unit_ini}${unit_ini:+${nl}}${1#Unit.}"
+            ;;
+        Service.*)
+            append_svc "${1#Service.}"
+            ;;
+        *.*)
+            die "pod-runtime: unknown directive section '${d_key%%.*}' in '$1' (use Unit. or Service.)"
+            ;;
+        *)
+            append_svc "$1"
+            ;;
+    esac
+}
+
+flush_app() {
+    [ -n "$cur_img" ] || return 0
+    if [ -z "$cur_app" ]; then
+        cur_app="$(printf '%s' "$cur_img" | sed 's/[-_].*$//')"
+        [ -n "$cur_app" ] || cur_app="app"
+    fi
+    validate_app_name "$cur_app"
+
+    if [ -n "$cur_binds" ]; then
+        svc_ini="${svc_ini}${svc_ini:+${nl}}BindPaths=${cur_binds}"
+    fi
+    if [ -n "$cur_ro_binds" ]; then
+        svc_ini="${svc_ini}${svc_ini:+${nl}}BindReadOnlyPaths=${cur_ro_binds}"
+    fi
+
+    f_app="$cur_app"
+    f_img="$cur_img"
+    f_unit="$unit_ini"
+    f_svc="$svc_ini"
+    cur_app="" cur_img="" unit_ini="" svc_ini="" cur_binds="" cur_ro_binds="" cur_has_exec=0
+
+    if [ "$SPEC_MODE" = "stage2" ]; then
+        apply_stage2_app "$f_app" "$f_img" "$f_unit" "$f_svc"
+    fi
+}
+
+spec_step() {
+    tok="$1"
+    if [ "$in_cmd" -eq 1 ]; then
+        if [ "$tok" = "---" ]; then
+            if [ -z "$exec_cmd" ]; then
+                die "pod-runtime: '--' requires a command"
+            fi
+            append_directive "ExecStart=${exec_cmd}"
+            in_cmd=0
+            exec_cmd=""
+            flush_app
+        else
+            exec_cmd="${exec_cmd:+${exec_cmd} }$(quote_systemd_arg "$tok")"
+        fi
+        return 0
+    fi
+
+    case "$tok" in
+        ---)
+            flush_app
+            ;;
+        --)
+            require_open_app "--"
+            in_cmd=1
+            exec_cmd=""
+            ;;
+        --net=host)
+            priv_net=0
+            ;;
+        --net=private|-n)
+            priv_net=1
+            ;;
+        --net=*)
+            priv_net=1
+            n_val="${tok#--net=}"
+            n_id="${n_val%%:*}"
+            n_spec="${n_val#*:}"
+            if [ -z "$n_id" ] || [ "$n_id" = "$n_val" ] || [ -z "$n_spec" ]; then
+                die "pod-runtime: --net requires <id>:<k=v,...>, 'private', or 'host'"
+            fi
+            SPEC_NET_IFS="${SPEC_NET_IFS}${SPEC_NET_IFS:+${nl}}${n_id}:${n_spec}"
+            ;;
+        --dns=*)
+            SPEC_DNS="${tok#*=}"
+            ;;
+        --sysctl=*)
+            priv_net=1
+            sc_lines="$(printf '%s' "${tok#*=}" | tr ',' '\n')"
+            SPEC_SYSCTL="${SPEC_SYSCTL}${SPEC_SYSCTL:+${nl}}${sc_lines}"
+            ;;
+        --hostname=*)
+            SPEC_HOSTNAME="${tok#*=}"
+            ;;
+        --stage1=*)
+            SPEC_STAGE1="${tok#*=}"
+            ;;
+        --caps=*)
+            SPEC_CAPS="${tok#*=}"
+            ;;
+        --journal=*)
+            j_lines="$(printf '%s' "${tok#*=}" | tr ',' '\n')"
+            SPEC_JOURNAL="${SPEC_JOURNAL}${SPEC_JOURNAL:+${nl}}${j_lines}"
+            ;;
+        --volume=*)
+            v_spec="${tok#--volume=}"
+            v_name="${v_spec%%,*}"
+            v_rest="${v_spec#*,}"
+            if [ -z "$v_name" ] || [ "$v_name" = "$v_spec" ]; then
+                die "pod-runtime: invalid --volume specification '${v_spec}'"
+            fi
+            validate_token "$v_name" "volume name"
+            case "$v_name" in
+                *:*) die "pod-runtime: invalid volume name '${v_name}'" ;;
+            esac
+            v_kind="empty" v_src="" v_dst="" v_ro="false" v_mode="0755" v_uid="0" v_gid="0"
+            old_ifs="$IFS"; set -f; IFS=','
+            for pair in $v_rest; do
+                k="${pair%%=*}"; v="${pair#*=}"
+                case "$k" in
+                    kind)        v_kind="$v" ;;
+                    source|src)  v_src="$v" ;;
+                    target|dst)  v_dst="$v" ;;
+                    readOnly|ro) v_ro="$v" ;;
+                    mode)        v_mode="$v" ;;
+                    uid)         v_uid="$v" ;;
+                    gid)         v_gid="$v" ;;
+                esac
+            done
+            IFS="$old_ifs"; set +f
+            if [ "$v_kind" = "host" ]; then
+                if [ -z "$v_src" ]; then
+                    die "pod-runtime: host volume '${v_name}' requires source=<path>"
+                fi
+                [ -n "$v_dst" ] || v_dst="/vol/${v_name}"
+                SPEC_HOST_BINDS="${SPEC_HOST_BINDS}${SPEC_HOST_BINDS:+${nl}}src=${v_src},dst=${v_dst},ro=${v_ro}"
+                vol_dst_map="${vol_dst_map}${vol_dst_map:+${nl}}${v_name}=${v_dst}"
+                if [ "$v_ro" = "true" ]; then
+                    vol_ro_list="${vol_ro_list}${v_name} "
+                fi
+            elif [ "$v_kind" = "empty" ]; then
+                SPEC_VOLS="${SPEC_VOLS}${SPEC_VOLS:+${nl}}${v_name}:mode=${v_mode},uid=${v_uid},gid=${v_gid}"
+                vol_dst_map="${vol_dst_map}${vol_dst_map:+${nl}}${v_name}=/vol/${v_name}"
+            else
+                die "pod-runtime: unknown volume kind '${v_kind}' for '${v_name}'"
+            fi
+            ;;
+        --name=*)
+            require_open_app "$tok"
+            cur_app="${tok#*=}"
+            ;;
+        --mount=*)
+            require_open_app "$tok"
+            m_vol="" m_dst="" m_ro="false"
+            old_ifs="$IFS"; set -f; IFS=','
+            for pair in ${tok#--mount=}; do
+                k="${pair%%=*}"; v="${pair#*=}"
+                case "$k" in
+                    volume)      m_vol="$v" ;;
+                    target|dst)  m_dst="$v" ;;
+                    readOnly|ro) m_ro="$v" ;;
+                esac
+            done
+            IFS="$old_ifs"; set +f
+            if [ -z "$m_vol" ] || [ -z "$m_dst" ]; then
+                die "pod-runtime: --mount requires volume=<name>,target=<path>"
+            fi
+            m_src="$(printf '%s\n' "$vol_dst_map" | awk -F= -v k="$m_vol" '$1 == k {print substr($0, index($0, "=") + 1); exit}')"
+            m_src="${m_src:-/vol/$m_vol}"
+            case "$vol_ro_list" in *" ${m_vol} "*) m_ro="true" ;; esac
+            if [ "$m_ro" = "true" ]; then
+                cur_ro_binds="${cur_ro_binds:+${cur_ro_binds} }${m_src}:${m_dst}"
+            else
+                cur_binds="${cur_binds:+${cur_binds} }${m_src}:${m_dst}"
+            fi
+            ;;
+        --bind=*)
+            require_open_app "$tok"
+            cur_binds="${cur_binds:+${cur_binds} }${tok#*=}"
+            ;;
+        --bind-ro=*)
+            require_open_app "$tok"
+            cur_ro_binds="${cur_ro_binds:+${cur_ro_binds} }${tok#*=}"
+            ;;
+        --after=*|--before=*|--requires=*)
+            u_val="${tok#*=}"
+            case "$u_val" in *.service) ;; *) u_val="${u_val}.service" ;; esac
+            case "${tok%%=*}" in
+                --after)    append_directive "Unit.After=${u_val}" ;;
+                --before)   append_directive "Unit.Before=${u_val}" ;;
+                --requires) append_directive "Unit.Requires=${u_val}" ;;
+            esac
+            ;;
+        --memory=*)      append_directive "MemoryMax=${tok#*=}" ;;
+        --memory-high=*) append_directive "MemoryHigh=${tok#*=}" ;;
+        --no-swap)       append_directive "MemorySwapMax=0" ;;
+        --oom-policy=*)  append_directive "OOMPolicy=${tok#*=}" ;;
+        --cpu=*)         append_directive "CPUQuota=${tok#*=}" ;;
+        --tasks=*)       append_directive "TasksMax=${tok#*=}" ;;
+        --user=*)        append_directive "User=${tok#*=}" ;;
+        --group=*)       append_directive "Group=${tok#*=}" ;;
+        --working-dir=*) append_directive "WorkingDirectory=${tok#*=}" ;;
+        --read-only)
+            append_directive "ProtectSystem=strict"
+            append_directive "ProtectHome=read-only"
+            append_directive "TemporaryFileSystem=/tmp:mode=1777"
+            ;;
+        --fail-pod)
+            append_directive "Restart=no"
+            append_directive "Unit.FailureAction=exit"
+            append_directive "Unit.FailureActionExitStatus=1"
+            ;;
+        --exec=*)        append_directive "ExecStart=${tok#*=}" ;;
+        --app-caps=*)
+            ac_raw="${tok#*=}"
+            if [ -z "$ac_raw" ] || [ "$ac_raw" = "none" ]; then
+                append_directive "CapabilityBoundingSet="
+                append_directive "AmbientCapabilities="
+            else
+                ac_sp="$(printf '%s' "$ac_raw" | tr ',' ' ')"
+                append_directive "CapabilityBoundingSet=${ac_sp}"
+                append_directive "AmbientCapabilities=${ac_sp}"
+            fi
+            ;;
+        --env=*)
+            env_raw="${tok#--env=}"
+            case "$env_raw" in
+                *=*)
+                    if ! printf '%s' "${env_raw%%=*}" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
+                        die "pod-runtime: invalid environment variable name in '${tok}'"
+                    fi
+                    ;;
+                *)
+                    die "pod-runtime: '--env=' requires KEY=VALUE"
+                    ;;
+            esac
+            append_directive "Environment=\"$(printf '%s' "$env_raw" | sed 's/%/%%/g; s/\\/\\\\/g; s/"/\\"/g')\""
+            ;;
+        --directive=*)
+            case "${tok#*=}" in
+                *=*) append_directive "${tok#*=}" ;;
+                *)   die "pod-runtime: '--directive=' requires Key=Value" ;;
+            esac
+            ;;
+        -*)
+            die "pod-runtime: unknown option '${tok}'"
+            ;;
+        *=*)
+            flush_app
+            cur_app="${tok%%=*}"
+            cur_img="${tok#*=}"
+            if [ -z "$cur_app" ] || [ -z "$cur_img" ]; then
+                die "pod-runtime: invalid <app>=<image> specification '${tok}'"
+            fi
+            ;;
+        *)
+            flush_app
+            cur_img="$tok"
+            ;;
+    esac
+}
+
+spec_finish() {
+    if [ "$in_cmd" -eq 1 ]; then
+        if [ -z "$exec_cmd" ]; then
+            die "pod-runtime: '--' requires a command"
+        fi
+        append_directive "ExecStart=${exec_cmd}"
+        in_cmd=0
+        exec_cmd=""
+    fi
+    flush_app
+    if [ -z "$SEEN_APPS" ]; then
+        die "pod-runtime: at least one Stage 2 application image is required"
+    fi
+}
+
+parse_spec_file() {
+    spec_file="${1:-${CRED_DIR}/pod.spec}"
+    spec_reset "${2:-$SPEC_MODE}"
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        tok="${raw_line#"${raw_line%%[![:space:]]*}"}"
+        if [ "$in_cmd" -eq 0 ] && [ -z "$tok" ]; then
+            continue
+        fi
+        spec_step "$tok"
+    done < "$spec_file"
+    spec_finish
+}
+
+# ---- Pod lifecycle: start ----
+
+cmd_start() {
+    [ -f "${CRED_DIR}/pod.spec" ] || die "Missing required credential: ${CRED_DIR}/pod.spec"
+
+    INVOCATION_ID="${INVOCATION_ID:-$(systemd-id128 new)}"
+    export INVOCATION_ID
+
+    run_base="${RUNTIME_DIRECTORY:-}"
+    MACHINE_NAME="${POD_NAME:-${run_base##*/}}"
+    if [ -z "$MACHINE_NAME" ]; then
+        MACHINE_NAME="pod-${INVOCATION_ID}"
+    fi
+    if ! printf '%s' "$MACHINE_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$'; then
+        die "Invalid pod machine name '${MACHINE_NAME}'"
+    fi
+    HOST_MACHINE_ID="$(read_trim /etc/machine-id)"
+    POD_MACHINE_ID="$(printf '%s:%s' "${HOST_MACHINE_ID}" "${MACHINE_NAME}" | sha256sum | cut -c1-32)"
+
+    parse_spec_file "${CRED_DIR}/pod.spec" prepare
+
+    POD_HOSTNAME="$(printf '%s' "$SPEC_HOSTNAME" | tr -d ' \t\r\n')"
+    if [ -z "$POD_HOSTNAME" ]; then
+        POD_HOSTNAME="${INVOCATION_ID}"
+    fi
+
+    RUN_DIR="${RUNTIME_DIRECTORY:-/run/pods/${MACHINE_NAME}}"
+    mkdir -p -m 0755 "${RUN_DIR}"
+    printf '%s\n' "${MACHINE_NAME}" > "${RUN_DIR}/machine-name"
+    printf '%s\n' "${INVOCATION_ID}" > "${RUN_DIR}/invocation-id"
+
+    setup_network
+
+    STAGE1_IMAGE="$(printf '%s' "$SPEC_STAGE1" | tr -d ' \t\r\n')"
+    if [ -z "$STAGE1_IMAGE" ]; then
+        STAGE1_IMAGE="$(resolve_default_stage1)"
+    fi
+    if [ ! -d "${MACHINES_DIR}/${STAGE1_IMAGE}" ]; then
+        die "Stage 1 image ${STAGE1_IMAGE} not found in ${MACHINES_DIR}"
+    fi
+    STAGE1_LOWER="$(readlink -f "${MACHINES_DIR}/${STAGE1_IMAGE}")"
+    printf '%s\n' "$(image_version "${STAGE1_LOWER}")" > "${RUN_DIR}/stage1-version"
+
+    STAGE1_ROOT="${RUN_DIR}/stage1"
+    mount_overlay "${STAGE1_LOWER}" "${RUN_DIR}/stage1-upper" "${RUN_DIR}/stage1-work" "${STAGE1_ROOT}"
+    emit_stage1_supervisor
+
+    printf '%s\n' "${POD_HOSTNAME}" > "${STAGE1_ROOT}/etc/hostname"
+    printf '%s\n' "${POD_MACHINE_ID}" > "${STAGE1_ROOT}/etc/machine-id"
+
+    rm -f "${STAGE1_ROOT}/etc/resolv.conf"
+    if [ -n "$SPEC_DNS" ]; then
+        : > "${STAGE1_ROOT}/etc/resolv.conf"
+        old_ifs="$IFS"; set -f; IFS=','
+        for srv in $(printf '%s' "$SPEC_DNS" | tr -d ' \t\r\n'); do
+            [ -n "$srv" ] || continue
+            printf 'nameserver %s\n' "$srv" >> "${STAGE1_ROOT}/etc/resolv.conf"
+        done
+        IFS="$old_ifs"; set +f
+    else
+        cp /etc/resolv.conf "${STAGE1_ROOT}/etc/resolv.conf"
+    fi
+    cp "${STAGE1_ROOT}/etc/resolv.conf" "${RUN_DIR}/resolv.conf"
+
+    mkdir -p -m 0755 "${RUN_DIR}/vol" "${STAGE1_ROOT}/vol"
+    if [ -n "$SPEC_VOLS" ]; then
+        while IFS= read -r vol_line || [ -n "$vol_line" ]; do
+            [ -n "$vol_line" ] || continue
+            v_name="${vol_line%%:*}"
+            v_opts="${vol_line#*:}"
+            vdir="${RUN_DIR}/vol/${v_name}"
+            mode="0755" uid="0" gid="0"
+            old_ifs="$IFS"; set -f; IFS=','
+            for pair in $(printf '%s' "$v_opts" | tr -d ' \t\r\n'); do
+                k="${pair%%=*}"; v="${pair#*=}"
+                case "$k" in
+                    mode) mode="$v" ;;
+                    uid)  uid="$v" ;;
+                    gid)  gid="$v" ;;
+                esac
+            done
+            IFS="$old_ifs"; set +f
+            mkdir -p "$vdir"
+            chmod "$mode" "$vdir"
+            if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
+                printf 'vol %s mode=%s uid=%s gid=%s\n' "$v_name" "$mode" "$uid" "$gid" >> "${RUN_DIR}/stage-only-vols.log"
+            else
+                chown "${uid}:${gid}" "$vdir"
+            fi
+        done <<EOF
+${SPEC_VOLS}
+EOF
+    fi
+
+    MESH_ENABLED=0
+    if [ -n "${POD_MESH_NODES:-}" ] || [ -n "${POD_MESH_ANCHORS:-}" ]; then
+        MESH_ENABLED=1
+    fi
+
+    NSPAWN_HOST_BINDS=""
+    if [ -n "$SPEC_HOST_BINDS" ]; then
+        while IFS= read -r bind_line || [ -n "$bind_line" ]; do
+            [ -n "$bind_line" ] || continue
+            src="" dst="" ro="false"
+            old_ifs="$IFS"; set -f; IFS=','
+            for pair in $(printf '%s' "$bind_line" | tr -d ' \t\r\n'); do
+                k="${pair%%=*}"; v="${pair#*=}"
+                case "$k" in
+                    src) src="$v" ;;
+                    dst) dst="$v" ;;
+                    ro)  ro="$v" ;;
+                esac
+            done
+            IFS="$old_ifs"; set +f
+            if [ "$MESH_ENABLED" -eq 1 ] && [ "$dst" = "/vol/conf" ] && [ -f "${src}/frr.conf" ]; then
+                if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
+                    printf 'compose-frr src=%s dst=/run/systemd-pod-mesh-frr\n' "${src}" >> "${RUN_DIR}/stage-only-hooks.log"
+                else
+                    /usr/lib/systemd/pod-mesh-ctl compose-frr --src "${src}" --dst /run/systemd-pod-mesh-frr </dev/null
+                fi
+                src="/run/systemd-pod-mesh-frr"
+            fi
+            if [ -d "$src" ] || [ "$src" = "/run/systemd-pod-mesh-frr" ]; then
+                mkdir -p "${STAGE1_ROOT}${dst}"
+            else
+                mkdir -p "${STAGE1_ROOT}${dst%/*}"
+                touch "${STAGE1_ROOT}${dst}"
+            fi
+            if [ "$ro" = "true" ]; then
+                NSPAWN_HOST_BINDS="${NSPAWN_HOST_BINDS} --bind-ro=${src}:${dst}"
+            else
+                NSPAWN_HOST_BINDS="${NSPAWN_HOST_BINDS} --bind=${src}:${dst}"
+            fi
+        done <<EOF
+${SPEC_HOST_BINDS}
+EOF
+    fi
+
+    NEED_SETUID_CAPS=0
+    NEED_SETPCAP=0
+    OS_APPS=""
+    OS_SEEN=","
+    OS_VER=""
+    NSPAWN_APP_BINDS=""
+    mkdir -p "${STAGE1_ROOT}/opt/stage2"
+    ensure_stage1_shell_alias "stage1" "/bin/bash"
+
+    parse_spec_file "${CRED_DIR}/pod.spec" stage2
 
     if [ -n "$OS_APPS" ]; then
         os_pretty="Debian GNU/Linux" os_name="Debian GNU/Linux"
@@ -851,17 +1308,16 @@ EOF
     mkdir -p "${STAGE1_ROOT}/etc/systemd/journald.conf.d"
     printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=64M\nRuntimeMaxFileSize=8M\n' \
         > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/10-pod.conf"
-    if [ -f "${CRED_DIR}/pod.journal" ]; then
-        IFS= read -r j_first < "${CRED_DIR}/pod.journal" || true
+    if [ -n "$SPEC_JOURNAL" ]; then
+        j_first="$(printf '%s\n' "$SPEC_JOURNAL" | head -n 1)"
         case "$(printf '%s' "$j_first" | tr -d ' \t\r')" in
             '[Journal]')
-                tr -d '\r' < "${CRED_DIR}/pod.journal" > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/20-credential.conf"
+                printf '%s\n' "$SPEC_JOURNAL" | tr -d '\r' > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/20-credential.conf"
                 ;;
             *)
                 {
                     printf '[Journal]\n'
-                    tr -d '\r' < "${CRED_DIR}/pod.journal"
-                    printf '\n'
+                    printf '%s\n' "$SPEC_JOURNAL" | tr -d '\r'
                 } > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/20-credential.conf"
                 ;;
         esac
@@ -869,27 +1325,31 @@ EOF
     printf '[Journal]\nStorage=volatile\n' \
         > "${STAGE1_ROOT}/etc/systemd/journald.conf.d/90-volatile.conf"
 
-    if [ -L "/run/log/journal/${POD_MACHINE_ID}" ]; then
-        rm -f "/run/log/journal/${POD_MACHINE_ID}"
-    fi
-    if [ -d "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ] && [ ! -L "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ]; then
-        if [ ! -e "/run/log/journal/${POD_MACHINE_ID}" ]; then
-            mv "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" "/run/log/journal/${POD_MACHINE_ID}"
-        else
-            rm -rf "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
+    if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
+        mkdir -p "${STAGE1_ROOT}/run/log/journal/${POD_MACHINE_ID}"
+    else
+        if [ -L "/run/log/journal/${POD_MACHINE_ID}" ]; then
+            rm -f "/run/log/journal/${POD_MACHINE_ID}"
         fi
-    fi
-    mkdir -p "/run/log/journal/${POD_MACHINE_ID}" "${STAGE1_ROOT}/run/log/journal/${POD_MACHINE_ID}"
-    if [ ! -L "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ] || [ "$(readlink "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}")" != "${POD_MACHINE_ID}" ]; then
-        ln -sfn "${POD_MACHINE_ID}" "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
-    fi
-    if [ -d /var/log/journal ]; then
-        rm -rf "/var/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" "/var/log/journal/${POD_MACHINE_ID}"
+        if [ -d "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ] && [ ! -L "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ]; then
+            if [ ! -e "/run/log/journal/${POD_MACHINE_ID}" ]; then
+                mv "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" "/run/log/journal/${POD_MACHINE_ID}"
+            else
+                rm -rf "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
+            fi
+        fi
+        mkdir -p "/run/log/journal/${POD_MACHINE_ID}" "${STAGE1_ROOT}/run/log/journal/${POD_MACHINE_ID}"
+        if [ ! -L "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" ] || [ "$(readlink "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}")" != "${POD_MACHINE_ID}" ]; then
+            ln -sfn "${POD_MACHINE_ID}" "/run/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}"
+        fi
+        if [ -d /var/log/journal ]; then
+            rm -rf "/var/log/journal/${HOST_MACHINE_ID}.${MACHINE_NAME}" "/var/log/journal/${POD_MACHINE_ID}"
+        fi
     fi
 
     POD_CAPS="CAP_NET_RAW,CAP_NET_ADMIN,CAP_NET_BIND_SERVICE,CAP_SYS_ADMIN"
-    if [ -f "${CRED_DIR}/pod.caps" ]; then
-        custom_caps="$(read_trim "${CRED_DIR}/pod.caps")"
+    if [ -n "$SPEC_CAPS" ]; then
+        custom_caps="$(printf '%s' "$SPEC_CAPS" | tr -d ' \t\r\n')"
         if [ -n "$custom_caps" ]; then
             case ",${custom_caps}," in
                 *,CAP_SYS_ADMIN,*) POD_CAPS="$custom_caps" ;;
@@ -914,6 +1374,28 @@ EOF
 
     export SYSTEMD_NSPAWN_LOCK=0 SYSTEMD_NSPAWN_SECCOMP=0
 
+    if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
+        # shellcheck disable=SC2086
+        printf '%s\n' \
+            --quiet \
+            --keep-unit \
+            --boot \
+            --notify-ready=yes \
+            --register=yes \
+            --link-journal=no \
+            "--capability=${POD_CAPS}" \
+            "--machine=${MACHINE_NAME}" \
+            "--hostname=${POD_HOSTNAME}" \
+            "--uuid=${POD_MACHINE_ID}" \
+            "--directory=${STAGE1_ROOT}" \
+            "--bind=${RUN_DIR}/vol:/vol" \
+            $NSPAWN_APP_BINDS \
+            $NSPAWN_HOST_BINDS \
+            "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}" \
+            > "${RUN_DIR}/nspawn.argv"
+        return 0
+    fi
+
     # shellcheck disable=SC2086
     exec /usr/bin/systemd-nspawn \
         --quiet \
@@ -935,332 +1417,32 @@ EOF
 
 # ---- Transient pod CLI generator: execute ----
 
-quote_systemd_arg() {
-    if [ -z "$1" ]; then
-        printf '""'
-        return 0
-    fi
-    q_pct="$(printf '%s' "$1" | sed 's/%/%%/g')"
-    case "$q_pct" in
-        *[[:space:]]*|*\"*|*\'*|*\\*|*\;*|*\$*|*\`*|*\|*)
-            printf '"%s"' "$(printf '%s' "$q_pct" | sed 's/\\/\\\\/g; s/"/\\"/g')"
-            ;;
-        *)
-            printf '%s' "$q_pct"
-            ;;
-    esac
-}
-
-validate_app_name() {
-    if ! printf '%s' "$1" | grep -Eq '^[a-z][a-z0-9_-]{0,30}$'; then
-        die "pod-runtime execute: invalid application name '$1'"
-    fi
-    case "$1" in
-        root|stage1|nobody|messagebus|systemd-*|pod-uid-*|pod-gid-*)
-            die "pod-runtime execute: application name '$1' is reserved by Stage 1"
-            ;;
-    esac
-    case " ${SEEN_APPS} " in
-        *" $1 "*)
-            die "pod-runtime execute: duplicate application name '$1' in pod"
-            ;;
-    esac
-    SEEN_APPS="${SEEN_APPS:+${SEEN_APPS} }$1"
-}
-
 cmd_execute() {
-    PLAN_OUT="" SEEN_APPS="" priv_net=0 vol_ro_list=" " vol_dst_map="" journal_ini="" sysctl_ini=""
-    cur_app="" cur_img="" unit_ini="" svc_ini="" cur_binds="" cur_ro_binds="" cur_has_exec=0
-
-    emit_cred() {
-        escaped_val="$(printf '%s' "$2" \
-            | sed 's/\\/\\\\/g; s/ /\\x20/g; s/\t/\\x09/g; s/\*/\\x2a/g; s/?/\\x3f/g; s/\[/\\x5b/g' \
-            | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }')"
-        PLAN_OUT="${PLAN_OUT}${PLAN_OUT:+${nl}}-p${nl}SetCredential=$1:${escaped_val}"
-    }
-
-    require_open_app() {
-        if [ -z "$cur_img" ]; then
-            die "pod-runtime execute: application option '$1' must follow an image name"
-        fi
-    }
-
-    append_svc() {
-        case "${1%%=*}" in
-            ExecStart)
-                if [ "$cur_has_exec" -eq 0 ]; then
-                    svc_ini="${svc_ini}${svc_ini:+${nl}}ExecStart="
-                    cur_has_exec=1
-                fi
+    spec_reset validate
+    spec_val=""
+    have_spec_arg=0
+    for arg in "$@"; do
+        case "$arg" in
+            *"${nl}"*)
+                die "pod-runtime execute: raw newline is not allowed in argument"
                 ;;
         esac
-        svc_ini="${svc_ini}${svc_ini:+${nl}}$1"
-    }
-
-    append_directive() {
-        require_open_app "$1"
-        d_key="${1%%=*}"
-        case "$d_key" in
-            Unit.*)
-                unit_ini="${unit_ini}${unit_ini:+${nl}}${1#Unit.}"
-                ;;
-            Service.*)
-                append_svc "${1#Service.}"
-                ;;
-            *.*)
-                die "pod-runtime execute: unknown directive section '${d_key%%.*}' in '$1' (use Unit. or Service.)"
-                ;;
-            *)
-                append_svc "$1"
-                ;;
-        esac
-    }
-
-    flush_app() {
-        [ -n "$cur_img" ] || return 0
-        if [ -z "$cur_app" ]; then
-            cur_app="$(printf '%s' "$cur_img" | sed 's/[-_].*$//')"
-            [ -n "$cur_app" ] || cur_app="app"
+        spec_step "$arg"
+        esc_arg="$(escape_spec_arg "$arg")"
+        if [ "$have_spec_arg" -eq 0 ]; then
+            spec_val="$esc_arg"
+            have_spec_arg=1
+        else
+            spec_val="${spec_val}\\n${esc_arg}"
         fi
-        validate_app_name "$cur_app"
-
-        if [ -n "$cur_binds" ]; then
-            svc_ini="${svc_ini}${svc_ini:+${nl}}BindPaths=${cur_binds}"
-        fi
-        if [ -n "$cur_ro_binds" ]; then
-            svc_ini="${svc_ini}${svc_ini:+${nl}}BindReadOnlyPaths=${cur_ro_binds}"
-        fi
-
-        payload="${cur_img}"
-        if [ -n "$unit_ini" ]; then
-            payload="${payload}${nl}[Unit]${nl}${unit_ini}"
-        fi
-        if [ -n "$svc_ini" ]; then
-            payload="${payload}${nl}[Service]${nl}${svc_ini}"
-        fi
-        emit_cred "pod.app.${cur_app}" "${payload}"
-        cur_app="" cur_img="" unit_ini="" svc_ini="" cur_binds="" cur_ro_binds="" cur_has_exec=0
-    }
-
-    while [ "$#" -gt 0 ]; do
-        tok="$1"; shift
-        case "$tok" in
-            ---)
-                flush_app
-                ;;
-            --)
-                require_open_app "--"
-                exec_cmd=""
-                while [ "$#" -gt 0 ] && [ "$1" != "---" ]; do
-                    exec_cmd="${exec_cmd:+${exec_cmd} }$(quote_systemd_arg "$1")"
-                    shift
-                done
-                if [ -z "$exec_cmd" ]; then
-                    die "pod-runtime execute: '--' requires a command"
-                fi
-                append_directive "ExecStart=${exec_cmd}"
-                if [ "${1:-}" = "---" ]; then
-                    shift
-                    flush_app
-                fi
-                ;;
-            --net=host)
-                priv_net=0
-                ;;
-            --net=private|-n)
-                priv_net=1
-                ;;
-            --net=*)
-                priv_net=1
-                n_val="${tok#--net=}"
-                n_id="${n_val%%:*}"
-                n_spec="${n_val#*:}"
-                if [ -z "$n_id" ] || [ "$n_id" = "$n_val" ]; then
-                    die "pod-runtime execute: --net requires <id>:<k=v,...>, 'private', or 'host'"
-                fi
-                emit_cred "net.if.${n_id}" "$n_spec"
-                ;;
-            --dns=*)      emit_cred "net.dns" "${tok#*=}" ;;
-            --sysctl=*)
-                priv_net=1
-                sc_lines="$(printf '%s' "${tok#*=}" | tr ',' '\n')"
-                sysctl_ini="${sysctl_ini}${sysctl_ini:+${nl}}${sc_lines}"
-                ;;
-            --hostname=*) emit_cred "pod.hostname" "${tok#*=}" ;;
-            --stage1=*)   emit_cred "pod.stage1" "${tok#*=}" ;;
-            --caps=*)     emit_cred "pod.caps" "${tok#*=}" ;;
-            --journal=*)
-                j_lines="$(printf '%s' "${tok#*=}" | tr ',' '\n')"
-                journal_ini="${journal_ini}${journal_ini:+${nl}}${j_lines}"
-                ;;
-            --volume=*)
-                v_spec="${tok#--volume=}"
-                v_name="${v_spec%%,*}"
-                v_rest="${v_spec#*,}"
-                if [ -z "$v_name" ] || [ "$v_name" = "$v_spec" ]; then
-                    die "pod-runtime execute: invalid --volume specification '${v_spec}'"
-                fi
-                v_kind="empty" v_src="" v_dst="" v_ro="false" v_mode="0755" v_uid="0" v_gid="0"
-                old_ifs="$IFS"; set -f; IFS=','
-                for pair in $v_rest; do
-                    k="${pair%%=*}"; v="${pair#*=}"
-                    case "$k" in
-                        kind)        v_kind="$v" ;;
-                        source|src)  v_src="$v" ;;
-                        target|dst)  v_dst="$v" ;;
-                        readOnly|ro) v_ro="$v" ;;
-                        mode)        v_mode="$v" ;;
-                        uid)         v_uid="$v" ;;
-                        gid)         v_gid="$v" ;;
-                    esac
-                done
-                IFS="$old_ifs"; set +f
-                if [ "$v_kind" = "host" ]; then
-                    if [ -z "$v_src" ]; then
-                        die "pod-runtime execute: host volume '${v_name}' requires source=<path>"
-                    fi
-                    [ -n "$v_dst" ] || v_dst="/vol/${v_name}"
-                    emit_cred "host.bind.${v_name}" "src=${v_src},dst=${v_dst},ro=${v_ro}"
-                    vol_dst_map="${vol_dst_map}${vol_dst_map:+${nl}}${v_name}=${v_dst}"
-                    if [ "$v_ro" = "true" ]; then
-                        vol_ro_list="${vol_ro_list}${v_name} "
-                    fi
-                else
-                    emit_cred "vol.${v_name}" "mode=${v_mode},uid=${v_uid},gid=${v_gid}"
-                    vol_dst_map="${vol_dst_map}${vol_dst_map:+${nl}}${v_name}=/vol/${v_name}"
-                fi
-                ;;
-            --name=*)
-                require_open_app "$tok"
-                cur_app="${tok#*=}"
-                ;;
-            --mount=*)
-                require_open_app "$tok"
-                m_vol="" m_dst="" m_ro="false"
-                old_ifs="$IFS"; set -f; IFS=','
-                for pair in ${tok#--mount=}; do
-                    k="${pair%%=*}"; v="${pair#*=}"
-                    case "$k" in
-                        volume)      m_vol="$v" ;;
-                        target|dst)  m_dst="$v" ;;
-                        readOnly|ro) m_ro="$v" ;;
-                    esac
-                done
-                IFS="$old_ifs"; set +f
-                if [ -z "$m_vol" ] || [ -z "$m_dst" ]; then
-                    die "pod-runtime execute: --mount requires volume=<name>,target=<path>"
-                fi
-                m_src="$(printf '%s\n' "$vol_dst_map" | awk -F= -v k="$m_vol" '$1 == k {print substr($0, index($0, "=") + 1); exit}')"
-                m_src="${m_src:-/vol/$m_vol}"
-                case "$vol_ro_list" in *" ${m_vol} "*) m_ro="true" ;; esac
-                if [ "$m_ro" = "true" ]; then
-                    cur_ro_binds="${cur_ro_binds:+${cur_ro_binds} }${m_src}:${m_dst}"
-                else
-                    cur_binds="${cur_binds:+${cur_binds} }${m_src}:${m_dst}"
-                fi
-                ;;
-            --bind=*)
-                require_open_app "$tok"
-                cur_binds="${cur_binds:+${cur_binds} }${tok#*=}"
-                ;;
-            --bind-ro=*)
-                require_open_app "$tok"
-                cur_ro_binds="${cur_ro_binds:+${cur_ro_binds} }${tok#*=}"
-                ;;
-            --after=*|--before=*|--requires=*)
-                u_val="${tok#*=}"
-                case "$u_val" in *.service) ;; *) u_val="${u_val}.service" ;; esac
-                case "${tok%%=*}" in
-                    --after)    append_directive "Unit.After=${u_val}" ;;
-                    --before)   append_directive "Unit.Before=${u_val}" ;;
-                    --requires) append_directive "Unit.Requires=${u_val}" ;;
-                esac
-                ;;
-            --memory=*)      append_directive "MemoryMax=${tok#*=}" ;;
-            --memory-high=*) append_directive "MemoryHigh=${tok#*=}" ;;
-            --no-swap)       append_directive "MemorySwapMax=0" ;;
-            --oom-policy=*)  append_directive "OOMPolicy=${tok#*=}" ;;
-            --cpu=*)         append_directive "CPUQuota=${tok#*=}" ;;
-            --tasks=*)       append_directive "TasksMax=${tok#*=}" ;;
-            --user=*)        append_directive "User=${tok#*=}" ;;
-            --group=*)       append_directive "Group=${tok#*=}" ;;
-            --working-dir=*) append_directive "WorkingDirectory=${tok#*=}" ;;
-            --read-only)
-                append_directive "ProtectSystem=strict"
-                append_directive "ProtectHome=read-only"
-                append_directive "TemporaryFileSystem=/tmp:mode=1777"
-                ;;
-            --fail-pod)
-                append_directive "Restart=no"
-                append_directive "Unit.FailureAction=exit"
-                append_directive "Unit.FailureActionExitStatus=1"
-                ;;
-            --exec=*)        append_directive "ExecStart=${tok#*=}" ;;
-            --app-caps=*)
-                ac_raw="${tok#*=}"
-                if [ -z "$ac_raw" ] || [ "$ac_raw" = "none" ]; then
-                    append_directive "CapabilityBoundingSet="
-                    append_directive "AmbientCapabilities="
-                else
-                    ac_sp="$(printf '%s' "$ac_raw" | tr ',' ' ')"
-                    append_directive "CapabilityBoundingSet=${ac_sp}"
-                    append_directive "AmbientCapabilities=${ac_sp}"
-                fi
-                ;;
-            --env=*)
-                env_raw="${tok#--env=}"
-                case "$env_raw" in
-                    *=*)
-                        if ! printf '%s' "${env_raw%%=*}" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
-                            die "pod-runtime execute: invalid environment variable name in '${tok}'"
-                        fi
-                        ;;
-                    *)
-                        die "pod-runtime execute: '--env=' requires KEY=VALUE"
-                        ;;
-                esac
-                append_directive "Environment=\"$(printf '%s' "$env_raw" | sed 's/%/%%/g; s/\\/\\\\/g; s/"/\\"/g')\""
-                ;;
-            --directive=*)
-                case "${tok#*=}" in
-                    *=*) append_directive "${tok#*=}" ;;
-                    *)   die "pod-runtime execute: '--directive=' requires Key=Value" ;;
-                esac
-                ;;
-            -*)
-                die "pod-runtime execute: unknown option '${tok}'"
-                ;;
-            *=*)
-                flush_app
-                cur_app="${tok%%=*}"
-                cur_img="${tok#*=}"
-                if [ -z "$cur_app" ] || [ -z "$cur_img" ]; then
-                    die "pod-runtime execute: invalid <app>=<image> specification '${tok}'"
-                fi
-                ;;
-            *)
-                flush_app
-                cur_img="$tok"
-                ;;
-        esac
     done
-
-    flush_app
-    if [ -n "$sysctl_ini" ]; then
-        emit_cred "net.sysctl" "$sysctl_ini"
-    fi
-    if [ -n "$journal_ini" ]; then
-        emit_cred "pod.journal" "[Journal]${nl}${journal_ini}"
-    fi
-    if [ -z "$SEEN_APPS" ]; then
-        die "pod-runtime execute: at least one Stage 2 application image is required"
-    fi
+    spec_finish
 
     printf -- '--collect\n'
     if [ "$priv_net" -eq 1 ]; then
         printf -- '-p\nPrivateNetwork=yes\n'
     fi
-    printf '%s\n/usr/lib/systemd/pod-runtime\nstart\n' "$PLAN_OUT"
+    printf -- '-p\nSetCredential=pod.spec:%s\n/usr/lib/systemd/pod-runtime\nstart\n' "$spec_val"
 }
 
 # ---- Image lifecycle: seal, import, gc ----
