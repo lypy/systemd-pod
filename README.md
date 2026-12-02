@@ -327,28 +327,24 @@ To solve both problems, `systemd-pod` supports a **hub-and-spoke** topology with
 
 ```mermaid
 flowchart TB
-    Net[Network Layer]
+    Net[Network]
 
-    subgraph Anchors[Anchor Hubs]
-        A1[Anchor 1]
-        A2[Anchor 2]
+    subgraph Mesh[Mesh]
+        direction TB
+        subgraph Anchors[Anchors]
+            direction LR
+            A1[Anchor 1] <-.->|mesh-hubs| A2[Anchor 2]
+        end
+
+        subgraph Spokes[Spokes]
+            W1[Spoke 1]
+            W2[Spoke 2]
+        end
+
+        Anchors -.->|mesh-spokes| Spokes
     end
 
-    subgraph Spokes[Workload Spokes]
-        W1[Spoke 1]
-        W2[Spoke 2]
-    end
-
-    Net --- A1
-    Net --- A2
-    Net --- W1
-    Net --- W2
-
-    A1 <-.->|mesh-hubs| A2
-    W1 -.->|mesh-spokes| A1
-    W1 -.-> A2
-    W2 -.-> A1
-    W2 -.->|mesh-spokes| A2
+    Net --- Mesh
 ```
 
 #### How BGP state distribution works between hubs and spokes
