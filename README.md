@@ -325,21 +325,30 @@ To solve both problems, `systemd-pod` supports a **hub-and-spoke** topology with
 * **Anchor hubs (`role: anchor`):** A fixed triad of core hosts listed in `POD_MESH_ANCHORS` (`2001:db8::1`, `2001:db8::2`, `2001:db8::3`). Anchors vote in quorum, peer with the other anchors, peer with all spokes, and run pods.
 * **Workload spokes (`role: spoke`):** Additional hosts (`2001:db8::4`, `2001:db8::5`, etc.) that run mobile pods and advertise capacity, but do not vote in quorum and never open BGP sessions to other spokes.
 
-```text
-      Workload Spokes                              Anchor Hubs (Quorum Triad)
-  (3 BGP sessions per spoke)                    (Relay state between all spokes)
+```mermaid
+flowchart TB
+    Net[Network Layer]
 
-  +------------------------+                    +------------------------------+
-  | Spoke 4 (2001:db8::4)  |-----+        +---->| Anchor 1 (2001:db8::1)       |<--+
-  +------------------------+     |        |     +------------------------------+   |
-                                 +--------+                    ^                   |
-  +------------------------+     |        |                    |                   |
-  | Spoke 5 (2001:db8::5)  |-----+--------+---->| Anchor 2 (2001:db8::2)       |   |
-  +------------------------+     |        |     +------------------------------+   |
-                                 |        |                    ^                   |
-  +------------------------+     |        |                    |                   |
-  | Spoke 6 (2001:db8::6)  |-----+        +---->| Anchor 3 (2001:db8::3)       |<--+
-  +------------------------+                    +------------------------------+
+    subgraph Anchors[Anchor Hubs]
+        A1[Anchor 1]
+        A2[Anchor 2]
+    end
+
+    subgraph Spokes[Workload Spokes]
+        W1[Spoke 1]
+        W2[Spoke 2]
+    end
+
+    Net --- A1
+    Net --- A2
+    Net --- W1
+    Net --- W2
+
+    A1 <-.->|mesh-hubs| A2
+    W1 -.->|mesh-spokes| A1
+    W1 -.-> A2
+    W2 -.-> A1
+    W2 -.->|mesh-spokes| A2
 ```
 
 #### How BGP state distribution works between hubs and spokes
@@ -349,6 +358,28 @@ To solve both problems, `systemd-pod` supports a **hub-and-spoke** topology with
 * **Spoke to Anchor (`mesh-hubs`):** Spokes advertise only their own locally originated records (empty `AS_PATH`, matching `^$`). A spoke never transits routes from one anchor hub back to another anchor hub.
 * **Anchor to Anchor (`mesh-hubs`):** Anchors advertise only their own locally originated records (`^$`) to the other anchors, because every anchor already receives spoke routes directly from each spoke.
 * **Anchor to Spoke (`mesh-spokes`):** Anchors advertise both their own records and any 1-hop records learned from other anchors or spokes (matching `^([0-9]+)?$`). When Spoke 4 claims a pod, all three anchors relay that claim down to Spoke 5 and Spoke 6 in one hop.
+
+#### Routing domains: unicast routes (SAFI 1) vs FlowSpec state (SAFI 133)
+
+`pod-bgp.service` runs two distinct BGP address families inside the same `bgpd` daemon, bridging the physical underlay and the leaderless cluster control plane:
+
+```mermaid
+flowchart TB
+    subgraph Unicast[SAFI 1: Unicast Routes]
+        direction LR
+        HostBGP[Host Routing] <-->|Loopbacks| Fabric[Underlay Fabric]
+        PodBGP[Pod Routing] -->|Service prefixes| Fabric
+    end
+
+    subgraph FlowSpec[SAFI 133: Control Plane]
+        direction LR
+        MeshBGP[FlowSpec Mesh] <-->|State NLRIs| Speaker[Node Speaker]
+        MeshBGP -->|BMP| Solver[Placement Solver]
+    end
+
+    HostBGP -.->|Underlay reachability| MeshBGP
+    Solver ==>|Elects pod| PodBGP
+```
 
 #### Adding spoke nodes to an existing 3-anchor cluster
 
