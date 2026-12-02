@@ -640,7 +640,7 @@ cmd_start() {
     done
 
     MESH_ENABLED=0
-    if [ -n "${POD_MESH_ANCHORS:-}" ]; then
+    if [ -n "${POD_MESH_NODES:-}" ] || [ -n "${POD_MESH_ANCHORS:-}" ]; then
         MESH_ENABLED=1
     fi
 

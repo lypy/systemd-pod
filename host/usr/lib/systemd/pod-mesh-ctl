@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import glob
+import inspect
 import json
 import os
 import re
@@ -43,6 +44,17 @@ MESH_FW_CHAIN: Final[str] = "POD-MESH-BGP"
 STAGE0_FLOOR_MEM_16M: Final[int] = 64
 STAGE0_FLOOR_CPU_PCT: Final[int] = 50
 DEFAULT_BGP_POD: Final[str] = "pod-bgp"
+DEFAULT_FANOUT_TRIADS: Final[int] = 32
+DEFAULT_EBGP_MULTIHOP_2LEVEL: Final[int] = 4
+DEFAULT_EBGP_MULTIHOP_SPILLOVER: Final[int] = 8
+SPILLOVER_DEFAULT_INTENT_MS: Final[int] = 3_000
+SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 32_000
+BMP_RIB_RESYNC_MS: Final[int] = 30_000
+BMP_STATS_INTERVAL_MS: Final[int] = 3_000
+TOMBSTONE_TOKENS: Final[frozenset[str]] = frozenset({"-", "none", "null", "tombstone"})
+SPILLOVER_LCOMM_DOWN: Final[str] = "4294967295:133:1"
+SPILLOVER_LCOMM_LATERAL: Final[str] = "4294967295:133:2"
+SPILLOVER_LCOMM_UP: Final[str] = "4294967295:133:3"
 BGP_MARKER: Final[bytes] = b"\xff" * 16
 BGP_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("!16sHB")
 BMP_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("!BIB")
@@ -492,6 +504,157 @@ def _validate_mesh_role(raw_role: str | None, self_v6: str, anchors: list[str], 
     return role
 
 
+def _parse_nodes_list(items: list[Any], source: str, field_name: str) -> list[str | None]:
+    out: list[str | None] = []
+    seen: set[str] = set()
+    for raw_item in items:
+        if raw_item is None:
+            out.append(None)
+            continue
+        t = str(raw_item).strip()
+        if not t:
+            continue
+        if t.lower() in TOMBSTONE_TOKENS:
+            out.append(None)
+            continue
+        try:
+            c = canon_ipv6(t.split("/")[0])
+        except (AddressValueError, ValueError) as exc:
+            raise SystemExit(f"Invalid entry '{t}' in {source} {field_name}: {exc}") from exc
+        if c in seen:
+            raise SystemExit(f"Duplicate entry '{c}' in {source} {field_name}")
+        seen.add(c)
+        out.append(c)
+    return out
+
+
+def compute_spillover_topology(
+    nodes: list[str | None],
+    self_v6: str,
+    fanout_triads: int = DEFAULT_FANOUT_TRIADS,
+) -> dict[str, Any]:
+    k = int(fanout_triads)
+    if k < 1:
+        raise ValueError(f"fanout_triads must be >= 1, got {k}")
+    max_nodes = 3 * (1 + k + k * k)
+    if len(nodes) > max_nodes:
+        raise ValueError(
+            f"Mesh node count {len(nodes)} exceeds 3-level cap {max_nodes} (fanout_triads={k})"
+        )
+
+    nodes_canon: list[str | None] = []
+    seen: set[str] = set()
+    for item in nodes:
+        if item is None:
+            nodes_canon.append(None)
+            continue
+        t = str(item).strip()
+        if not t or t.lower() in TOMBSTONE_TOKENS:
+            nodes_canon.append(None)
+            continue
+        c = canon_ipv6(t.split("/")[0])
+        if c in seen:
+            raise ValueError(f"Duplicate node {c} in mesh nodes")
+        seen.add(c)
+        nodes_canon.append(c)
+
+    self_canon = canon_ipv6(str(self_v6).split("/")[0])
+    try:
+        self_idx = nodes_canon.index(self_canon)
+    except ValueError as exc:
+        raise ValueError(f"self_v6 {self_canon} is not present in mesh nodes") from exc
+
+    anchors = [n for n in nodes_canon[:3] if n is not None]
+    if not anchors:
+        raise ValueError("Mesh nodes must contain at least one live anchor in slots 0..2")
+    spokes = [n for n in nodes_canon[3:] if n is not None]
+    spillover_active = len(nodes_canon) > 3 * (1 + k)
+
+    triad_idx = self_idx // 3
+    if triad_idx == 0:
+        tier = 0
+        role = "anchor"
+        triad_peers = [n for n in nodes_canon[:3] if n is not None and n != self_canon]
+        mesh_up: list[str] = []
+        if spillover_active:
+            l1_end = 3 * (1 + k)
+            mesh_down = [n for n in nodes_canon[3:l1_end] if n is not None]
+        else:
+            mesh_down = [n for n in nodes_canon[3:] if n is not None]
+    elif triad_idx <= k:
+        tier = 1
+        triad_peers = []
+        mesh_up = [n for n in nodes_canon[:3] if n is not None]
+        if spillover_active:
+            role = "relay"
+            child_start = 3 * (k + 1 + (triad_idx - 1) * k)
+            child_end = 3 * (k + 1 + triad_idx * k)
+            mesh_down = [n for n in nodes_canon[child_start:child_end] if n is not None]
+        else:
+            role = "spoke"
+            mesh_down = []
+    else:
+        tier = 2
+        role = "spoke"
+        triad_peers = []
+        parent_triad = 1 + ((triad_idx - (k + 1)) // k)
+        mesh_up = [
+            n
+            for n in nodes_canon[3 * parent_triad : 3 * (parent_triad + 1)]
+            if n is not None
+        ]
+        mesh_down = []
+
+    return {
+        "self_v6": self_canon,
+        "tier": tier,
+        "role": role,
+        "spillover_active": spillover_active,
+        "fanout_triads": k,
+        "nodes": nodes_canon,
+        "anchors": anchors,
+        "spokes": spokes,
+        "triad_peers": triad_peers,
+        "mesh_up": mesh_up,
+        "mesh_down": mesh_down,
+    }
+
+
+def _resolve_mesh_topology(cfg: dict[str, Any]) -> dict[str, Any]:
+    self_v6 = canon_ipv6(str(cfg["self_v6"]).split("/")[0])
+    fanout_triads = int(cfg.get("fanout_triads") or DEFAULT_FANOUT_TRIADS)
+    raw_nodes = cfg.get("nodes")
+    if isinstance(raw_nodes, list) and raw_nodes:
+        return compute_spillover_topology(raw_nodes, self_v6, fanout_triads=fanout_triads)
+
+    anchors = [canon_ipv6(str(a).split("/")[0]) for a in cfg.get("anchors", [])]
+    spokes = [canon_ipv6(str(s).split("/")[0]) for s in cfg.get("spokes", []) if canon_ipv6(str(s).split("/")[0]) not in anchors]
+    role = str(cfg.get("role") or ("anchor" if self_v6 in anchors else "spoke")).strip().lower()
+    if role == "anchor":
+        tier = 0
+        triad_peers = [h for h in anchors if h != self_v6]
+        mesh_up: list[str] = []
+        mesh_down = [s for s in spokes if s != self_v6]
+    else:
+        tier = 1
+        triad_peers = []
+        mesh_up = [h for h in anchors if h != self_v6]
+        mesh_down = []
+    return {
+        "self_v6": self_v6,
+        "tier": tier,
+        "role": role,
+        "spillover_active": False,
+        "fanout_triads": fanout_triads,
+        "nodes": None,
+        "anchors": anchors,
+        "spokes": spokes,
+        "triad_peers": triad_peers,
+        "mesh_up": mesh_up,
+        "mesh_down": mesh_down,
+    }
+
+
 def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
     if not cfg_path.is_file():
         raise SystemExit(f"Mesh config file not found: {cfg_path}")
@@ -508,19 +671,37 @@ def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
         self_v6 = canon_ipv6(self_v6_raw.split("/")[0])
     except (AddressValueError, ValueError) as exc:
         raise SystemExit(f"Invalid 'self_v6' in {cfg_path}: {exc}") from exc
-    raw_anchors = raw.get("anchors")
-    if not isinstance(raw_anchors, list):
-        raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'anchors' list")
-    anchors = _dedup_canon_v6_list(raw_anchors, str(cfg_path), "anchors")
-    if not anchors:
-        raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'anchors' list")
-    raw_spokes = raw.get("spokes", [])
-    if raw_spokes is None:
-        raw_spokes = []
-    if not isinstance(raw_spokes, list):
-        raise SystemExit(f"Invalid 'spokes' in {cfg_path}: expected JSON list")
-    spokes = _dedup_canon_v6_list(raw_spokes, str(cfg_path), "spokes")
-    role = _validate_mesh_role(str(raw.get("role") or ""), self_v6, anchors, str(cfg_path))
+
+    fanout_triads = int(raw.get("fanout_triads", DEFAULT_FANOUT_TRIADS))
+    nodes_slots: list[str | None] | None = None
+    spillover_active = False
+    if raw.get("nodes") is not None:
+        if not isinstance(raw.get("nodes"), list):
+            raise SystemExit(f"Invalid 'nodes' in {cfg_path}: expected JSON list")
+        nodes_slots = _parse_nodes_list(raw["nodes"], str(cfg_path), "nodes")
+        try:
+            topo = compute_spillover_topology(nodes_slots, self_v6, fanout_triads=fanout_triads)
+        except ValueError as exc:
+            raise SystemExit(f"Invalid mesh topology in {cfg_path}: {exc}") from exc
+        anchors = topo["anchors"]
+        spokes = topo["spokes"]
+        role = topo["role"]
+        spillover_active = bool(topo["spillover_active"])
+    else:
+        raw_anchors = raw.get("anchors")
+        if not isinstance(raw_anchors, list):
+            raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'anchors' list")
+        anchors = _dedup_canon_v6_list(raw_anchors, str(cfg_path), "anchors")
+        if not anchors:
+            raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'anchors' list")
+        raw_spokes = raw.get("spokes", [])
+        if raw_spokes is None:
+            raw_spokes = []
+        if not isinstance(raw_spokes, list):
+            raise SystemExit(f"Invalid 'spokes' in {cfg_path}: expected JSON list")
+        spokes = _dedup_canon_v6_list(raw_spokes, str(cfg_path), "spokes")
+        role = _validate_mesh_role(str(raw.get("role") or ""), self_v6, anchors, str(cfg_path))
+
     raw_asn = raw.get("local_asn")
     local_asn = int(raw_asn) if raw_asn is not None and str(raw_asn).strip() != "" else None
     speaker_v6_raw = str(raw.get("local_speaker_v6") or "fd00::2").strip()
@@ -528,10 +709,22 @@ def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
         speaker_v6 = canon_ipv6(speaker_v6_raw)
     except (AddressValueError, ValueError) as exc:
         raise SystemExit(f"Invalid 'local_speaker_v6' in {cfg_path}: {exc}") from exc
+
+    default_intent_ms = SPILLOVER_DEFAULT_INTENT_MS if spillover_active else 1_500
+    default_takeover_ms = SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS if spillover_active else 26_000
+    default_multihop = DEFAULT_EBGP_MULTIHOP_SPILLOVER if spillover_active else DEFAULT_EBGP_MULTIHOP_2LEVEL
+    intent_ms = int(raw["intent_ms"]) if raw.get("intent_ms") is not None else default_intent_ms
+    takeover_hold_ms = int(raw["takeover_hold_ms"]) if raw.get("takeover_hold_ms") is not None else default_takeover_ms
+    ebgp_multihop = int(raw["ebgp_multihop"]) if raw.get("ebgp_multihop") is not None else default_multihop
+
     return {
         "self_v6": self_v6,
         "anchors": anchors,
         "spokes": spokes,
+        "nodes": nodes_slots,
+        "fanout_triads": fanout_triads,
+        "ebgp_multihop": ebgp_multihop,
+        "spillover_active": spillover_active,
         "role": role,
         "reserve_mem_mb": int(raw.get("reserve_mem_mb", 1024)),
         "reserve_cpu_pct": int(raw.get("reserve_cpu_pct", 50)),
@@ -547,8 +740,8 @@ def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
         "pre_withdraw_hook": str(raw.get("pre_withdraw_hook") or "").strip(),
         "lease_ms": int(raw.get("lease_ms", 12_000)),
         "fence_stop_ms": int(raw.get("fence_stop_ms", 5_000)),
-        "intent_ms": int(raw.get("intent_ms", 1_500)),
-        "takeover_hold_ms": int(raw.get("takeover_hold_ms", 26_000)),
+        "intent_ms": intent_ms,
+        "takeover_hold_ms": takeover_hold_ms,
         "gr_restart_sec": int(raw.get("gr_restart_sec", 15)),
         "health_interval_ms": int(raw.get("health_interval_ms", 5_000)),
         "health_startup_grace_ms": int(raw.get("health_startup_grace_ms", 45_000)),
@@ -571,18 +764,35 @@ def load_mesh_config() -> dict[str, Any]:
     unit_env = parsed[0] if parsed is not None else {}
 
     raw_self = unit_env.get("POD_MESH_SELF_V6", "").strip()
+    raw_nodes = unit_env.get("POD_MESH_NODES", "").strip()
     raw_anchors = unit_env.get("POD_MESH_ANCHORS", "").strip()
-    if raw_self and raw_anchors:
+    if raw_self and (raw_nodes or raw_anchors):
         try:
             self_v6 = canon_ipv6(raw_self.split("/")[0])
         except (AddressValueError, ValueError) as exc:
             raise SystemExit(f"Invalid 'POD_MESH_SELF_V6' in {bgp_unit}: {exc}") from exc
-        anchors = _dedup_canon_v6_list(re.split(r"[,\s]+", raw_anchors), bgp_unit, "POD_MESH_ANCHORS")
-        if not anchors:
-            raise SystemExit(f"Incomplete mesh config in {bgp_unit}: missing non-empty 'POD_MESH_ANCHORS'")
-        raw_spokes = unit_env.get("POD_MESH_SPOKES", "").strip()
-        spokes = _dedup_canon_v6_list(re.split(r"[,\s]+", raw_spokes), bgp_unit, "POD_MESH_SPOKES") if raw_spokes else []
-        role = _validate_mesh_role(unit_env.get("POD_MESH_ROLE", ""), self_v6, anchors, bgp_unit)
+
+        fanout_triads = _env_int(unit_env, "POD_MESH_FANOUT_TRIADS", DEFAULT_FANOUT_TRIADS)
+        nodes_slots: list[str | None] | None = None
+        spillover_active = False
+        if raw_nodes:
+            nodes_slots = _parse_nodes_list(re.split(r"[,\s]+", raw_nodes), bgp_unit, "POD_MESH_NODES")
+            try:
+                topo = compute_spillover_topology(nodes_slots, self_v6, fanout_triads=fanout_triads)
+            except ValueError as exc:
+                raise SystemExit(f"Invalid POD_MESH_NODES in {bgp_unit}: {exc}") from exc
+            anchors = topo["anchors"]
+            spokes = topo["spokes"]
+            role = topo["role"]
+            spillover_active = bool(topo["spillover_active"])
+        else:
+            anchors = _dedup_canon_v6_list(re.split(r"[,\s]+", raw_anchors), bgp_unit, "POD_MESH_ANCHORS")
+            if not anchors:
+                raise SystemExit(f"Incomplete mesh config in {bgp_unit}: missing non-empty 'POD_MESH_ANCHORS'")
+            raw_spokes = unit_env.get("POD_MESH_SPOKES", "").strip()
+            spokes = _dedup_canon_v6_list(re.split(r"[,\s]+", raw_spokes), bgp_unit, "POD_MESH_SPOKES") if raw_spokes else []
+            role = _validate_mesh_role(unit_env.get("POD_MESH_ROLE", ""), self_v6, anchors, bgp_unit)
+
         raw_asn = unit_env.get("POD_MESH_LOCAL_ASN", "").strip()
         local_asn = int(raw_asn) if raw_asn else None
         speaker_v6_raw = unit_env.get("POD_MESH_LOCAL_SPEAKER_V6", "").strip() or "fd00::2"
@@ -592,10 +802,19 @@ def load_mesh_config() -> dict[str, Any]:
             raise SystemExit(f"Invalid 'POD_MESH_LOCAL_SPEAKER_V6' in {bgp_unit}: {exc}") from exc
         raw_res_mem = unit_env.get("POD_MESH_RESERVE_MEM_MB", "").strip()
         raw_res_cpu = unit_env.get("POD_MESH_RESERVE_CPU_PCT", "").strip()
+
+        default_intent_ms = SPILLOVER_DEFAULT_INTENT_MS if spillover_active else 1_500
+        default_takeover_ms = SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS if spillover_active else 26_000
+        default_multihop = DEFAULT_EBGP_MULTIHOP_SPILLOVER if spillover_active else DEFAULT_EBGP_MULTIHOP_2LEVEL
+
         return {
             "self_v6": self_v6,
             "anchors": anchors,
             "spokes": spokes,
+            "nodes": nodes_slots,
+            "fanout_triads": fanout_triads,
+            "ebgp_multihop": _env_int(unit_env, "POD_MESH_EBGP_MULTIHOP", default_multihop),
+            "spillover_active": spillover_active,
             "role": role,
             "reserve_mem_mb": int(raw_res_mem) if raw_res_mem else None,
             "reserve_cpu_pct": int(raw_res_cpu) if raw_res_cpu else None,
@@ -611,8 +830,8 @@ def load_mesh_config() -> dict[str, Any]:
             "pre_withdraw_hook": unit_env.get("POD_MESH_PRE_WITHDRAW_HOOK", "").strip(),
             "lease_ms": _env_int(unit_env, "POD_MESH_LEASE_MS", 12_000),
             "fence_stop_ms": _env_int(unit_env, "POD_MESH_FENCE_STOP_MS", 5_000),
-            "intent_ms": _env_int(unit_env, "POD_MESH_INTENT_MS", 1_500),
-            "takeover_hold_ms": _env_int(unit_env, "POD_MESH_TAKEOVER_HOLD_MS", 26_000),
+            "intent_ms": _env_int(unit_env, "POD_MESH_INTENT_MS", default_intent_ms),
+            "takeover_hold_ms": _env_int(unit_env, "POD_MESH_TAKEOVER_HOLD_MS", default_takeover_ms),
             "gr_restart_sec": _env_int(unit_env, "POD_MESH_GR_RESTART_SEC", 15),
             "health_interval_ms": _env_int(unit_env, "POD_MESH_HEALTH_INTERVAL_MS", 5_000),
             "health_startup_grace_ms": _env_int(unit_env, "POD_MESH_HEALTH_STARTUP_GRACE_MS", 45_000),
@@ -623,8 +842,8 @@ def load_mesh_config() -> dict[str, Any]:
         return _load_mesh_config_json(MESH_JSON_PATH)
 
     raise SystemExit(
-        "Mesh configuration not found: set POD_MESH_SELF_V6 and POD_MESH_ANCHORS "
-        "on pod-bgp.service or provide POD_MESH_CONFIG"
+        "Mesh configuration not found: set POD_MESH_SELF_V6 and POD_MESH_NODES "
+        "(or POD_MESH_ANCHORS) on pod-bgp.service or provide POD_MESH_CONFIG"
     )
 
 
@@ -1216,6 +1435,453 @@ def read_bgp_pdu(fd: int) -> bytes | None:
     return hdr
 
 
+def _rule_key(rule: FlowSpecRule) -> tuple[IPv6Address, IPv6Address, ServiceKind, PodWireState]:
+    return (rule.dst, rule.src, rule.svc, rule.state)
+
+
+def decode_safi133_nlris(buf: bytes | bytearray | memoryview) -> list[FlowSpecRule]:
+    mv = memoryview(buf)
+    rules: list[FlowSpecRule] = []
+    pos = 0
+    total = len(mv)
+    while pos < total:
+        b0 = mv[pos]
+        if b0 < 0xF0:
+            nlri_len = b0
+            pos += 1
+        else:
+            if pos + 2 > total:
+                break
+            nlri_len = ((b0 & 0x0F) << 8) | mv[pos + 1]
+            pos += 2
+        if nlri_len <= 0 or pos + nlri_len > total:
+            break
+        body = mv[pos : pos + nlri_len]
+        pos += nlri_len
+
+        cpos = 0
+        body_len = len(body)
+        dst: IPv6Address | None = None
+        src: IPv6Address | None = None
+        state_v: int | None = None
+        svc_v: int | None = None
+        mem_v = 0
+        cpu_v = 0
+        valid = True
+
+        while cpos < body_len:
+            ctype = body[cpos]
+            cpos += 1
+            if ctype in (1, 2):
+                if cpos + 2 > body_len:
+                    valid = False
+                    break
+                plen = body[cpos]
+                poff = body[cpos + 1]
+                cpos += 2
+                if plen < poff or plen > 128:
+                    valid = False
+                    break
+                nbytes = ((plen - poff) + 7) // 8
+                if cpos + nbytes > body_len:
+                    valid = False
+                    break
+                raw_p = bytes(body[cpos : cpos + nbytes])
+                cpos += nbytes
+                if poff == 0:
+                    addr_bytes = raw_p.ljust(16, b"\x00")
+                else:
+                    raw_int = int.from_bytes(raw_p, "big") << (128 - (poff + nbytes * 8))
+                    addr_bytes = (raw_int & ((1 << 128) - 1)).to_bytes(16, "big")
+                addr = IPv6Address(addr_bytes)
+                if ctype == 1:
+                    dst = addr
+                else:
+                    src = addr
+            else:
+                last_val: int | None = None
+                while cpos < body_len:
+                    op = body[cpos]
+                    cpos += 1
+                    vlen = 1 << ((op >> 4) & 0x03)
+                    if cpos + vlen > body_len:
+                        valid = False
+                        break
+                    last_val = int.from_bytes(body[cpos : cpos + vlen], "big")
+                    cpos += vlen
+                    if op & 0x80:
+                        break
+                if not valid or last_val is None:
+                    valid = False
+                    break
+                if ctype == 3:
+                    state_v = last_val
+                elif ctype == 5:
+                    svc_v = last_val
+                elif ctype == 6:
+                    mem_v = last_val
+                elif ctype == 10:
+                    cpu_v = last_val
+
+        if not valid or dst is None or src is None or state_v is None or svc_v is None:
+            continue
+        try:
+            rules.append(
+                FlowSpecRule(
+                    dst=dst,
+                    src=src,
+                    state=PodWireState(state_v),
+                    svc=ServiceKind(svc_v),
+                    mem_16m=mem_v,
+                    cpu_pct=cpu_v,
+                )
+            )
+        except ValueError:
+            continue
+    return rules
+
+
+def decode_ipv6_unicast_nlris(buf: bytes | bytearray | memoryview) -> list[IPv6Address]:
+    mv = memoryview(buf)
+    addrs: list[IPv6Address] = []
+    pos = 0
+    total = len(mv)
+    while pos < total:
+        bit_len = mv[pos]
+        pos += 1
+        if bit_len > 128:
+            break
+        byte_len = (bit_len + 7) // 8
+        if pos + byte_len > total:
+            break
+        raw = bytes(mv[pos : pos + byte_len])
+        pos += byte_len
+        addrs.append(IPv6Address(raw.ljust(16, b"\x00")))
+    return addrs
+
+
+def parse_bgp_update_pdu(pdu: bytes | bytearray | memoryview) -> dict[str, list[Any]]:
+    mv = memoryview(pdu)
+    if len(mv) < 23:
+        raise ValueError(f"BGP UPDATE PDU too short: {len(mv)}")
+    marker, plen, ptype = BGP_HEADER_STRUCT.unpack_from(mv, 0)
+    if marker != BGP_MARKER:
+        raise ValueError("Invalid BGP marker in UPDATE PDU")
+    if ptype != 2:
+        raise ValueError(f"Expected BGP UPDATE (type 2), got type {ptype}")
+    if plen < 23 or len(mv) < plen:
+        raise ValueError(f"Invalid BGP UPDATE length: plen={plen}, got={len(mv)}")
+
+    pos = 19
+    withdrawn_len = struct.unpack_from("!H", mv, pos)[0]
+    pos += 2 + withdrawn_len
+    if pos + 2 > plen:
+        raise ValueError("Truncated BGP UPDATE total path attribute length")
+    total_attr_len = struct.unpack_from("!H", mv, pos)[0]
+    pos += 2
+    attr_end = pos + total_attr_len
+    if attr_end > plen:
+        raise ValueError("BGP UPDATE path attributes exceed PDU length")
+
+    reach_safi133: list[FlowSpecRule] = []
+    unreach_safi133: list[FlowSpecRule] = []
+    reach_v6_unicast: list[IPv6Address] = []
+    unreach_v6_unicast: list[IPv6Address] = []
+
+    while pos < attr_end:
+        if pos + 2 > attr_end:
+            break
+        flags = mv[pos]
+        attr_code = mv[pos + 1]
+        pos += 2
+        if flags & 0x10:
+            if pos + 2 > attr_end:
+                break
+            attr_len = struct.unpack_from("!H", mv, pos)[0]
+            pos += 2
+        else:
+            if pos + 1 > attr_end:
+                break
+            attr_len = mv[pos]
+            pos += 1
+        if pos + attr_len > attr_end:
+            break
+        attr_val = mv[pos : pos + attr_len]
+        pos += attr_len
+
+        if attr_code == 14 and len(attr_val) >= 4:
+            afi, safi, nh_len = struct.unpack_from("!HBB", attr_val, 0)
+            nlri_off = 4 + nh_len + 1
+            if nlri_off <= len(attr_val):
+                nlri_bytes = attr_val[nlri_off:]
+                if afi == 2 and safi == 133:
+                    reach_safi133.extend(decode_safi133_nlris(nlri_bytes))
+                elif afi == 2 and safi == 1:
+                    reach_v6_unicast.extend(decode_ipv6_unicast_nlris(nlri_bytes))
+        elif attr_code == 15 and len(attr_val) >= 3:
+            afi, safi = struct.unpack_from("!HB", attr_val, 0)
+            nlri_bytes = attr_val[3:]
+            if afi == 2 and safi == 133:
+                unreach_safi133.extend(decode_safi133_nlris(nlri_bytes))
+            elif afi == 2 and safi == 1:
+                unreach_v6_unicast.extend(decode_ipv6_unicast_nlris(nlri_bytes))
+
+    return {
+        "reach_safi133": reach_safi133,
+        "unreach_safi133": unreach_safi133,
+        "reach_v6_unicast": reach_v6_unicast,
+        "unreach_v6_unicast": unreach_v6_unicast,
+    }
+
+
+def _extract_bmp_peer_v6(per_peer_hdr: bytes | bytearray | memoryview) -> str:
+    if len(per_peer_hdr) < 42:
+        return ""
+    flags = per_peer_hdr[1]
+    addr_bytes = bytes(per_peer_hdr[10:26])
+    if (flags & 0x80) or addr_bytes[:12] != b"\x00" * 12:
+        return str(IPv6Address(addr_bytes))
+    return socket.inet_ntoa(addr_bytes[12:16])
+
+
+class BmpRibCache:
+    def __init__(self) -> None:
+        self._seeded: bool = False
+        self._dirty: bool = True
+        self._last_resync_ms: int = 0
+        self.last_bmp_activity_ms: int | None = None
+        self._seeded_unicast: set[IPv6Address] = set()
+        self._seeded_rules: dict[tuple[IPv6Address, IPv6Address, ServiceKind, PodWireState], FlowSpecRule] = {}
+        self._peer_unicast: dict[str, set[IPv6Address]] = {}
+        self._peer_rules: dict[str, dict[tuple[IPv6Address, IPv6Address, ServiceKind, PodWireState], FlowSpecRule]] = {}
+
+    def mark_dirty(self) -> None:
+        self._dirty = True
+
+    def seed(
+        self,
+        unicast_v6s: set[IPv6Address] | dict[str, Any],
+        rules: list[FlowSpecRule],
+        now_ms: int,
+    ) -> None:
+        u_set: set[IPv6Address] = set()
+        if isinstance(unicast_v6s, dict):
+            for k in unicast_v6s:
+                try:
+                    u_set.add(parse_v6(str(k)))
+                except (AddressValueError, ValueError):
+                    continue
+        else:
+            u_set.update(unicast_v6s)
+        self._seeded_unicast = u_set
+        self._seeded_rules = {_rule_key(r): r for r in rules}
+        self._peer_unicast.clear()
+        self._peer_rules.clear()
+        self._seeded = True
+        self._dirty = False
+        self._last_resync_ms = now_ms
+
+    def is_clean(self, now_ms: int) -> bool:
+        return (
+            self._seeded
+            and not self._dirty
+            and (now_ms - self._last_resync_ms) < BMP_RIB_RESYNC_MS
+        )
+
+    def is_bmp_fresh(self, now_ms: int, max_stale_ms: int = BMP_STATS_INTERVAL_MS * 3) -> bool:
+        return (
+            self.last_bmp_activity_ms is not None
+            and (now_ms - self.last_bmp_activity_ms) <= max_stale_ms
+        )
+
+    def _apply_bgp_update(self, peer_key: str, pdu: bytes | bytearray | memoryview) -> bool:
+        try:
+            parsed = parse_bgp_update_pdu(pdu)
+        except ValueError:
+            self.mark_dirty()
+            return True
+
+        changed = False
+        if parsed["reach_v6_unicast"] or parsed["unreach_v6_unicast"]:
+            pu = self._peer_unicast.setdefault(peer_key, set())
+            for ip in parsed["reach_v6_unicast"]:
+                pu.add(ip)
+                changed = True
+            for ip in parsed["unreach_v6_unicast"]:
+                pu.discard(ip)
+                if not any(ip in s for s in self._peer_unicast.values()):
+                    self._seeded_unicast.discard(ip)
+                changed = True
+
+        if parsed["reach_safi133"] or parsed["unreach_safi133"]:
+            pr = self._peer_rules.setdefault(peer_key, {})
+            for rule in parsed["reach_safi133"]:
+                pr[_rule_key(rule)] = rule
+                changed = True
+            for rule in parsed["unreach_safi133"]:
+                rk = _rule_key(rule)
+                pr.pop(rk, None)
+                if not any(rk in d for d in self._peer_rules.values()):
+                    self._seeded_rules.pop(rk, None)
+                changed = True
+        return changed or not (
+            parsed["reach_v6_unicast"]
+            or parsed["unreach_v6_unicast"]
+            or parsed["reach_safi133"]
+            or parsed["unreach_safi133"]
+        )
+
+    def on_bmp_frame(
+        self,
+        bmp_type_raw: int,
+        payload: bytes | bytearray | memoryview,
+        now_ms: int | None = None,
+    ) -> bool:
+        mv = memoryview(payload)
+        ts = mono_ms() if now_ms is None else now_ms
+        self.last_bmp_activity_ms = ts
+        try:
+            bmp_type = BmpMessageType(bmp_type_raw)
+        except ValueError:
+            return False
+
+        if bmp_type == BmpMessageType.STATISTICS_REPORT:
+            return False
+        if bmp_type in (BmpMessageType.PEER_DOWN, BmpMessageType.PEER_UP):
+            self.mark_dirty()
+            return True
+        if bmp_type == BmpMessageType.ROUTE_MONITORING:
+            if len(mv) < 42:
+                self.mark_dirty()
+                return True
+            peer_key = _extract_bmp_peer_v6(mv[:42])
+            pdu = mv[42:]
+            if len(pdu) >= 19 and pdu[:16] == BGP_MARKER and pdu[18] == 2:
+                self._apply_bgp_update(peer_key, pdu)
+            return True
+        if bmp_type == BmpMessageType.ROUTE_MIRRORING:
+            if len(mv) < 42:
+                return False
+            peer_key = _extract_bmp_peer_v6(mv[:42])
+            off = 42
+            should_reconcile = False
+            while off + 4 <= len(mv):
+                tlv_type, tlv_len = BMP_TLV_STRUCT.unpack_from(mv, off)
+                off += 4
+                if off + tlv_len > len(mv):
+                    break
+                val = mv[off : off + tlv_len]
+                off += tlv_len
+                if tlv_type == 1 and len(val) >= 2:
+                    info_code = struct.unpack_from("!H", val, 0)[0]
+                    if info_code == 1:
+                        self.mark_dirty()
+                        should_reconcile = True
+                elif tlv_type == 0 and len(val) >= 19 and val[:16] == BGP_MARKER:
+                    bgp_type = val[18]
+                    if bgp_type == 4:
+                        continue
+                    if bgp_type == 2:
+                        self._apply_bgp_update(peer_key, val)
+                    should_reconcile = True
+            return should_reconcile
+        return False
+
+    def current_rules(self) -> list[FlowSpecRule]:
+        unicast: set[IPv6Address] = set(self._seeded_unicast)
+        for pu in self._peer_unicast.values():
+            unicast.update(pu)
+
+        merged: dict[tuple[IPv6Address, IPv6Address, ServiceKind, PodWireState], FlowSpecRule] = dict(
+            self._seeded_rules
+        )
+        for pr in self._peer_rules.values():
+            merged.update(pr)
+
+        if self._seeded or unicast:
+            return [r for r in merged.values() if r.src in unicast]
+        return list(merged.values())
+
+
+def query_bgpd_vty_socket(
+    bgp_pod: str,
+    commands: list[str],
+    timeout: float = 5.0,
+) -> str:
+    sock_path = RUN_PODS_DIR / bgp_pod / "vol" / "run" / "bgpd.vty"
+    outputs: list[str] = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(sock_path))
+        for cmd in commands:
+            sock.sendall(cmd.encode("utf-8") + b"\x00")
+            buf = bytearray()
+            while True:
+                idx = buf.find(b"\x00\x00\x00")
+                if idx != -1 and len(buf) >= idx + 4:
+                    out_bytes = bytes(buf[:idx])
+                    status = buf[idx + 3]
+                    break
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise OSError(f"Unexpected EOF from {sock_path} on command {cmd!r}")
+                buf.extend(chunk)
+            if status != 0:
+                raise OSError(f"bgpd.vty command {cmd!r} failed with status {status}")
+            outputs.append(out_bytes.decode("utf-8", errors="replace"))
+    return "\n".join(outputs)
+
+
+def _ping_bgpd_vty(bgp_pod: str, timeout: float = 1.0) -> bool:
+    try:
+        query_bgpd_vty_socket(bgp_pod, ["enable"], timeout=timeout)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _fetch_bgpd_outputs(
+    bgp_pod: str,
+    timeout: float = 5.0,
+) -> tuple[dict[str, Any], list[FlowSpecRule]]:
+    cmds = ["show bgp ipv6 unicast json", "show bgp ipv6 flowspec detail json"]
+    try:
+        raw = query_bgpd_vty_socket(bgp_pod, cmds, timeout=timeout)
+        return parse_frr_vtysh_stream(raw)
+    except (OSError, ValueError):
+        pass
+
+    proc = subprocess.run(
+        [
+            "/usr/bin/systemd-run",
+            "-M",
+            bgp_pod,
+            "-q",
+            "--collect",
+            "--pipe",
+            "--wait",
+            "pod-exec",
+            "bgpd",
+            "vtysh",
+            "-c",
+            cmds[0],
+            "-c",
+            cmds[1],
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        detail = (getattr(proc, "stderr", None) or getattr(proc, "stdout", None) or "").strip()
+        msg = f"exit {proc.returncode}"
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise RuntimeError(msg)
+    return parse_frr_vtysh_stream(proc.stdout)
+
+
 def parse_frr_vtysh_stream(raw_out: str) -> tuple[dict[str, Any], list[FlowSpecRule]]:
     decoder = json.JSONDecoder()
     idx = 0
@@ -1685,6 +2351,8 @@ def marshal_cluster_status(
     anchors: list[IPv6Address],
     rules: list[FlowSpecRule],
     spokes: tuple[IPv6Address, ...] | list[IPv6Address] = (),
+    nodes_slots: list[str | None] | None = None,
+    fanout_triads: int = DEFAULT_FANOUT_TRIADS,
 ) -> dict[str, Any]:
     (
         drained_nodes,
@@ -1700,12 +2368,36 @@ def marshal_cluster_status(
 
     anchor_set = set(anchors)
     spoke_set = set(spokes)
+    spillover_active = False
+    tier_by_v6: dict[IPv6Address, int] = {}
+    role_by_v6: dict[IPv6Address, str] = {}
+    if nodes_slots is not None:
+        k = max(1, int(fanout_triads))
+        spillover_active = len(nodes_slots) > 3 * (1 + k)
+        for idx, slot in enumerate(nodes_slots):
+            if slot is None:
+                continue
+            t = str(slot).strip()
+            if not t or t.lower() in TOMBSTONE_TOKENS:
+                continue
+            ip = parse_v6(t)
+            triad_idx = idx // 3
+            if triad_idx == 0:
+                tier_by_v6[ip] = 0
+                role_by_v6[ip] = "anchor"
+            elif triad_idx <= k:
+                tier_by_v6[ip] = 1
+                role_by_v6[ip] = "relay" if spillover_active else "spoke"
+            else:
+                tier_by_v6[ip] = 2
+                role_by_v6[ip] = "spoke"
+
     live_anchors = sum(1 for a in anchors if a in live_hosts)
     has_quorum = (self_v6 in live_hosts) and (2 * live_anchors > len(anchors))
 
     hosts_out: list[dict[str, Any]] = []
-    for h in sorted(live_hosts | anchor_set | spoke_set, key=int):
-        role = "anchor" if h in anchor_set else "spoke"
+    for h in sorted(live_hosts | anchor_set | spoke_set | set(role_by_v6), key=int):
+        role = role_by_v6.get(h, "anchor" if h in anchor_set else "spoke")
         if h in drained_nodes:
             h_status = "drained"
             mem_mb = 0
@@ -1719,13 +2411,16 @@ def marshal_cluster_status(
             h_status = "offline"
             mem_mb = 0
             cpu_pct = 0
-        hosts_out.append({
+        host_entry: dict[str, Any] = {
             "host": str(h),
             "role": role,
             "status": h_status,
             "mem_mb": mem_mb,
             "cpu_pct": cpu_pct,
-        })
+        }
+        if nodes_slots is not None:
+            host_entry["tier"] = tier_by_v6.get(h, 0 if h in anchor_set else 1)
+        hosts_out.append(host_entry)
 
     all_pod_v6s = (
         set(eligible_srcs)
@@ -1776,6 +2471,7 @@ def marshal_cluster_status(
     return {
         "observer": str(self_v6),
         "quorum": has_quorum,
+        "spillover_active": spillover_active,
         "live_anchors": live_anchors,
         "total_anchors": len(anchors),
         "hosts": hosts_out,
@@ -1803,10 +2499,9 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             bgp_insert_idx = idx
             break
 
-    self_v6 = canon_ipv6(str(cfg["self_v6"]))
-    anchors = [canon_ipv6(str(a)) for a in cfg.get("anchors", [])]
-    spokes = [canon_ipv6(str(s)) for s in cfg.get("spokes", [])]
-    role = str(cfg.get("role") or ("anchor" if self_v6 in anchors else "spoke")).strip().lower()
+    topo = _resolve_mesh_topology(cfg)
+    self_v6 = topo["self_v6"]
+    spillover_active = bool(topo["spillover_active"])
     speaker_v6 = canon_ipv6(str(cfg.get("local_speaker_v6") or "fd00::2"))
     speaker_port = int(cfg.get("local_speaker_port", 1791))
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
@@ -1820,6 +2515,10 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
     hold_sec = int(cfg.get("bgp_hold_sec", 6))
     gr_restart_sec = int(cfg.get("gr_restart_sec", 15))
     gr_stalepath_sec = int(cfg.get("gr_stalepath_sec", 20))
+    ebgp_multihop = int(
+        cfg.get("ebgp_multihop")
+        or (DEFAULT_EBGP_MULTIHOP_SPILLOVER if spillover_active else DEFAULT_EBGP_MULTIHOP_2LEVEL)
+    )
 
     cfg_asn = cfg.get("local_asn")
     if cfg_asn is None:
@@ -1829,9 +2528,6 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
         local_asn = int(cfg_asn)
         local_is_ibgp = local_asn == host_asn
 
-    remote_hubs = [h for h in anchors if h != self_v6]
-    remote_spokes = [s for s in spokes if s != self_v6 and s not in anchors] if role == "anchor" else []
-
     as_local_regex = "^$" if local_is_ibgp else f"^{local_asn}$"
     pre_lines = [
         "!",
@@ -1839,26 +2535,88 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
         "!",
         f"bgp as-path access-list as-mesh-local-only permit {as_local_regex}",
     ]
-    if remote_spokes:
-        as_one_hop_regex = "^([0-9]+)?$" if local_is_ibgp else f"^([0-9]+ )?{local_asn}$"
-        pre_lines.append(f"bgp as-path access-list as-mesh-one-hop permit {as_one_hop_regex}")
-    pre_lines.extend([
-        "!",
-        "route-map rm-mesh-fs-in permit 10",
-        "exit",
-        "!",
-        "route-map rm-mesh-fs-origin-out permit 10",
-        " match as-path as-mesh-local-only",
-        "exit",
-        "!",
-    ])
-    if remote_spokes:
+
+    remote_hubs: list[str] = []
+    remote_spokes: list[str] = []
+    mesh_lateral: list[str] = []
+    mesh_up: list[str] = []
+    mesh_down: list[str] = []
+
+    if spillover_active:
+        mesh_lateral = topo["triad_peers"]
+        mesh_up = topo["mesh_up"]
+        mesh_down = topo["mesh_down"]
         pre_lines.extend([
-            "route-map rm-mesh-fs-hub-to-spoke permit 10",
-            " match as-path as-mesh-one-hop",
+            "!",
+            f"bgp large-community-list standard lc-mesh-any permit {SPILLOVER_LCOMM_DOWN}",
+            f"bgp large-community-list standard lc-mesh-any permit {SPILLOVER_LCOMM_LATERAL}",
+            f"bgp large-community-list standard lc-mesh-any permit {SPILLOVER_LCOMM_UP}",
+            f"bgp large-community-list standard lc-mesh-from-down permit {SPILLOVER_LCOMM_DOWN}",
+            "!",
+            "route-map rm-mesh-fs-in permit 10",
+            "exit",
+            "!",
+            "route-map rm-mesh-down-in permit 10",
+            " set large-comm-list lc-mesh-any delete",
+            f" set large-community {SPILLOVER_LCOMM_DOWN} additive",
+            "exit",
+            "!",
+            "route-map rm-mesh-lateral-in permit 10",
+            " set large-comm-list lc-mesh-any delete",
+            f" set large-community {SPILLOVER_LCOMM_LATERAL} additive",
+            "exit",
+            "!",
+            "route-map rm-mesh-up-in permit 10",
+            " set large-comm-list lc-mesh-any delete",
+            f" set large-community {SPILLOVER_LCOMM_UP} additive",
+            "exit",
+            "!",
+            "route-map rm-mesh-up-out permit 10",
+            " match as-path as-mesh-local-only",
+            " set large-comm-list lc-mesh-any delete",
+            "exit",
+            "route-map rm-mesh-up-out permit 20",
+            " match large-community lc-mesh-from-down",
+            " set large-comm-list lc-mesh-any delete",
+            "exit",
+            "!",
+            "route-map rm-mesh-lateral-out permit 10",
+            " match as-path as-mesh-local-only",
+            " set large-comm-list lc-mesh-any delete",
+            "exit",
+            "route-map rm-mesh-lateral-out permit 20",
+            " match large-community lc-mesh-from-down",
+            " set large-comm-list lc-mesh-any delete",
+            "exit",
+            "!",
+            "route-map rm-mesh-down-out permit 10",
+            " set large-comm-list lc-mesh-any delete",
             "exit",
             "!",
         ])
+    else:
+        remote_hubs = topo["triad_peers"] if topo["tier"] == 0 else topo["mesh_up"]
+        remote_spokes = topo["mesh_down"] if topo["tier"] == 0 else []
+        if remote_spokes:
+            as_one_hop_regex = "^([0-9]+)?$" if local_is_ibgp else f"^([0-9]+ )?{local_asn}$"
+            pre_lines.append(f"bgp as-path access-list as-mesh-one-hop permit {as_one_hop_regex}")
+        pre_lines.extend([
+            "!",
+            "route-map rm-mesh-fs-in permit 10",
+            "exit",
+            "!",
+            "route-map rm-mesh-fs-origin-out permit 10",
+            " match as-path as-mesh-local-only",
+            "exit",
+            "!",
+        ])
+        if remote_spokes:
+            pre_lines.extend([
+                "route-map rm-mesh-fs-hub-to-spoke permit 10",
+                " match as-path as-mesh-one-hop",
+                "exit",
+                "!",
+            ])
 
     in_bgp_lines = [
         " !",
@@ -1869,6 +2627,8 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
         " !",
         " bmp targets pod-mesh",
         "  bmp mirror",
+        "  bmp monitor ipv6 unicast post-policy",
+        f"  bmp stats interval {BMP_STATS_INTERVAL_MS}",
         f"  bmp connect {bmp_host} port {bmp_port} min-retry 1000 max-retry 2000",
         " exit",
         " !",
@@ -1892,29 +2652,47 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
         f" neighbor {speaker_v6} port {speaker_port}",
     ])
 
-    if remote_hubs:
-        in_bgp_lines.extend([
-            " !",
-            " neighbor mesh-hubs peer-group",
-            " neighbor mesh-hubs remote-as external",
-            f" neighbor mesh-hubs update-source {self_v6}",
-            " neighbor mesh-hubs ebgp-multihop 4",
-            f" neighbor mesh-hubs timers {keepalive_sec} {hold_sec}",
-        ])
-        for hub_v6 in remote_hubs:
-            in_bgp_lines.append(f" neighbor {hub_v6} peer-group mesh-hubs")
+    if spillover_active:
+        for pg_name, peers_list in (
+            ("mesh-lateral", mesh_lateral),
+            ("mesh-up", mesh_up),
+            ("mesh-down", mesh_down),
+        ):
+            if peers_list:
+                in_bgp_lines.extend([
+                    " !",
+                    f" neighbor {pg_name} peer-group",
+                    f" neighbor {pg_name} remote-as external",
+                    f" neighbor {pg_name} update-source {self_v6}",
+                    f" neighbor {pg_name} ebgp-multihop {ebgp_multihop}",
+                    f" neighbor {pg_name} timers {keepalive_sec} {hold_sec}",
+                ])
+                for p_v6 in peers_list:
+                    in_bgp_lines.append(f" neighbor {p_v6} peer-group {pg_name}")
+    else:
+        if remote_hubs:
+            in_bgp_lines.extend([
+                " !",
+                " neighbor mesh-hubs peer-group",
+                " neighbor mesh-hubs remote-as external",
+                f" neighbor mesh-hubs update-source {self_v6}",
+                f" neighbor mesh-hubs ebgp-multihop {ebgp_multihop}",
+                f" neighbor mesh-hubs timers {keepalive_sec} {hold_sec}",
+            ])
+            for hub_v6 in remote_hubs:
+                in_bgp_lines.append(f" neighbor {hub_v6} peer-group mesh-hubs")
 
-    if remote_spokes:
-        in_bgp_lines.extend([
-            " !",
-            " neighbor mesh-spokes peer-group",
-            " neighbor mesh-spokes remote-as external",
-            f" neighbor mesh-spokes update-source {self_v6}",
-            " neighbor mesh-spokes ebgp-multihop 4",
-            f" neighbor mesh-spokes timers {keepalive_sec} {hold_sec}",
-        ])
-        for spoke_v6 in remote_spokes:
-            in_bgp_lines.append(f" neighbor {spoke_v6} peer-group mesh-spokes")
+        if remote_spokes:
+            in_bgp_lines.extend([
+                " !",
+                " neighbor mesh-spokes peer-group",
+                " neighbor mesh-spokes remote-as external",
+                f" neighbor mesh-spokes update-source {self_v6}",
+                f" neighbor mesh-spokes ebgp-multihop {ebgp_multihop}",
+                f" neighbor mesh-spokes timers {keepalive_sec} {hold_sec}",
+            ])
+            for spoke_v6 in remote_spokes:
+                in_bgp_lines.append(f" neighbor {spoke_v6} peer-group mesh-spokes")
 
     in_bgp_lines.extend([
         " !",
@@ -1926,18 +2704,38 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             "  neighbor mesh-local route-map rm-mesh-fs-in in",
             "  neighbor mesh-local route-map rm-mesh-fs-in out",
         ])
-    if remote_hubs:
-        in_bgp_lines.extend([
-            "  neighbor mesh-hubs activate",
-            "  neighbor mesh-hubs route-map rm-mesh-fs-in in",
-            "  neighbor mesh-hubs route-map rm-mesh-fs-origin-out out",
-        ])
-    if remote_spokes:
-        in_bgp_lines.extend([
-            "  neighbor mesh-spokes activate",
-            "  neighbor mesh-spokes route-map rm-mesh-fs-in in",
-            "  neighbor mesh-spokes route-map rm-mesh-fs-hub-to-spoke out",
-        ])
+    if spillover_active:
+        if mesh_lateral:
+            in_bgp_lines.extend([
+                "  neighbor mesh-lateral activate",
+                "  neighbor mesh-lateral route-map rm-mesh-lateral-in in",
+                "  neighbor mesh-lateral route-map rm-mesh-lateral-out out",
+            ])
+        if mesh_up:
+            in_bgp_lines.extend([
+                "  neighbor mesh-up activate",
+                "  neighbor mesh-up route-map rm-mesh-up-in in",
+                "  neighbor mesh-up route-map rm-mesh-up-out out",
+            ])
+        if mesh_down:
+            in_bgp_lines.extend([
+                "  neighbor mesh-down activate",
+                "  neighbor mesh-down route-map rm-mesh-down-in in",
+                "  neighbor mesh-down route-map rm-mesh-down-out out",
+            ])
+    else:
+        if remote_hubs:
+            in_bgp_lines.extend([
+                "  neighbor mesh-hubs activate",
+                "  neighbor mesh-hubs route-map rm-mesh-fs-in in",
+                "  neighbor mesh-hubs route-map rm-mesh-fs-origin-out out",
+            ])
+        if remote_spokes:
+            in_bgp_lines.extend([
+                "  neighbor mesh-spokes activate",
+                "  neighbor mesh-spokes route-map rm-mesh-fs-in in",
+                "  neighbor mesh-spokes route-map rm-mesh-fs-hub-to-spoke out",
+            ])
     in_bgp_lines.append(" exit-address-family")
 
     out_lines = (
@@ -2038,16 +2836,12 @@ def sync_mesh_firewall(cfg: dict[str, Any]) -> None:
     if not ip6tables_bin or not os.access(ip6tables_bin, os.X_OK):
         return
 
-    self_v6 = canon_ipv6(str(cfg["self_v6"]))
-    anchors = [canon_ipv6(str(a)) for a in cfg.get("anchors", [])]
-    spokes = [canon_ipv6(str(s)) for s in cfg.get("spokes", [])]
-    role = str(cfg.get("role") or ("anchor" if self_v6 in anchors else "spoke")).strip().lower()
-    if role == "anchor":
-        remote_hubs = [h for h in anchors if h != self_v6]
-        remote_spokes = [s for s in spokes if s != self_v6 and s not in anchors]
-        allowed_peers = remote_hubs + remote_spokes
-    else:
-        allowed_peers = [h for h in anchors if h != self_v6]
+    topo = _resolve_mesh_topology(cfg)
+    allowed_peers = list(dict.fromkeys([
+        *topo["triad_peers"],
+        *topo["mesh_up"],
+        *topo["mesh_down"],
+    ]))
 
     chk = subprocess.run(
         [ip6tables_bin, "-w", "-L", MESH_FW_CHAIN, "-n"],
@@ -2825,7 +3619,11 @@ def read_one_bmp_frame(fd: int) -> tuple[bool, bool]:
         return (True, _bmp_frame_should_reconcile(bmp_type_raw, mv))
 
 
-def consume_bmp_buffer(buf: bytearray) -> bool:
+def consume_bmp_buffer(
+    buf: bytearray,
+    rib_cache: BmpRibCache | None = None,
+    now_ms: int | None = None,
+) -> bool:
     need_reconcile = False
     while len(buf) >= 6:
         _, mlen, bmp_type_raw = BMP_HEADER_STRUCT.unpack_from(buf, 0)
@@ -2834,7 +3632,10 @@ def consume_bmp_buffer(buf: bytearray) -> bool:
         if len(buf) < mlen:
             break
         with memoryview(buf) as mv:
-            if _bmp_frame_should_reconcile(bmp_type_raw, mv[6:mlen]):
+            if rib_cache is not None:
+                if rib_cache.on_bmp_frame(bmp_type_raw, mv[6:mlen], now_ms=now_ms):
+                    need_reconcile = True
+            elif _bmp_frame_should_reconcile(bmp_type_raw, mv[6:mlen]):
                 need_reconcile = True
         del buf[:mlen]
     return need_reconcile
@@ -2899,7 +3700,11 @@ def fence_local_pods(fence_units: list[str], fence_stop_ms: int) -> None:
         pass
 
 
-def reconcile_once(state: ReconcilerState | None = None) -> int:
+def reconcile_once(
+    state: ReconcilerState | None = None,
+    rib_cache: BmpRibCache | None = None,
+    bmp_connected: bool = False,
+) -> int:
     cfg = load_mesh_config()
     timing = timing_from_config(cfg)
     self_v6 = parse_v6(cfg["self_v6"])
@@ -2921,33 +3726,25 @@ def reconcile_once(state: ReconcilerState | None = None) -> int:
         vtysh_timeout = max(0.5, min(5.0, rem_lease_ms / 1000.0)) if rem_lease_ms > 0 else 0.5
 
     rules: list[FlowSpecRule] = []
-    try:
-        proc = subprocess.run(
-            [
-                "/usr/bin/systemd-run",
-                "-M",
-                bgp_pod,
-                "-q",
-                "--collect",
-                "--pipe",
-                "--wait",
-                "pod-exec",
-                "bgpd",
-                "vtysh",
-                "-c",
-                "show bgp ipv6 unicast json",
-                "-c",
-                "show bgp ipv6 flowspec detail json",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=vtysh_timeout,
-        )
-        if proc.returncode == 0:
-            _, rules = parse_frr_vtysh_stream(proc.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        rules = []
+    used_cache = False
+    if rib_cache is not None and bmp_connected and rib_cache.is_clean(probe_start_ms):
+        if rib_cache.is_bmp_fresh(probe_start_ms) or _ping_bgpd_vty(
+            bgp_pod, timeout=min(1.0, vtysh_timeout)
+        ):
+            rules = rib_cache.current_rules()
+            used_cache = True
+        else:
+            rib_cache.mark_dirty()
+
+    if not used_cache:
+        try:
+            unicast_routes, rules = _fetch_bgpd_outputs(bgp_pod, timeout=vtysh_timeout)
+            if rib_cache is not None:
+                rib_cache.seed(unicast_routes, rules, probe_start_ms)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError):
+            rules = []
+            if rib_cache is not None:
+                rib_cache.mark_dirty()
 
     pods = discover_all_mesh_pods()
     now_ms = mono_ms()
@@ -3023,7 +3820,15 @@ def cmd_bmp() -> None:
     cfg = load_mesh_config()
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
     state = load_reconciler_state(mono_ms())
-    next_wake_ms = reconcile_once(state)
+    rib_cache = BmpRibCache()
+    accepts_cache = "rib_cache" in inspect.signature(reconcile_once).parameters
+
+    def _call_reconcile(connected: bool) -> int:
+        if accepts_cache:
+            return reconcile_once(state, rib_cache=rib_cache, bmp_connected=connected)
+        return reconcile_once(state)
+
+    next_wake_ms = _call_reconcile(False)
     next_reconcile_deadline_ms = mono_ms() + next_wake_ms
     coalesce_deadline_ms: int | None = None
 
@@ -3068,7 +3873,7 @@ def cmd_bmp() -> None:
                             closed = True
 
                         try:
-                            if buf and consume_bmp_buffer(buf):
+                            if buf and consume_bmp_buffer(buf, rib_cache=rib_cache, now_ms=mono_ms()):
                                 if coalesce_deadline_ms is None:
                                     coalesce_deadline_ms = mono_ms() + 350
                         except ValueError:
@@ -3078,6 +3883,7 @@ def cmd_bmp() -> None:
                             sel.unregister(conn)
                             clients.pop(fd, None)
                             conn.close()
+                            rib_cache.mark_dirty()
 
                 now = mono_ms()
                 if (
@@ -3085,7 +3891,7 @@ def cmd_bmp() -> None:
                     or now >= next_reconcile_deadline_ms
                     or (coalesce_deadline_ms is not None and now >= coalesce_deadline_ms)
                 ):
-                    next_wake_ms = reconcile_once(state)
+                    next_wake_ms = _call_reconcile(bool(clients))
                     coalesce_deadline_ms = None
                     next_reconcile_deadline_ms = mono_ms() + next_wake_ms
         finally:
@@ -3111,49 +3917,18 @@ def cmd_status(as_json: bool = False) -> None:
     if bgp_pod.endswith(".service"):
         bgp_pod = bgp_pod[:-8]
 
-    cmd = [
-        "/usr/bin/systemd-run",
-        "-M",
-        bgp_pod,
-        "-q",
-        "--collect",
-        "--pipe",
-        "--wait",
-        "pod-exec",
-        "bgpd",
-        "vtysh",
-        "-c",
-        "show bgp ipv6 unicast json",
-        "-c",
-        "show bgp ipv6 flowspec detail json",
-    ]
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5.0,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        _, rules = _fetch_bgpd_outputs(bgp_pod, timeout=5.0)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
         raise SystemExit(f"Failed to query BGP RIB from {bgp_pod}: {exc}") from exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        msg = f"Failed to query BGP RIB from {bgp_pod} (exit {proc.returncode})"
-        if detail:
-            msg = f"{msg}: {detail}"
-        raise SystemExit(msg)
-
-    try:
-        _, rules = parse_frr_vtysh_stream(proc.stdout)
-    except ValueError as exc:
-        raise SystemExit(f"Failed to parse BGP RIB JSON from {bgp_pod}: {exc}") from exc
 
     report = marshal_cluster_status(
         self_v6,
         anchors,
         rules,
         spokes=spokes,
+        nodes_slots=cfg.get("nodes"),
+        fanout_triads=int(cfg.get("fanout_triads") or DEFAULT_FANOUT_TRIADS),
     )
     if as_json:
         print(json.dumps(report, indent=2))
