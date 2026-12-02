@@ -12,6 +12,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from typing import Any, Final
 
 RUN_UNITS_DIR = Path("/run/systemd/system")
 STATE_DIR = Path("/run/systemd-pod-mesh")
+COMPOSED_FRR_DIR = Path("/run/systemd-pod-mesh-frr")
 NOTIFY_SOCK = STATE_DIR / "notify.sock"
 MESH_JSON_PATH = Path(os.environ.get("POD_MESH_CONFIG", "/etc/systemd/pod-mesh.json"))
 UNIT_DIRS = [
@@ -33,8 +35,11 @@ UNIT_DIRS = [
     Path("/run/systemd/system"),
     Path("/usr/local/lib/systemd/system"),
 ]
+MACHINES_DIR = Path("/var/lib/machines")
+RUN_PODS_DIR = Path("/run/pods")
 
-LOCAL_ASN: Final[int] = 65098
+AS_TRANS: Final[int] = 23456
+MESH_FW_CHAIN: Final[str] = "POD-MESH-BGP"
 STAGE0_FLOOR_MEM_16M: Final[int] = 64
 STAGE0_FLOOR_CPU_PCT: Final[int] = 50
 DEFAULT_BGP_POD: Final[str] = "pod-bgp"
@@ -103,6 +108,9 @@ class PodSpec:
     colocate: str = ""
     conflicts: tuple[str, ...] = ()
     health_cmd: str = ""
+    health_apps: tuple[str, ...] = ()
+    health_bgp_afi: str = ""
+    health_bgp_peers: tuple[str, ...] = ()
     health_interval_ms: int = 0
     health_startup_grace_ms: int = 0
     health_fail_threshold: int = 0
@@ -398,6 +406,92 @@ def static_pods_reserved_resources() -> tuple[int, int]:
     return reserved_mem_16m, reserved_cpu_pct
 
 
+def _resolve_frr_rootfs(bgp_unit: str) -> Path | None:
+    unit_prefix = bgp_unit[:-8] if bgp_unit.endswith(".service") else bgp_unit
+    files = _collect_unit_files(unit_prefix)
+    if files:
+        img_name = ""
+        for cfg_file in files:
+            for raw_line in cfg_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("SetCredential=pod.app.bgpd:"):
+                    rhs = line.split(":", 1)[1].strip()
+                    head = re.split(r"\\n|\s+", rhs, maxsplit=1)[0].strip("\"'")
+                    if head:
+                        img_name = head
+        if img_name:
+            cand = (MACHINES_DIR / img_name).resolve()
+            if cand.is_dir():
+                return cand
+
+    img_file = RUN_PODS_DIR / unit_prefix / "stage1" / "opt" / "stage2" / "bgpd" / "image"
+    if img_file.is_file():
+        img = img_file.read_text(encoding="utf-8").strip()
+        if img:
+            cand = (MACHINES_DIR / img).resolve()
+            if cand.is_dir():
+                return cand
+
+    app_rootfs = RUN_PODS_DIR / unit_prefix / "app-rootfs" / "bgpd"
+    if app_rootfs.is_dir():
+        return app_rootfs
+    return None
+
+
+def _resolve_frr_base_dir(bgp_unit: str, explicit_dir: str = "") -> Path:
+    if explicit_dir.strip():
+        return Path(explicit_dir.strip())
+    files = _collect_unit_files(bgp_unit)
+    if files:
+        found: Path | None = None
+        for cfg_file in files:
+            for raw_line in cfg_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("SetCredential=host.bind.conf:"):
+                    rhs = line.split(":", 1)[1]
+                    for part in rhs.split(","):
+                        k, _, v = part.strip().partition("=")
+                        if k.strip() == "src" and v.strip():
+                            found = Path(v.strip())
+        if found is not None:
+            return found
+    return Path("/etc/frr")
+
+
+def _dedup_canon_v6_list(items: list[str], source: str, field_name: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_item in items:
+        t = str(raw_item).strip()
+        if not t:
+            continue
+        try:
+            c = canon_ipv6(t.split("/")[0])
+        except (AddressValueError, ValueError) as exc:
+            raise SystemExit(f"Invalid entry '{t}' in {source} {field_name}: {exc}") from exc
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def _validate_mesh_role(raw_role: str | None, self_v6: str, anchors: list[str], source: str) -> str:
+    role = (raw_role or "").strip().lower()
+    if not role:
+        role = "anchor" if self_v6 in anchors else "spoke"
+    if role not in ("anchor", "spoke"):
+        raise SystemExit(f"Invalid mesh role '{role}' in {source}: expected 'anchor' or 'spoke'")
+    if role == "anchor" and self_v6 not in anchors:
+        raise SystemExit(f"Invalid mesh role 'anchor' in {source}: self_v6 {self_v6} is not in anchors")
+    if role == "spoke" and self_v6 in anchors:
+        raise SystemExit(f"Invalid mesh role 'spoke' in {source}: self_v6 {self_v6} must not be in anchors")
+    return role
+
+
 def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
     if not cfg_path.is_file():
         raise SystemExit(f"Mesh config file not found: {cfg_path}")
@@ -411,15 +505,24 @@ def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
     if not self_v6_raw:
         raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'self_v6'")
     try:
-        self_v6 = canon_ipv6(self_v6_raw)
+        self_v6 = canon_ipv6(self_v6_raw.split("/")[0])
     except (AddressValueError, ValueError) as exc:
         raise SystemExit(f"Invalid 'self_v6' in {cfg_path}: {exc}") from exc
     raw_anchors = raw.get("anchors")
     if not isinstance(raw_anchors, list):
         raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'anchors' list")
-    anchors = [str(a).strip() for a in raw_anchors if str(a).strip()]
+    anchors = _dedup_canon_v6_list(raw_anchors, str(cfg_path), "anchors")
     if not anchors:
         raise SystemExit(f"Incomplete mesh config in {cfg_path}: missing non-empty 'anchors' list")
+    raw_spokes = raw.get("spokes", [])
+    if raw_spokes is None:
+        raw_spokes = []
+    if not isinstance(raw_spokes, list):
+        raise SystemExit(f"Invalid 'spokes' in {cfg_path}: expected JSON list")
+    spokes = _dedup_canon_v6_list(raw_spokes, str(cfg_path), "spokes")
+    role = _validate_mesh_role(str(raw.get("role") or ""), self_v6, anchors, str(cfg_path))
+    raw_asn = raw.get("local_asn")
+    local_asn = int(raw_asn) if raw_asn is not None and str(raw_asn).strip() != "" else None
     speaker_v6_raw = str(raw.get("local_speaker_v6") or "fd00::2").strip()
     try:
         speaker_v6 = canon_ipv6(speaker_v6_raw)
@@ -428,13 +531,19 @@ def _load_mesh_config_json(cfg_path: Path) -> dict[str, Any]:
     return {
         "self_v6": self_v6,
         "anchors": anchors,
+        "spokes": spokes,
+        "role": role,
         "reserve_mem_mb": int(raw.get("reserve_mem_mb", 1024)),
         "reserve_cpu_pct": int(raw.get("reserve_cpu_pct", 50)),
-        "local_asn": int(raw.get("local_asn", LOCAL_ASN)),
+        "local_asn": local_asn,
         "local_speaker_v6": speaker_v6,
         "local_speaker_port": int(raw.get("local_speaker_port", 1791)),
         "bmp_listen": str(raw.get("bmp_listen") or "127.0.0.1:1790").strip(),
         "bgp_pod": str(raw.get("bgp_pod") or DEFAULT_BGP_POD).strip(),
+        "frr_base_dir": str(raw.get("frr_base_dir") or "").strip(),
+        "bgp_keepalive_sec": int(raw.get("bgp_keepalive_sec", 2)),
+        "bgp_hold_sec": int(raw.get("bgp_hold_sec", 6)),
+        "gr_stalepath_sec": int(raw.get("gr_stalepath_sec", 20)),
         "pre_withdraw_hook": str(raw.get("pre_withdraw_hook") or "").strip(),
         "lease_ms": int(raw.get("lease_ms", 12_000)),
         "fence_stop_ms": int(raw.get("fence_stop_ms", 5_000)),
@@ -468,17 +577,14 @@ def load_mesh_config() -> dict[str, Any]:
             self_v6 = canon_ipv6(raw_self.split("/")[0])
         except (AddressValueError, ValueError) as exc:
             raise SystemExit(f"Invalid 'POD_MESH_SELF_V6' in {bgp_unit}: {exc}") from exc
-        anchors: list[str] = []
-        for tok in re.split(r"[,\s]+", raw_anchors):
-            t = tok.strip()
-            if not t:
-                continue
-            try:
-                anchors.append(canon_ipv6(t.split("/")[0]))
-            except (AddressValueError, ValueError) as exc:
-                raise SystemExit(f"Invalid anchor '{t}' in {bgp_unit} POD_MESH_ANCHORS: {exc}") from exc
+        anchors = _dedup_canon_v6_list(re.split(r"[,\s]+", raw_anchors), bgp_unit, "POD_MESH_ANCHORS")
         if not anchors:
             raise SystemExit(f"Incomplete mesh config in {bgp_unit}: missing non-empty 'POD_MESH_ANCHORS'")
+        raw_spokes = unit_env.get("POD_MESH_SPOKES", "").strip()
+        spokes = _dedup_canon_v6_list(re.split(r"[,\s]+", raw_spokes), bgp_unit, "POD_MESH_SPOKES") if raw_spokes else []
+        role = _validate_mesh_role(unit_env.get("POD_MESH_ROLE", ""), self_v6, anchors, bgp_unit)
+        raw_asn = unit_env.get("POD_MESH_LOCAL_ASN", "").strip()
+        local_asn = int(raw_asn) if raw_asn else None
         speaker_v6_raw = unit_env.get("POD_MESH_LOCAL_SPEAKER_V6", "").strip() or "fd00::2"
         try:
             speaker_v6 = canon_ipv6(speaker_v6_raw)
@@ -489,13 +595,19 @@ def load_mesh_config() -> dict[str, Any]:
         return {
             "self_v6": self_v6,
             "anchors": anchors,
+            "spokes": spokes,
+            "role": role,
             "reserve_mem_mb": int(raw_res_mem) if raw_res_mem else None,
             "reserve_cpu_pct": int(raw_res_cpu) if raw_res_cpu else None,
-            "local_asn": _env_int(unit_env, "POD_MESH_LOCAL_ASN", LOCAL_ASN),
+            "local_asn": local_asn,
             "local_speaker_v6": speaker_v6,
             "local_speaker_port": _env_int(unit_env, "POD_MESH_LOCAL_SPEAKER_PORT", 1791),
             "bmp_listen": unit_env.get("POD_MESH_BMP_LISTEN", "").strip() or "127.0.0.1:1790",
             "bgp_pod": unit_env.get("POD_MESH_BGP_POD", "").strip() or bgp_unit,
+            "frr_base_dir": unit_env.get("POD_MESH_FRR_BASE_DIR", "").strip(),
+            "bgp_keepalive_sec": _env_int(unit_env, "POD_MESH_BGP_KEEPALIVE_SEC", 2),
+            "bgp_hold_sec": _env_int(unit_env, "POD_MESH_BGP_HOLD_SEC", 6),
+            "gr_stalepath_sec": _env_int(unit_env, "POD_MESH_GR_STALEPATH_SEC", 20),
             "pre_withdraw_hook": unit_env.get("POD_MESH_PRE_WITHDRAW_HOOK", "").strip(),
             "lease_ms": _env_int(unit_env, "POD_MESH_LEASE_MS", 12_000),
             "fence_stop_ms": _env_int(unit_env, "POD_MESH_FENCE_STOP_MS", 5_000),
@@ -621,6 +733,9 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
     binds: list[str] = []
     conflicts: list[str] = []
     health_cmd = ""
+    health_apps: list[str] = []
+    health_bgp_afi = ""
+    health_bgp_peers: list[str] = []
     health_interval_ms = 0
     health_startup_grace_ms = 0
     health_fail_threshold = 0
@@ -646,6 +761,16 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
                             pass
                     elif tok.startswith("POD_MESH_HEALTH_CMD="):
                         health_cmd = tok.split("=", 1)[1].strip()
+                    elif tok.startswith("POD_MESH_HEALTH_APPS="):
+                        val = tok.split("=", 1)[1].strip()
+                        health_apps = [t.strip() for t in re.split(r"[,\s]+", val) if t.strip()]
+                    elif tok.startswith("POD_MESH_HEALTH_BGP_AFI="):
+                        afi = tok.split("=", 1)[1].strip().lower()
+                        if afi in ("ipv4", "ipv6", ""):
+                            health_bgp_afi = afi
+                    elif tok.startswith("POD_MESH_HEALTH_BGP_PEERS="):
+                        val = tok.split("=", 1)[1].strip()
+                        health_bgp_peers = [t.strip() for t in re.split(r"[,\s]+", val) if t.strip()]
                     elif tok.startswith("POD_MESH_HEALTH_INTERVAL_MS="):
                         try:
                             health_interval_ms = max(0, int(tok.split("=", 1)[1].strip()))
@@ -713,6 +838,9 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
         colocate=colocate,
         conflicts=tuple(anti),
         health_cmd=health_cmd,
+        health_apps=tuple(health_apps),
+        health_bgp_afi=health_bgp_afi,
+        health_bgp_peers=tuple(health_bgp_peers),
         health_interval_ms=health_interval_ms,
         health_startup_grace_ms=health_startup_grace_ms,
         health_fail_threshold=health_fail_threshold,
@@ -812,6 +940,68 @@ def encode_safi133_nlri(
     return struct.pack("!B", len(body)) + body
 
 
+def parse_bgp_open(pdu: bytes) -> tuple[int, str]:
+    if len(pdu) < 29:
+        raise ValueError(f"BGP OPEN PDU too short: {len(pdu)} bytes")
+    marker, plen, ptype = BGP_HEADER_STRUCT.unpack_from(pdu, 0)
+    if marker != BGP_MARKER:
+        raise ValueError("Invalid BGP marker in OPEN PDU")
+    if ptype != 1:
+        raise ValueError(f"Expected BGP OPEN (type 1), got type {ptype}")
+    if plen < 29 or len(pdu) < plen:
+        raise ValueError(f"Truncated or invalid BGP OPEN length: plen={plen}, got={len(pdu)}")
+
+    ver, hdr_asn, _hold, rid_bytes, opt_len = struct.unpack_from("!BHH4sB", pdu, 19)
+    if ver != 4:
+        raise ValueError(f"Unsupported BGP version: {ver}")
+    peer_rid = socket.inet_ntoa(rid_bytes)
+
+    asn4: int | None = None
+    if opt_len > 0:
+        extended = opt_len == 255 and plen >= 32 and pdu[29] == 255
+        if extended:
+            ext_len = struct.unpack_from("!H", pdu, 30)[0]
+            pos = 32
+            opt_end = 32 + ext_len
+        else:
+            pos = 29
+            opt_end = 29 + opt_len
+        if opt_end > plen:
+            raise ValueError(f"BGP OPEN optional parameters exceed PDU length: {opt_end} > {plen}")
+
+        while pos < opt_end:
+            if extended:
+                if pos + 3 > opt_end:
+                    raise ValueError("Truncated extended BGP OPEN optional parameter")
+                param_type = pdu[pos]
+                param_len = struct.unpack_from("!H", pdu, pos + 1)[0]
+                pos += 3
+            else:
+                if pos + 2 > opt_end:
+                    raise ValueError("Truncated BGP OPEN optional parameter")
+                param_type = pdu[pos]
+                param_len = pdu[pos + 1]
+                pos += 2
+            if pos + param_len > opt_end:
+                raise ValueError("BGP OPEN optional parameter value exceeds boundary")
+            param_val = pdu[pos : pos + param_len]
+            pos += param_len
+
+            if param_type == 2:
+                cpos = 0
+                while cpos + 2 <= len(param_val):
+                    cap_code = param_val[cpos]
+                    cap_len = param_val[cpos + 1]
+                    cpos += 2
+                    if cpos + cap_len > len(param_val):
+                        break
+                    if cap_code == 65 and cap_len == 4:
+                        asn4 = struct.unpack_from("!I", param_val, cpos)[0]
+                    cpos += cap_len
+
+    return (asn4 if asn4 is not None else hdr_asn, peer_rid)
+
+
 def build_safi133_update(
     is_withdraw: bool,
     svc_flag: int,
@@ -820,7 +1010,8 @@ def build_safi133_update(
     state_code: int,
     mem_16m: int,
     cpu_pct: int,
-    local_asn: int = LOCAL_ASN,
+    local_asn: int = 0,
+    is_ibgp: bool = True,
 ) -> bytes:
     nlri = encode_safi133_nlri(dst_v6, src_v6, state_code, svc_flag, mem_16m, cpu_pct)
     if is_withdraw:
@@ -828,9 +1019,15 @@ def build_safi133_update(
         attrs = struct.pack("!BBB", 0x80, 15, len(mp_unreach)) + mp_unreach
     else:
         origin = b"\x40\x01\x01\x00"
-        as_path = struct.pack("!BBBBBH", 0x40, 2, 4, 2, 1, local_asn)
+        if is_ibgp:
+            as_path = b"\x40\x02\x00"
+            local_pref = struct.pack("!BBBI", 0x40, 5, 4, 100)
+            path_attrs = origin + as_path + local_pref
+        else:
+            as_path = struct.pack("!BBBBBI", 0x40, 2, 6, 2, 1, local_asn)
+            path_attrs = origin + as_path
         mp_reach = struct.pack("!HBBB", 2, 133, 0, 0) + nlri
-        attrs = origin + as_path + struct.pack("!BBB", 0x80, 14, len(mp_reach)) + mp_reach
+        attrs = path_attrs + struct.pack("!BBB", 0x80, 14, len(mp_reach)) + mp_reach
     payload = struct.pack("!HH", 0, len(attrs)) + attrs
     return BGP_HEADER_STRUCT.pack(BGP_MARKER, 19 + len(payload), 2) + payload
 
@@ -843,10 +1040,13 @@ def build_safi133_eor() -> bytes:
 
 
 def build_bgp_open_and_keepalive(
-    local_asn: int = LOCAL_ASN,
+    local_asn: int,
     gr_restart_sec: int = 15,
+    router_id: str = "127.0.0.2",
 ) -> bytes:
+    header_asn = AS_TRANS if local_asn > 65535 else local_asn
     caps = struct.pack("!BBBBHBB", 2, 6, 1, 4, 2, 0, 133)
+    caps += struct.pack("!BBBBI", 2, 6, 65, 4, local_asn)
     if gr_restart_sec > 0:
         caps += struct.pack(
             "!BBBBHHBB",
@@ -860,7 +1060,7 @@ def build_bgp_open_and_keepalive(
             0x80,
         )
     open_body = (
-        struct.pack("!BHH4sB", 4, local_asn, 0, socket.inet_aton("127.0.0.2"), len(caps))
+        struct.pack("!BHH4sB", 4, header_asn, 0, socket.inet_aton(router_id), len(caps))
         + caps
     )
     open_pdu = BGP_HEADER_STRUCT.pack(BGP_MARKER, 19 + len(open_body), 1) + open_body
@@ -874,86 +1074,87 @@ def build_notify_packet(
     src_v6: IPv6Address,
     mem_16m: int,
     cpu_pct: int,
-    local_asn: int = LOCAL_ASN,
+    local_asn: int = 0,
+    is_ibgp: bool = True,
 ) -> bytes | None:
     match (action, v6):
         case ("drain-node", _):
             return build_safi133_update(
                 False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-                PodWireState.STOPPED, 0, 0, local_asn=local_asn,
+                PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             ) + build_safi133_update(
                 True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-                PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn,
+                PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("undrain-node", _):
             return build_safi133_update(
                 False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-                PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn,
+                PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn, is_ibgp=is_ibgp,
             ) + build_safi133_update(
                 True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-                PodWireState.STOPPED, 0, 0, local_asn=local_asn,
+                PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case (_, None):
             return None
         case ("eligible", target_v6):
             return build_safi133_update(
                 False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.ELIGIBLE, 0, 0, local_asn=local_asn,
+                PodWireState.ELIGIBLE, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("ineligible", target_v6):
             return build_safi133_update(
                 True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.ELIGIBLE, 0, 0, local_asn=local_asn,
+                PodWireState.ELIGIBLE, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("claim", target_v6):
             return build_safi133_update(
                 False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.CLAIM_INTENT, 0, 0, local_asn=local_asn,
+                PodWireState.CLAIM_INTENT, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("unclaim", target_v6):
             return build_safi133_update(
                 True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.CLAIM_INTENT, 0, 0, local_asn=local_asn,
+                PodWireState.CLAIM_INTENT, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("announce", target_v6):
             return build_safi133_update(
                 False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn,
+                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("withdraw", target_v6):
             return build_safi133_update(
                 True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn,
+                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("ready", target_v6):
             return build_safi133_update(
                 False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.READY, 0, 0, local_asn=local_asn,
+                PodWireState.READY, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("unready", target_v6):
             return build_safi133_update(
                 True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.READY, 0, 0, local_asn=local_asn,
+                PodWireState.READY, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("stop-cluster", target_v6):
             return build_safi133_update(
                 False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.STOPPED, 0, 0, local_asn=local_asn,
+                PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("start-cluster", target_v6):
             return build_safi133_update(
                 True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.STOPPED, 0, 0, local_asn=local_asn,
+                PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("veto", target_v6):
             return build_safi133_update(
                 False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.VETOED, 0, 0, local_asn=local_asn,
+                PodWireState.VETOED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case ("unveto", target_v6):
             return build_safi133_update(
                 True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.VETOED, 0, 0, local_asn=local_asn,
+                PodWireState.VETOED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
             )
         case _:
             return None
@@ -965,16 +1166,17 @@ def build_refresh_capacity_packet(
     new_mem_16m: int,
     new_cpu_pct: int,
     src_v6: IPv6Address,
-    local_asn: int = LOCAL_ASN,
+    local_asn: int = 0,
+    is_ibgp: bool = True,
 ) -> bytes | None:
     if (new_mem_16m, new_cpu_pct) == (old_mem_16m, old_cpu_pct):
         return None
     return build_safi133_update(
         False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-        PodWireState.READY, new_mem_16m, new_cpu_pct, local_asn=local_asn,
+        PodWireState.READY, new_mem_16m, new_cpu_pct, local_asn=local_asn, is_ibgp=is_ibgp,
     ) + build_safi133_update(
         True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-        PodWireState.READY, old_mem_16m, old_cpu_pct, local_asn=local_asn,
+        PodWireState.READY, old_mem_16m, old_cpu_pct, local_asn=local_asn, is_ibgp=is_ibgp,
     )
 
 
@@ -1404,14 +1606,85 @@ def compute_reconcile_plan(
         next_wakeup_ms=next_wakeup_ms,
     )
 
+def _index_safi_rib(
+    rules: list[FlowSpecRule],
+) -> tuple[
+    set[IPv6Address],
+    dict[IPv6Address, HostState],
+    set[IPv6Address],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, set[IPv6Address]],
+    set[IPv6Address],
+]:
+    drained_nodes: set[IPv6Address] = {
+        r.src
+        for r in rules
+        if r.svc == ServiceKind.HOST_CAPACITY and r.state == PodWireState.STOPPED
+    }
+    nodes: dict[IPv6Address, HostState] = {}
+    for r in rules:
+        if (
+            r.svc == ServiceKind.HOST_CAPACITY
+            and r.state == PodWireState.READY
+            and r.mem_16m > 0
+            and r.cpu_pct > 0
+            and r.src not in drained_nodes
+        ):
+            nodes[r.src] = HostState(
+                addr=r.src,
+                rem_mem=r.mem_16m,
+                rem_cpu=r.cpu_pct,
+                max_mem=r.mem_16m,
+                max_cpu=r.cpu_pct,
+            )
+
+    live_hosts = set(nodes.keys()) | drained_nodes
+    eligible_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    veto_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    intent_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    owned_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    ready_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    stopped_pods: set[IPv6Address] = set()
+
+    for r in rules:
+        if r.svc != ServiceKind.POD_RECORD or r.src not in live_hosts:
+            continue
+        match r.state:
+            case PodWireState.ELIGIBLE:
+                eligible_srcs.setdefault(r.dst, set()).add(r.src)
+            case PodWireState.VETOED:
+                veto_srcs.setdefault(r.dst, set()).add(r.src)
+            case PodWireState.CLAIM_INTENT:
+                intent_srcs.setdefault(r.dst, set()).add(r.src)
+            case PodWireState.OWNED_RUNNING:
+                owned_srcs.setdefault(r.dst, set()).add(r.src)
+            case PodWireState.READY:
+                ready_srcs.setdefault(r.dst, set()).add(r.src)
+                owned_srcs.setdefault(r.dst, set()).add(r.src)
+            case PodWireState.STOPPED:
+                stopped_pods.add(r.dst)
+
+    return (
+        drained_nodes,
+        nodes,
+        live_hosts,
+        eligible_srcs,
+        veto_srcs,
+        intent_srcs,
+        owned_srcs,
+        ready_srcs,
+        stopped_pods,
+    )
+
+
 def marshal_cluster_status(
     self_v6: IPv6Address,
     anchors: list[IPv6Address],
     rules: list[FlowSpecRule],
-    pods: list[PodSpec],
-    state: ReconcilerState,
-    now_ms: int,
-    timing: TimingConfig,
+    spokes: tuple[IPv6Address, ...] | list[IPv6Address] = (),
 ) -> dict[str, Any]:
     (
         drained_nodes,
@@ -1423,182 +1696,82 @@ def marshal_cluster_status(
         owned_srcs,
         ready_srcs,
         stopped_pods,
-    ) = _index_mesh_rib(rules, pods)
+    ) = _index_safi_rib(rules)
 
     anchor_set = set(anchors)
+    spoke_set = set(spokes)
     live_anchors = sum(1 for a in anchors if a in live_hosts)
     has_quorum = (self_v6 in live_hosts) and (2 * live_anchors > len(anchors))
 
-    bundles = build_pod_bundles(pods)
-    bundle_owners: dict[str, IPv6Address] = {}
-    bundle_phase: dict[str, str] = {}
-    bundle_owner_str: dict[str, str] = {}
-
-    # Pass 1 & 1b: Existing active owners and ungraceful vs graceful release tracking
-    for b in bundles:
-        is_stopped = any(stopped_pods[m.name] for m in b.members)
-        active_owners = sorted({h for m in b.members for h in owned_srcs[m.name]}, key=int)
-        if active_owners:
-            winner = active_owners[0]
-            bundle_owners[b.bundle_id] = winner
-            if winner in nodes:
-                nodes[winner].deduct(b.total_mem_16m, b.total_cpu_pct)
-            winner_vetoed = (
-                winner in drained_nodes
-                or any(winner in veto_srcs[m.name] for m in b.members)
-                or (winner == self_v6 and any(m.masked or m.failed for m in b.members))
-            )
-            bundle_owner_str[b.bundle_id] = str(winner)
-            if not has_quorum:
-                bundle_phase[b.bundle_id] = "no-quorum"
-            elif is_stopped:
-                bundle_phase[b.bundle_id] = "stopped"
-            elif winner_vetoed:
-                bundle_phase[b.bundle_id] = "draining"
-            else:
-                bundle_phase[b.bundle_id] = "active"
-        else:
-            if not has_quorum:
-                bundle_owner_str[b.bundle_id] = "-"
-                bundle_phase[b.bundle_id] = "no-quorum"
-                continue
-            if is_stopped:
-                bundle_owner_str[b.bundle_id] = "-"
-                bundle_phase[b.bundle_id] = "stopped"
-                continue
-            prev = state.observed_owners.get(b.bundle_id)
-            lost_at = state.ungraceful_lost_ms.get(b.bundle_id)
-            graceful_release = prev is not None and (
-                prev in drained_nodes or any(prev in veto_srcs[m.name] for m in b.members)
-            )
-            if not graceful_release:
-                is_held = False
-                if lost_at is not None:
-                    if lost_at > now_ms or (now_ms - lost_at) < timing.takeover_hold_ms:
-                        is_held = True
-                elif prev is not None and prev not in live_hosts:
-                    is_held = True
-                if is_held:
-                    bundle_owner_str[b.bundle_id] = "-"
-                    bundle_phase[b.bundle_id] = "hold-down"
-
-    # Pass 2: Deterministic placement & two-phase CLAIM_INTENT barrier (only when quorum holds)
-    if has_quorum:
-        for b in bundles:
-            if b.bundle_id in bundle_owners or b.bundle_id in bundle_phase:
-                continue
-            root = b.members[0]
-            eligible_hosts = set(nodes.keys())
-            for m in b.members:
-                eligible_hosts &= eligible_srcs[m.name] - veto_srcs[m.name]
-                if m.masked or m.failed:
-                    eligible_hosts.discard(self_v6)
-
-            forbidden_hosts = {bundle_owners[cid] for cid in b.conflicts if cid in bundle_owners}
-            allowed_hosts = eligible_hosts - forbidden_hosts
-
-            valid_claimants = [
-                h
-                for h in intent_srcs[root.name]
-                if h in allowed_hosts
-                and nodes[h].rem_mem >= b.total_mem_16m
-                and nodes[h].rem_cpu >= b.total_cpu_pct
-            ]
-            if valid_claimants:
-                claim_winner = min(valid_claimants, key=int)
-                nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
-                bundle_owners[b.bundle_id] = claim_winner
-                bundle_owner_str[b.bundle_id] = str(claim_winner)
-                bundle_phase[b.bundle_id] = "claiming"
-            else:
-                candidates = [
-                    nodes[h]
-                    for h in allowed_hosts
-                    if nodes[h].rem_mem >= b.total_mem_16m and nodes[h].rem_cpu >= b.total_cpu_pct
-                ]
-                winner_st = min(candidates, default=None)
-                if winner_st is not None:
-                    winner_st.deduct(b.total_mem_16m, b.total_cpu_pct)
-                    bundle_owners[b.bundle_id] = winner_st.addr
-                    bundle_owner_str[b.bundle_id] = str(winner_st.addr)
-                    bundle_phase[b.bundle_id] = "claiming"
-                else:
-                    bundle_owner_str[b.bundle_id] = "-"
-                    bundle_phase[b.bundle_id] = "unschedulable"
-
-    bundle_failover_next: dict[str, str] = {}
-    for b in bundles:
-        phase = bundle_phase.get(b.bundle_id, "unschedulable")
-        if phase in ("stopped", "unschedulable", "no-quorum"):
-            bundle_failover_next[b.bundle_id] = "-"
-            continue
-        eligible_hosts = set(nodes.keys())
-        for m in b.members:
-            eligible_hosts &= eligible_srcs[m.name] - veto_srcs[m.name]
-            if m.masked or m.failed:
-                eligible_hosts.discard(self_v6)
-        cur_owner = bundle_owners.get(b.bundle_id)
-        if cur_owner is not None:
-            eligible_hosts.discard(cur_owner)
-        forbidden_hosts = {bundle_owners[cid] for cid in b.conflicts if cid in bundle_owners}
-        allowed_hosts = eligible_hosts - forbidden_hosts
-        failover_candidates = [
-            nodes[h]
-            for h in allowed_hosts
-            if nodes[h].rem_mem >= b.total_mem_16m and nodes[h].rem_cpu >= b.total_cpu_pct
-        ]
-        next_st = min(failover_candidates, default=None)
-        bundle_failover_next[b.bundle_id] = str(next_st.addr) if next_st is not None else "-"
-
     hosts_out: list[dict[str, Any]] = []
-    for h in sorted(live_hosts | anchor_set, key=int):
-        is_anchor = h in anchor_set
+    for h in sorted(live_hosts | anchor_set | spoke_set, key=int):
+        role = "anchor" if h in anchor_set else "spoke"
         if h in drained_nodes:
             h_status = "drained"
-            rem_mem_mb = 0
-            max_mem_mb = 0
-            rem_cpu_pct = 0
-            max_cpu_pct = 0
+            mem_mb = 0
+            cpu_pct = 0
         elif h in nodes:
             h_status = "ready"
             st_h = nodes[h]
-            rem_mem_mb = st_h.rem_mem * 16
-            max_mem_mb = st_h.max_mem * 16
-            rem_cpu_pct = st_h.rem_cpu
-            max_cpu_pct = st_h.max_cpu
+            mem_mb = st_h.max_mem * 16
+            cpu_pct = st_h.max_cpu
         else:
             h_status = "offline"
-            rem_mem_mb = 0
-            max_mem_mb = 0
-            rem_cpu_pct = 0
-            max_cpu_pct = 0
+            mem_mb = 0
+            cpu_pct = 0
         hosts_out.append({
             "host": str(h),
+            "role": role,
             "status": h_status,
-            "anchor": is_anchor,
-            "rem_mem_mb": rem_mem_mb,
-            "max_mem_mb": max_mem_mb,
-            "rem_cpu_pct": rem_cpu_pct,
-            "max_cpu_pct": max_cpu_pct,
+            "mem_mb": mem_mb,
+            "cpu_pct": cpu_pct,
         })
 
-    pod_rows_by_name: dict[str, dict[str, Any]] = {}
-    for b in bundles:
-        b_phase = bundle_phase.get(b.bundle_id, "unschedulable")
-        owner_s = bundle_owner_str.get(b.bundle_id, "-")
-        next_s = bundle_failover_next.get(b.bundle_id, "-")
-        for m in b.members:
-            if b_phase == "active":
-                m_phase = "ready" if ready_srcs[m.name] else "running"
+    all_pod_v6s = (
+        set(eligible_srcs)
+        | set(veto_srcs)
+        | set(intent_srcs)
+        | set(owned_srcs)
+        | set(ready_srcs)
+        | stopped_pods
+    )
+    pods_out: list[dict[str, Any]] = []
+    for dst in sorted(all_pod_v6s, key=int):
+        owners = sorted(owned_srcs.get(dst, set()), key=int)
+        ready_on = sorted(ready_srcs.get(dst, set()), key=int)
+        claiming = sorted(intent_srcs.get(dst, set()), key=int)
+        vetoed_set = veto_srcs.get(dst, set())
+        eligible_set = eligible_srcs.get(dst, set()) - vetoed_set
+        vetoed_sorted = sorted(vetoed_set, key=int)
+        eligible_sorted = sorted(eligible_set, key=int)
+
+        if not has_quorum:
+            phase = "no-quorum"
+        elif dst in stopped_pods:
+            phase = "stopped"
+        elif owners:
+            primary = owners[0]
+            if primary in drained_nodes or primary in vetoed_set:
+                phase = "draining"
+            elif ready_on:
+                phase = "ready"
             else:
-                m_phase = b_phase
-            pod_rows_by_name[m.name] = {
-                "pod": m.name,
-                "v6": str(m.v6),
-                "owner": owner_s,
-                "phase": m_phase,
-                "failover_next": next_s,
-            }
+                phase = "running"
+        elif claiming:
+            phase = "claiming"
+        else:
+            phase = "unowned"
+
+        pods_out.append({
+            "v6": str(dst),
+            "owner": str(owners[0]) if owners else "-",
+            "phase": phase,
+            "owners": [str(h) for h in owners],
+            "ready_on": [str(h) for h in ready_on],
+            "claiming": [str(h) for h in claiming],
+            "eligible": [str(h) for h in eligible_sorted],
+            "vetoed": [str(h) for h in vetoed_sorted],
+        })
 
     return {
         "observer": str(self_v6),
@@ -1606,8 +1779,350 @@ def marshal_cluster_status(
         "live_anchors": live_anchors,
         "total_anchors": len(anchors),
         "hosts": hosts_out,
-        "pods": [pod_rows_by_name[p.name] for p in pods if p.name in pod_rows_by_name],
+        "pods": pods_out,
     }
+
+
+def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
+    lines = base_frr_text.splitlines()
+    bgp_start_idx: int | None = None
+    host_asn: int | None = None
+    for idx, line in enumerate(lines):
+        m = re.match(r"^router bgp (\d+)\s*$", line)
+        if m:
+            bgp_start_idx = idx
+            host_asn = int(m.group(1))
+            break
+    if bgp_start_idx is None or host_asn is None:
+        raise ValueError("Base FRR config does not contain an unindented 'router bgp <asn>' block")
+
+    bgp_insert_idx = len(lines)
+    for idx in range(bgp_start_idx + 1, len(lines)):
+        line = lines[idx]
+        if line and not line[0].isspace():
+            bgp_insert_idx = idx
+            break
+
+    self_v6 = canon_ipv6(str(cfg["self_v6"]))
+    anchors = [canon_ipv6(str(a)) for a in cfg.get("anchors", [])]
+    spokes = [canon_ipv6(str(s)) for s in cfg.get("spokes", [])]
+    role = str(cfg.get("role") or ("anchor" if self_v6 in anchors else "spoke")).strip().lower()
+    speaker_v6 = canon_ipv6(str(cfg.get("local_speaker_v6") or "fd00::2"))
+    speaker_port = int(cfg.get("local_speaker_port", 1791))
+    bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
+    if bmp_listen.startswith("["):
+        bmp_host, _, bmp_port_s = bmp_listen[1:].partition("]:")
+    else:
+        bmp_host, _, bmp_port_s = bmp_listen.rpartition(":")
+    bmp_port = int(bmp_port_s)
+
+    keepalive_sec = int(cfg.get("bgp_keepalive_sec", 2))
+    hold_sec = int(cfg.get("bgp_hold_sec", 6))
+    gr_restart_sec = int(cfg.get("gr_restart_sec", 15))
+    gr_stalepath_sec = int(cfg.get("gr_stalepath_sec", 20))
+
+    cfg_asn = cfg.get("local_asn")
+    if cfg_asn is None:
+        local_asn = host_asn
+        local_is_ibgp = True
+    else:
+        local_asn = int(cfg_asn)
+        local_is_ibgp = local_asn == host_asn
+
+    remote_hubs = [h for h in anchors if h != self_v6]
+    remote_spokes = [s for s in spokes if s != self_v6 and s not in anchors] if role == "anchor" else []
+
+    as_local_regex = "^$" if local_is_ibgp else f"^{local_asn}$"
+    pre_lines = [
+        "!",
+        f"ipv6 route {speaker_v6}/128 lo",
+        "!",
+        f"bgp as-path access-list as-mesh-local-only permit {as_local_regex}",
+    ]
+    if remote_spokes:
+        pre_lines.append("bgp as-path access-list as-mesh-one-hop permit ^([0-9]+)?$")
+    pre_lines.extend([
+        "!",
+        "route-map rm-mesh-fs-in permit 10",
+        "exit",
+        "!",
+        "route-map rm-mesh-fs-origin-out permit 10",
+        " match as-path as-mesh-local-only",
+        "exit",
+        "!",
+    ])
+    if remote_spokes:
+        pre_lines.extend([
+            "route-map rm-mesh-fs-hub-to-spoke permit 10",
+            " match as-path as-mesh-one-hop",
+            "exit",
+            "!",
+        ])
+
+    in_bgp_lines = [
+        " !",
+        " bgp graceful-restart",
+        " bgp graceful-restart preserve-fw-state",
+        f" bgp graceful-restart restart-time {gr_restart_sec}",
+        f" bgp graceful-restart stalepath-time {gr_stalepath_sec}",
+        " !",
+        " bmp targets pod-mesh",
+        "  bmp mirror",
+        f"  bmp connect {bmp_host} port {bmp_port} min-retry 1000 max-retry 2000",
+        " exit",
+        " !",
+        " neighbor mesh-local peer-group",
+    ]
+    if local_is_ibgp:
+        in_bgp_lines.extend([
+            " neighbor mesh-local remote-as internal",
+            f" neighbor mesh-local update-source {self_v6}",
+        ])
+    else:
+        in_bgp_lines.extend([
+            f" neighbor mesh-local remote-as {local_asn}",
+            f" neighbor mesh-local update-source {self_v6}",
+            " neighbor mesh-local ebgp-multihop 2",
+        ])
+    in_bgp_lines.extend([
+        " neighbor mesh-local timers 0 0",
+        " neighbor mesh-local timers connect 1",
+        f" neighbor {speaker_v6} peer-group mesh-local",
+        f" neighbor {speaker_v6} port {speaker_port}",
+    ])
+
+    if remote_hubs:
+        in_bgp_lines.extend([
+            " !",
+            " neighbor mesh-hubs peer-group",
+            " neighbor mesh-hubs remote-as external",
+            f" neighbor mesh-hubs update-source {self_v6}",
+            " neighbor mesh-hubs ebgp-multihop 4",
+            f" neighbor mesh-hubs timers {keepalive_sec} {hold_sec}",
+        ])
+        for hub_v6 in remote_hubs:
+            in_bgp_lines.append(f" neighbor {hub_v6} peer-group mesh-hubs")
+
+    if remote_spokes:
+        in_bgp_lines.extend([
+            " !",
+            " neighbor mesh-spokes peer-group",
+            " neighbor mesh-spokes remote-as external",
+            f" neighbor mesh-spokes update-source {self_v6}",
+            " neighbor mesh-spokes ebgp-multihop 4",
+            f" neighbor mesh-spokes timers {keepalive_sec} {hold_sec}",
+        ])
+        for spoke_v6 in remote_spokes:
+            in_bgp_lines.append(f" neighbor {spoke_v6} peer-group mesh-spokes")
+
+    in_bgp_lines.extend([
+        " !",
+        " address-family ipv6 flowspec",
+        "  neighbor mesh-local activate",
+    ])
+    if not local_is_ibgp:
+        in_bgp_lines.extend([
+            "  neighbor mesh-local route-map rm-mesh-fs-in in",
+            "  neighbor mesh-local route-map rm-mesh-fs-in out",
+        ])
+    if remote_hubs:
+        in_bgp_lines.extend([
+            "  neighbor mesh-hubs activate",
+            "  neighbor mesh-hubs route-map rm-mesh-fs-in in",
+            "  neighbor mesh-hubs route-map rm-mesh-fs-origin-out out",
+        ])
+    if remote_spokes:
+        in_bgp_lines.extend([
+            "  neighbor mesh-spokes activate",
+            "  neighbor mesh-spokes route-map rm-mesh-fs-in in",
+            "  neighbor mesh-spokes route-map rm-mesh-fs-hub-to-spoke out",
+        ])
+    in_bgp_lines.append(" exit-address-family")
+
+    out_lines = (
+        lines[:bgp_start_idx]
+        + pre_lines
+        + lines[bgp_start_idx:bgp_insert_idx]
+        + in_bgp_lines
+        + lines[bgp_insert_idx:]
+    )
+    return "\n".join(out_lines) + "\n"
+
+
+def _copy_owner_and_mode(src: Path, dst: Path) -> None:
+    try:
+        st = src.stat()
+        os.chmod(dst, stat.S_IMODE(st.st_mode))
+        try:
+            os.chown(dst, st.st_uid, st.st_gid)
+        except PermissionError:
+            pass
+    except OSError:
+        pass
+
+
+def cmd_compose_frr(src_dir: Path | None = None, dst_dir: Path | None = None) -> Path:
+    cfg = load_mesh_config()
+    if src_dir is None:
+        bgp_pod = str(cfg.get("bgp_pod") or DEFAULT_BGP_POD).strip()
+        if bgp_pod.endswith(".service"):
+            bgp_pod = bgp_pod[:-8]
+        src_dir = _resolve_frr_base_dir(bgp_pod, str(cfg.get("frr_base_dir") or ""))
+    if dst_dir is None:
+        dst_dir = COMPOSED_FRR_DIR
+
+    src_frr = src_dir / "frr.conf"
+    if not src_frr.is_file():
+        raise SystemExit(f"Base FRR config not found: {src_frr}")
+
+    composed = compose_frr_config(src_frr.read_text(encoding="utf-8"), cfg)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    _copy_owner_and_mode(src_dir, dst_dir)
+
+    src_vtysh = src_dir / "vtysh.conf"
+    if src_vtysh.is_file():
+        dst_vtysh = dst_dir / "vtysh.conf"
+        atomic_write_text(dst_vtysh, src_vtysh.read_text(encoding="utf-8"), mode=0o640)
+        _copy_owner_and_mode(src_vtysh, dst_vtysh)
+
+    dst_frr = dst_dir / "frr.conf"
+    atomic_write_text(dst_frr, composed, mode=0o640)
+    _copy_owner_and_mode(src_frr, dst_frr)
+    return dst_dir
+
+
+def cmd_reload_frr(test_only: bool = False) -> None:
+    cfg = load_mesh_config()
+    bgp_pod = str(cfg.get("bgp_pod") or DEFAULT_BGP_POD).strip()
+    if bgp_pod.endswith(".service"):
+        bgp_pod = bgp_pod[:-8]
+
+    dst_dir = cmd_compose_frr()
+    vol_run = RUN_PODS_DIR / bgp_pod / "vol" / "run"
+    if not vol_run.is_dir():
+        raise SystemExit(f"FRR runtime directory not found: {vol_run}")
+
+    rootfs = _resolve_frr_rootfs(bgp_pod)
+    if rootfs is None or not rootfs.is_dir():
+        raise SystemExit(f"FRR bgpd rootfs not found for {bgp_pod}")
+
+    proc = subprocess.run(
+        [
+            "/usr/bin/systemd-run",
+            "--wait",
+            "--pipe",
+            "--collect",
+            f"--property=RootDirectory={rootfs}",
+            "--property=MountAPIVFS=yes",
+            "--property=TemporaryFileSystem=/tmp",
+            "--property=TemporaryFileSystem=/var/log",
+            f"--property=BindPaths={vol_run}:/run/frr",
+            f"--property=BindReadOnlyPaths={dst_dir}:/etc/frr",
+            "--",
+            "/usr/lib/frr/frr-reload.py",
+            "--test" if test_only else "--reload",
+            "/etc/frr/frr.conf",
+        ],
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(proc.returncode)
+
+
+def sync_mesh_firewall(cfg: dict[str, Any]) -> None:
+    ip6tables_bin = shutil.which("ip6tables") or (
+        "/usr/sbin/ip6tables" if os.path.exists("/usr/sbin/ip6tables") else None
+    )
+    if not ip6tables_bin or not os.access(ip6tables_bin, os.X_OK):
+        return
+
+    self_v6 = canon_ipv6(str(cfg["self_v6"]))
+    anchors = [canon_ipv6(str(a)) for a in cfg.get("anchors", [])]
+    spokes = [canon_ipv6(str(s)) for s in cfg.get("spokes", [])]
+    role = str(cfg.get("role") or ("anchor" if self_v6 in anchors else "spoke")).strip().lower()
+    if role == "anchor":
+        remote_hubs = [h for h in anchors if h != self_v6]
+        remote_spokes = [s for s in spokes if s != self_v6 and s not in anchors]
+        allowed_peers = remote_hubs + remote_spokes
+    else:
+        allowed_peers = [h for h in anchors if h != self_v6]
+
+    chk = subprocess.run(
+        [ip6tables_bin, "-w", "-L", MESH_FW_CHAIN, "-n"],
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    if chk.returncode != 0:
+        subprocess.run([ip6tables_bin, "-w", "-N", MESH_FW_CHAIN], check=True, timeout=5)
+
+    subprocess.run([ip6tables_bin, "-w", "-F", MESH_FW_CHAIN], check=True, timeout=5)
+    for peer in allowed_peers:
+        subprocess.run(
+            [
+                ip6tables_bin,
+                "-w",
+                "-A",
+                MESH_FW_CHAIN,
+                "-s",
+                f"{peer}/128",
+                "-p",
+                "tcp",
+                "-m",
+                "tcp",
+                "--dport",
+                "179",
+                "-j",
+                "ACCEPT",
+            ],
+            check=True,
+            timeout=5,
+        )
+
+    jump_chk = subprocess.run(
+        [
+            ip6tables_bin,
+            "-w",
+            "-C",
+            "INPUT",
+            "-p",
+            "tcp",
+            "-m",
+            "tcp",
+            "--dport",
+            "179",
+            "-j",
+            MESH_FW_CHAIN,
+        ],
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    if jump_chk.returncode != 0:
+        subprocess.run(
+            [
+                ip6tables_bin,
+                "-w",
+                "-I",
+                "INPUT",
+                "1",
+                "-p",
+                "tcp",
+                "-m",
+                "tcp",
+                "--dport",
+                "179",
+                "-j",
+                MESH_FW_CHAIN,
+            ],
+            check=True,
+            timeout=5,
+        )
+
+
+def cmd_sync_firewall() -> None:
+    sync_mesh_firewall(load_mesh_config())
 
 
 def cmd_bootstrap() -> None:
@@ -1627,6 +2142,20 @@ def cmd_bootstrap() -> None:
     if bmp_sock_path.is_file():
         try:
             was_accept_yes = "Accept=yes" in bmp_sock_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            pass
+
+    node_sock_path = RUN_UNITS_DIR / "mesh-node.socket"
+    expected_node_listen = f"ListenStream=[{speaker_v6}]:{speaker_port}"
+    restart_node_socket = False
+    if node_sock_path.is_file():
+        try:
+            old_listens = [
+                ln.strip()
+                for ln in node_sock_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if ln.strip().startswith("ListenStream=")
+            ]
+            restart_node_socket = old_listens != [expected_node_listen]
         except OSError:
             pass
 
@@ -1710,6 +2239,7 @@ def cmd_bootstrap() -> None:
         check=True,
         timeout=5,
     )
+    sync_mesh_firewall(cfg)
     subprocess.run(["/bin/systemctl", "daemon-reload"], check=True, timeout=15)
 
     if was_accept_yes:
@@ -1720,6 +2250,13 @@ def cmd_bootstrap() -> None:
         )
         subprocess.run(
             ["/bin/systemctl", "restart", "mesh-bmp.socket"],
+            check=False,
+            timeout=10,
+        )
+
+    if restart_node_socket:
+        subprocess.run(
+            ["/bin/systemctl", "restart", "mesh-node.socket"],
             check=False,
             timeout=10,
         )
@@ -1841,12 +2378,102 @@ def cmd_unevict(target: str) -> None:
     cmd_notify("eligible", unit_prefix, v6)
 
 
+def run_health_probe(unit_prefix: str, meta: PodSpec | None, timeout_sec: float) -> bool:
+    if meta is None:
+        return True
+
+    for app in meta.health_apps:
+        svc = app if app.endswith(".service") else f"{app}.service"
+        try:
+            proc = subprocess.run(
+                ["/bin/systemctl", "-M", unit_prefix, "is-active", "--quiet", svc],
+                capture_output=True,
+                check=False,
+                timeout=timeout_sec,
+            )
+            if proc.returncode != 0:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    if meta.health_bgp_afi:
+        try:
+            proc = subprocess.run(
+                [
+                    "/usr/bin/systemd-run",
+                    "-M",
+                    unit_prefix,
+                    "-q",
+                    "--collect",
+                    "--pipe",
+                    "--wait",
+                    "pod-exec",
+                    "bgpd",
+                    "vtysh",
+                    "-c",
+                    f"show bgp {meta.health_bgp_afi} unicast summary json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_sec,
+            )
+            if proc.returncode != 0:
+                return False
+            data = json.loads(proc.stdout)
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+            return False
+
+        if not isinstance(data, dict):
+            return False
+        peers = data.get("peers")
+        if not isinstance(peers, dict):
+            afi_block = data.get(f"{meta.health_bgp_afi}Unicast")
+            peers = afi_block.get("peers") if isinstance(afi_block, dict) else None
+        if not isinstance(peers, dict):
+            return False
+
+        target_peers = set(meta.health_bgp_peers)
+        for p in meta.health_bgp_peers:
+            try:
+                target_peers.add(canon_ipv6(p))
+            except (AddressValueError, ValueError):
+                pass
+
+        established = 0
+        for p_name, p_info in peers.items():
+            if target_peers and str(p_name) not in target_peers:
+                continue
+            if isinstance(p_info, dict) and p_info.get("state") == "Established":
+                established += 1
+        if established < 1:
+            return False
+
+    if meta.health_cmd:
+        try:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", meta.health_cmd],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_sec,
+            )
+            if proc.returncode != 0:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    return True
+
+
 def cmd_health(target: str) -> None:
     unit_prefix = target[:-8] if target.endswith(".service") else target
     cfg = load_mesh_config()
     timing = timing_from_config(cfg)
     meta = parse_unit_file_metadata(unit_prefix)
 
+    health_apps = meta.health_apps if meta else ()
+    health_bgp_afi = meta.health_bgp_afi if meta else ""
     health_cmd = meta.health_cmd if meta else ""
     interval_ms = meta.health_interval_ms if (meta and meta.health_interval_ms > 0) else timing.health_interval_ms
     startup_grace_ms = (
@@ -1868,7 +2495,7 @@ def cmd_health(target: str) -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    if not health_cmd:
+    if not (health_apps or health_bgp_afi or health_cmd):
         cmd_notify("ready", unit_prefix)
         while not stop_event.wait(timeout=5.0):
             pass
@@ -1882,18 +2509,7 @@ def cmd_health(target: str) -> None:
     probe_timeout_sec = max(5.0, interval_ms / 1000.0)
 
     while not stop_event.is_set():
-        probe_ok = False
-        try:
-            proc = subprocess.run(
-                ["/bin/sh", "-c", health_cmd],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=probe_timeout_sec,
-            )
-            probe_ok = proc.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            probe_ok = False
+        probe_ok = run_health_probe(unit_prefix, meta, probe_timeout_sec)
 
         if stop_event.is_set():
             break
@@ -1927,7 +2543,6 @@ def cmd_speak() -> None:
     cfg = load_mesh_config()
     timing = timing_from_config(cfg)
     src_v6 = parse_v6(cfg["self_v6"])
-    local_asn = int(cfg.get("local_asn", LOCAL_ASN))
     mem_16m, cpu_pct = host_allocatable_resources(cfg)
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1935,13 +2550,25 @@ def cmd_speak() -> None:
     for sub in ("stopped", "vetoed", "ready", "claiming"):
         (STATE_DIR / sub).mkdir(parents=True, exist_ok=True)
 
-    if not read_bgp_pdu(0):
+    peer_open = read_bgp_pdu(0)
+    if not peer_open:
         return
+    peer_asn, peer_rid = parse_bgp_open(peer_open)
+    cfg_asn = cfg.get("local_asn")
+    if cfg_asn is None:
+        local_asn = peer_asn
+        is_ibgp = True
+    else:
+        local_asn = int(cfg_asn)
+        is_ibgp = local_asn == peer_asn
+    speaker_rid = "127.0.0.3" if peer_rid == "127.0.0.2" else "127.0.0.2"
+
     if not write_all(
         1,
         build_bgp_open_and_keepalive(
             local_asn=local_asn,
             gr_restart_sec=timing.gr_restart_sec,
+            router_id=speaker_rid,
         ),
     ):
         return
@@ -1958,6 +2585,7 @@ def cmd_speak() -> None:
             0,
             0,
             local_asn=local_asn,
+            is_ibgp=is_ibgp,
         )
     else:
         host_cap_pkt = build_safi133_update(
@@ -1969,6 +2597,7 @@ def cmd_speak() -> None:
             mem_16m,
             cpu_pct,
             local_asn=local_asn,
+            is_ibgp=is_ibgp,
         )
     if not write_all(1, host_cap_pkt):
         return
@@ -1992,6 +2621,7 @@ def cmd_speak() -> None:
                 0,
                 0,
                 local_asn=local_asn,
+                is_ibgp=is_ibgp,
             ),
         ):
             return
@@ -2022,6 +2652,7 @@ def cmd_speak() -> None:
                         0,
                         0,
                         local_asn=local_asn,
+                        is_ibgp=is_ibgp,
                     ),
                 ):
                     return
@@ -2037,6 +2668,7 @@ def cmd_speak() -> None:
                             0,
                             0,
                             local_asn=local_asn,
+                            is_ibgp=is_ibgp,
                         ),
                     ):
                         return
@@ -2067,6 +2699,7 @@ def cmd_speak() -> None:
                     0,
                     0,
                     local_asn=local_asn,
+                    is_ibgp=is_ibgp,
                 ),
             ):
                 return
@@ -2103,6 +2736,7 @@ def cmd_speak() -> None:
                                             new_cpu,
                                             src_v6,
                                             local_asn=local_asn,
+                                            is_ibgp=is_ibgp,
                                         )
                                         if pkt is not None and not write_all(1, pkt):
                                             return
@@ -2130,6 +2764,7 @@ def cmd_speak() -> None:
                                         mem_16m,
                                         cpu_pct,
                                         local_asn=local_asn,
+                                        is_ibgp=is_ibgp,
                                     )
                                     if pkt is not None and not write_all(1, pkt):
                                         return
@@ -2468,9 +3103,9 @@ def cmd_config() -> None:
 
 def cmd_status(as_json: bool = False) -> None:
     cfg = load_mesh_config()
-    timing = timing_from_config(cfg)
     self_v6 = parse_v6(cfg["self_v6"])
     anchors = [parse_v6(a) for a in cfg.get("anchors", [])]
+    spokes = [parse_v6(s) for s in cfg.get("spokes", [])]
     bgp_pod = str(cfg.get("bgp_pod") or DEFAULT_BGP_POD).strip()
     if bgp_pod.endswith(".service"):
         bgp_pod = bgp_pod[:-8]
@@ -2513,17 +3148,11 @@ def cmd_status(as_json: bool = False) -> None:
     except ValueError as exc:
         raise SystemExit(f"Failed to parse BGP RIB JSON from {bgp_pod}: {exc}") from exc
 
-    now_ms = mono_ms()
-    state = load_reconciler_state(now_ms)
-    pods = discover_all_mesh_pods()
     report = marshal_cluster_status(
         self_v6,
         anchors,
         rules,
-        pods,
-        state,
-        now_ms,
-        timing,
+        spokes=spokes,
     )
     if as_json:
         print(json.dumps(report, indent=2))
@@ -2535,23 +3164,28 @@ def cmd_status(as_json: bool = False) -> None:
         f"({report['live_anchors']}/{report['total_anchors']} anchors)"
     )
     print("\nHOSTS:")
-    print(f"  {'HOST':<18} {'STATUS':<10} {'FREE_MEM':<18} {'FREE_CPU':<14}")
+    print(f"  {'HOST':<20} {'ROLE':<8} {'STATUS':<10} {'ALLOC_MEM':<14} {'ALLOC_CPU':<10}")
     for h in report["hosts"]:
-        mem_s = f"{h['rem_mem_mb']}/{h['max_mem_mb']} MiB"
-        cpu_s = f"{h['rem_cpu_pct']}/{h['max_cpu_pct']}%"
-        print(f"  {h['host']:<18} {h['status']:<10} {mem_s:<18} {cpu_s:<14}")
+        mem_s = f"{h['mem_mb']} MiB"
+        cpu_s = f"{h['cpu_pct']}%"
+        print(f"  {h['host']:<20} {h['role']:<8} {h['status']:<10} {mem_s:<14} {cpu_s:<10}")
     print("\nPODS:")
-    print(f"  {'POD':<18} {'V6':<20} {'OWNER':<16} {'PHASE':<16} {'NEXT_FAILOVER':<16}")
+    print(f"  {'POD_V6':<22} {'OWNER':<18} {'PHASE':<12} {'ELIGIBLE':<24} {'VETOED':<20}")
     for p in report["pods"]:
+        elig_s = ",".join(p["eligible"]) if p["eligible"] else "-"
+        veto_s = ",".join(p["vetoed"]) if p["vetoed"] else "-"
         print(
-            f"  {p['pod']:<18} {p['v6']:<20} {p['owner']:<16} "
-            f"{p['phase']:<16} {p['failover_next']:<16}"
+            f"  {p['v6']:<22} {p['owner']:<18} {p['phase']:<12} "
+            f"{elig_s:<24} {veto_s:<20}"
         )
 
 
 def main() -> None:
     if len(sys.argv) < 2:
-        sys.exit("Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict|health|config|status>")
+        sys.exit(
+            "Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict|health|"
+            "config|status|compose-frr|reload-frr|sync-firewall>"
+        )
     match sys.argv[1:]:
         case ["bootstrap"]:
             cmd_bootstrap()
@@ -2579,6 +3213,37 @@ def main() -> None:
                 else:
                     sys.exit(f"Unknown status option: {arg}")
             cmd_status(as_json=as_json)
+        case ["compose-frr", *rest]:
+            src_dir: Path | None = None
+            dst_dir: Path | None = None
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg == "--src" and i + 1 < len(rest):
+                    src_dir = Path(rest[i + 1])
+                    i += 2
+                elif arg.startswith("--src="):
+                    src_dir = Path(arg.split("=", 1)[1])
+                    i += 1
+                elif arg == "--dst" and i + 1 < len(rest):
+                    dst_dir = Path(rest[i + 1])
+                    i += 2
+                elif arg.startswith("--dst="):
+                    dst_dir = Path(arg.split("=", 1)[1])
+                    i += 1
+                else:
+                    sys.exit(f"Unknown compose-frr option: {arg}")
+            cmd_compose_frr(src_dir=src_dir, dst_dir=dst_dir)
+        case ["reload-frr", *rest]:
+            test_only = False
+            for arg in rest:
+                if arg == "--test":
+                    test_only = True
+                else:
+                    sys.exit(f"Unknown reload-frr option: {arg}")
+            cmd_reload_frr(test_only=test_only)
+        case ["sync-firewall"]:
+            cmd_sync_firewall()
         case _:
             sys.exit(f"Unknown or incomplete subcommand: {sys.argv[1:]}")
 

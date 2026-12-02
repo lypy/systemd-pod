@@ -31,6 +31,10 @@ Subcommands:
   mesh-health <unit>                Run Stage 2 readiness/liveness probe for mesh pod
   mesh-config                       Print resolved mesh configuration as JSON
   mesh-status [--json|-j]           Show cluster quorum, host headroom, and pod failover status
+  mesh-compose-frr [--src <dir>] [--dst <dir>]
+                                    Compose runtime FRR config with mesh peering
+  mesh-reload-frr [--test]          Compose and reload (or test) FRR config inside bgpd
+  mesh-sync-firewall                Synchronize ip6tables POD-MESH-BGP peer allowlist
 EOF
     exit 1
 }
@@ -635,6 +639,11 @@ cmd_start() {
         chown "${uid}:${gid}" "$vdir"
     done
 
+    MESH_ENABLED=0
+    if [ -n "${POD_MESH_ANCHORS:-}" ]; then
+        MESH_ENABLED=1
+    fi
+
     NSPAWN_HOST_BINDS=""
     for cred in "${CRED_DIR}"/host.bind.*; do
         [ -f "$cred" ] || continue
@@ -649,6 +658,10 @@ cmd_start() {
             esac
         done
         IFS="$old_ifs"; set +f
+        if [ "$MESH_ENABLED" -eq 1 ] && [ "$dst" = "/vol/conf" ] && [ -f "${src}/frr.conf" ]; then
+            /usr/lib/systemd/pod-mesh-ctl compose-frr --src "${src}" --dst /run/systemd-pod-mesh-frr
+            src="/run/systemd-pod-mesh-frr"
+        fi
         if [ -d "$src" ]; then
             mkdir -p "${STAGE1_ROOT}${dst}"
         else
@@ -741,6 +754,12 @@ cmd_start() {
             xget user.pod.unit "${img_dir}" > "${dropin_dir}/10-image.conf"
         fi
         tail -n +2 "$cred" | tr -d '\r' > "${dropin_dir}/20-credential.conf"
+        if [ "$MESH_ENABLED" -eq 1 ] && [ "$app_id" = "bgpd" ] && [ -f "${dropin_dir}/20-credential.conf" ]; then
+            if grep -q '^ExecStart=/usr/lib/frr/bgpd' "${dropin_dir}/20-credential.conf" && \
+               ! grep -q -- '-M bmp' "${dropin_dir}/20-credential.conf"; then
+                sed -i 's|^ExecStart=/usr/lib/frr/bgpd|ExecStart=/usr/lib/frr/bgpd -M bmp|' "${dropin_dir}/20-credential.conf"
+            fi
+        fi
         if [ ! -s "${dropin_dir}/20-credential.conf" ]; then
             rm -f "${dropin_dir}/20-credential.conf"
         fi
@@ -1664,6 +1683,15 @@ case "$cmd" in
         ;;
     mesh-status)
         exec /usr/lib/systemd/pod-mesh-ctl status "$@"
+        ;;
+    mesh-compose-frr)
+        exec /usr/lib/systemd/pod-mesh-ctl compose-frr "$@"
+        ;;
+    mesh-reload-frr)
+        exec /usr/lib/systemd/pod-mesh-ctl reload-frr "$@"
+        ;;
+    mesh-sync-firewall)
+        exec /usr/lib/systemd/pod-mesh-ctl sync-firewall "$@"
         ;;
     *)
         usage
