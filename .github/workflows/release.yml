@@ -1,0 +1,126 @@
+name: Release Packages
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check script syntax
+        run: |
+          sh -n host/usr/lib/systemd/pod-runtime
+          sh -n packaging/scripts/postinst.sh
+          sh -n packaging/scripts/postrm.sh
+          python3 -m py_compile host/usr/lib/systemd/pod-mesh-ctl
+
+      - name: Install nfpm
+        run: |
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_amd64.deb -o /tmp/nfpm.deb
+          sudo dpkg -i /tmp/nfpm.deb
+
+      - name: Build .deb and .rpm packages
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-git.${GITHUB_SHA::7}"
+          fi
+          mkdir -p dist
+          VERSION="$VERSION" nfpm package -f packaging/nfpm.yaml -p deb -t "dist/systemd-pod_${VERSION}_all.deb"
+          VERSION="$VERSION" nfpm package -f packaging/nfpm.yaml -p rpm -t "dist/systemd-pod-${VERSION}-1.noarch.rpm"
+          (cd dist && sha256sum systemd-pod_*_all.deb systemd-pod-*.noarch.rpm > SHA256SUMS)
+          ls -la dist
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/
+
+  verify-deb:
+    needs: build-packages
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: packages
+
+      - name: Install and verify .deb package
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ./systemd-pod_*_all.deb
+          dpkg-query -W systemd-pod
+          test -x /usr/lib/systemd/pod-runtime
+          test -x /usr/lib/systemd/pod-mesh-ctl
+          test -f /usr/lib/systemd/system/pod-.service.d/10-defaults.conf
+          [ "$(stat -c '%a' /usr/lib/systemd/pod-runtime)" = "755" ]
+          [ "$(stat -c '%a' /usr/lib/systemd/pod-mesh-ctl)" = "755" ]
+          [ "$(stat -c '%a' /usr/lib/systemd/system/pod-.service.d/10-defaults.conf)" = "644" ]
+          sh -n /usr/lib/systemd/pod-runtime
+
+  verify-rpm:
+    needs: build-packages
+    runs-on: ubuntu-latest
+    container: fedora:41
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: packages
+
+      - name: Install and verify .rpm package
+        run: |
+          dnf install -y --setopt=install_weak_deps=False ./systemd-pod-*.noarch.rpm
+          rpm -q systemd-pod
+          test -x /usr/lib/systemd/pod-runtime
+          test -x /usr/lib/systemd/pod-mesh-ctl
+          test -f /usr/lib/systemd/system/pod-.service.d/10-defaults.conf
+          [ "$(stat -c '%a' /usr/lib/systemd/pod-runtime)" = "755" ]
+          [ "$(stat -c '%a' /usr/lib/systemd/pod-mesh-ctl)" = "755" ]
+          [ "$(stat -c '%a' /usr/lib/systemd/system/pod-.service.d/10-defaults.conf)" = "644" ]
+          sh -n /usr/lib/systemd/pod-runtime
+
+  release:
+    needs: [verify-deb, verify-rpm]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber \
+              dist/systemd-pod_*_all.deb \
+              dist/systemd-pod-*.noarch.rpm \
+              dist/SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              dist/systemd-pod_*_all.deb \
+              dist/systemd-pod-*.noarch.rpm \
+              dist/SHA256SUMS
+          fi

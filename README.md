@@ -2,17 +2,54 @@
 
 This repository implements an OCI-compatible, [rkt](https://github.com/rkt)-style pod runtime directly on top of `systemd` and `systemd-nspawn` (`systemd` 252+).
 
-Images live sym linked under `/var/lib/machines` with a CAS under `/var/lib/machines/.store/<image>_<version>` as read-only directory trees. Image configuration is stored in extended attributes on the directory inode in the CAS.
+Images live symlinked under `/var/lib/machines` with a CAS under `/var/lib/machines/.store/<image>_<version>` as read-only directory trees. Image configuration is stored in extended attributes on the directory inode in the CAS.
+
+```mermaid
+flowchart TD
+    S0["Stage 0 (Host systemd)<br/>pod-*.service + 10-defaults.conf<br/>pod-runtime execute"]
+    CAS["Image CAS (/var/lib/machines/.store/)<br/>user.pod.* xattrs + /var/lib/machines/&lt;name&gt; symlinks"]
+    S1["Stage 1 (systemd-nspawn pod PID 1)<br/>shared namespaces + optional UserNS="]
+    S2["Stage 2 (in-pod systemd)<br/>pod-rootfs@&lt;app&gt;.service (OverlayFS)<br/>app@&lt;app&gt;.service (Security=)"]
+
+    S0 -->|"resolves stage1 &amp; app images"| CAS
+    S0 -->|"launches supervisor"| S1
+    CAS -->|"ro rootfs + :idmap bind"| S1
+    CAS -->|"ro lowerdir"| S2
+    S1 -->|"hosts Stage 2 units"| S2
+```
 
 ## Installation
 
-The repository contains three files for the host:
+`systemd-pod` ships three host components:
 
-* `host/usr/lib/systemd/pod-runtime` manages image import, sealing, garbage collection, command-line compilation, pod lifecycle, and in-container helper actions (stage 0).
-* `host/usr/lib/systemd/pod-mesh-ctl` is a Python 3 standard-library helper for optional MP-BGP SAFI 133 deterministic clustering.
-* `host/etc/systemd/system/pod-.service.d/10-defaults.conf` applies unit settings (`Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `PrivateMounts=yes`, `RuntimeDirectory=pods/%N`, `Environment=POD_NAME=%N`, and silent `UnregisterMachine` `ExecStartPre=`/`ExecStopPost=` hooks) to every `pod-*.service` unit.
+* `/usr/lib/systemd/pod-runtime` manages image bootstrap, import, sealing, garbage collection, command-line compilation, pod lifecycle, and in-container helper actions (stage 0).
+* `/usr/lib/systemd/pod-mesh-ctl` is a Python 3 standard-library helper for optional MP-BGP SAFI 133 deterministic clustering.
+* `10-defaults.conf` applies unit settings (`Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `PrivateMounts=yes`, `RuntimeDirectory=pods/%N`, `Environment=POD_NAME=%N`, and silent `UnregisterMachine` `ExecStartPre=`/`ExecStopPost=` hooks) to every `pod-*.service` unit.
 
-Install the host packages and copy all three files into place (`python3` is required only when using the mesh subcommands):
+Packaged installations place `10-defaults.conf` in `/usr/lib/systemd/system/pod-.service.d/10-defaults.conf`, while manual installations use `/etc/systemd/system/pod-.service.d/10-defaults.conf`.
+
+### Prebuilt packages (recommended)
+
+Download the prebuilt `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/RHEL) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases):
+
+```sh
+# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.1.0)
+curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod_<version>_all.deb"
+sudo apt-get update
+sudo apt-get install -y "./systemd-pod_<version>_all.deb"
+```
+
+```sh
+# Fedora / RHEL-compatible
+curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod-<version>-1.noarch.rpm"
+sudo dnf install -y "./systemd-pod-<version>-1.noarch.rpm"
+```
+
+Optional tools (`skopeo`, `umoci`, `jq` for `pod-runtime import`; `mmdebstrap` or `debootstrap` for `pod-runtime init-stage1`; `python3` for `mesh-*` subcommands) are declared as package `Recommends`. Minimal hosts that do not need these tools can pass `--no-install-recommends` to `apt-get install`.
+
+### Manual installation (fallback)
+
+If installing directly from a git checkout instead of a release package, install the host dependencies and copy all three files into place:
 
 ```sh
 sudo apt-get update
@@ -25,7 +62,6 @@ sudo install -d -m 0755 /etc/systemd/system/pod-.service.d
 sudo install -m 0644 host/etc/systemd/system/pod-.service.d/10-defaults.conf \
   /etc/systemd/system/pod-.service.d/10-defaults.conf
 sudo systemctl daemon-reload
-
 ```
 
 Reserve the `pod-*.service` unit prefix on the host for container pods so that unrelated host services or timers do not inherit `10-defaults.conf`.
@@ -36,7 +72,15 @@ Reserve the `pod-*.service` unit prefix on the host for container pods so that u
 
 ### Building the Stage 1 image
 
-Default stage 1 uses a debian minbase directory tree built with `debootstrap` and sealed with `pod-runtime seal`. On pod startup, `pod-runtime execute` configures the state of the stage.
+Default stage 1 uses a minimal Debian root filesystem. Bootstrap and seal it in one command with `pod-runtime init-stage1` (which automatically uses `mmdebstrap` if installed, or falls back to `debootstrap`):
+
+```sh
+sudo /usr/lib/systemd/pod-runtime init-stage1
+```
+
+Common flags for `init-stage1`: `--suite=<suite>` (default `bookworm`), `--mirror=<url>` (default `http://deb.debian.org/debian`), `--name=<image-name>` (default `stage1-debian`), `--include=<pkg1,pkg2,...>`, `--arch=<arch>`, `--version=<tag>`, and `--builder=<auto|mmdebstrap|debootstrap>`.
+
+If you prefer to build Stage 1 manually, bootstrap a Debian `minbase` tree with `debootstrap` and seal it with `pod-runtime seal`:
 
 ```sh
 STAGE_ROOT="$(mktemp -d)"
@@ -47,7 +91,6 @@ sudo debootstrap \
   bookworm "${STAGE_ROOT}" http://deb.debian.org/debian
 
 sudo /usr/lib/systemd/pod-runtime seal "${STAGE_ROOT}" stage1-debian
-
 ```
 
 When `--stage1=` is omitted, `pod-runtime execute` resolves `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` directory in `/var/lib/machines/`.

@@ -1,0 +1,68 @@
+name: "systemd-pod"
+arch: "all"
+platform: "linux"
+version: "${VERSION}"
+release: "1"
+section: "admin"
+priority: "optional"
+maintainer: "lypy <packaging@lypy.com>"
+description: |
+  OCI-compatible, rkt-style pod runtime built directly on systemd and systemd-nspawn.
+  Includes pod-runtime, optional MP-BGP SAFI 133 clustering helper pod-mesh-ctl,
+  and the pod-.service.d drop-in defaults.
+homepage: "https://github.com/lypy/systemd-pod"
+license: "Apache-2.0"
+
+contents:
+  - src: host/usr/lib/systemd/pod-runtime
+    dst: /usr/lib/systemd/pod-runtime
+    file_info:
+      mode: 0755
+  - src: host/usr/lib/systemd/pod-mesh-ctl
+    dst: /usr/lib/systemd/pod-mesh-ctl
+    file_info:
+      mode: 0755
+  - src: host/etc/systemd/system/pod-.service.d/10-defaults.conf
+    dst: /usr/lib/systemd/system/pod-.service.d/10-defaults.conf
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/scripts/postinst.sh
+  postremove: packaging/scripts/postrm.sh
+
+overrides:
+  deb:
+    depends:
+      - systemd-container (>= 252)
+      - attr
+      - e2fsprogs
+      - iproute2
+      - util-linux
+      - mawk | gawk
+      - coreutils
+      - findutils
+      - sed
+    recommends:
+      - skopeo
+      - umoci
+      - jq
+      - python3
+      - mmdebstrap | debootstrap
+  rpm:
+    depends:
+      - systemd-container >= 252
+      - attr
+      - e2fsprogs
+      - iproute
+      - util-linux
+      - gawk
+      - coreutils
+      - findutils
+      - sed
+    recommends:
+      - skopeo
+      - umoci
+      - jq
+      - python3
+      - debootstrap

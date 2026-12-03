@@ -1,0 +1,58 @@
+Name:           systemd-pod
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
+License:        Apache-2.0
+URL:            https://github.com/lypy/systemd-pod
+Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
+BuildArch:      noarch
+
+Requires:       systemd-container >= 252
+Requires:       attr
+Requires:       e2fsprogs
+Requires:       iproute
+Requires:       util-linux
+Requires:       gawk
+Requires:       coreutils
+Requires:       findutils
+Requires:       sed
+
+Recommends:     skopeo
+Recommends:     umoci
+Recommends:     jq
+Recommends:     python3
+Recommends:     debootstrap
+
+%description
+OCI-compatible, rkt-style pod runtime built directly on systemd and systemd-nspawn.
+Includes pod-runtime, optional MP-BGP SAFI 133 clustering helper pod-mesh-ctl,
+and the pod-.service.d drop-in defaults.
+
+%prep
+%autosetup
+
+%build
+# No compilation required
+
+%install
+install -D -m 0755 host/usr/lib/systemd/pod-runtime %{buildroot}/usr/lib/systemd/pod-runtime
+install -D -m 0755 host/usr/lib/systemd/pod-mesh-ctl %{buildroot}/usr/lib/systemd/pod-mesh-ctl
+install -D -m 0644 host/etc/systemd/system/pod-.service.d/10-defaults.conf %{buildroot}%{_unitdir}/pod-.service.d/10-defaults.conf
+
+%post
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+%postun
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+%files
+%license LICENSE
+%doc README.md
+/usr/lib/systemd/pod-runtime
+/usr/lib/systemd/pod-mesh-ctl
+%dir %{_unitdir}/pod-.service.d
+%{_unitdir}/pod-.service.d/10-defaults.conf

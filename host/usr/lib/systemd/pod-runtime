@@ -17,6 +17,7 @@ Subcommands:
                                     from unit [X-Pod] or ${CREDENTIALS_DIRECTORY}/pod.spec
   seal <dir> <name> [options]       Seal a rootfs directory into .store/
   import <oci-ref> <name> [options] Import an OCI/Docker image and seal it
+  init-stage1 [options]             Bootstrap and seal a Debian Stage 1 image
   gc [--status|--dry-run|--inspect <image>]
                                     Report or reclaim unreferenced .store/ images
   exec <app> <cmd> [args...]        Run a command inside a Stage 2 container
@@ -2949,6 +2950,112 @@ cmd_import() {
     )
 }
 
+cmd_init_stage1() {
+    IMG_NAME="stage1-debian"
+    SUITE="bookworm"
+    MIRROR="http://deb.debian.org/debian"
+    ARCH=""
+    EXTRA_INCLUDE=""
+    VERSION_OVERRIDE=""
+    BUILDER="auto"
+
+    for arg in "$@"; do
+        case "$arg" in
+            --name=*)    IMG_NAME="${arg#*=}" ;;
+            --suite=*)   SUITE="${arg#*=}" ;;
+            --mirror=*)  MIRROR="${arg#*=}" ;;
+            --arch=*)    ARCH="${arg#*=}" ;;
+            --include=*) EXTRA_INCLUDE="${arg#*=}" ;;
+            --version=*) VERSION_OVERRIDE="${arg#*=}" ;;
+            --builder=*) BUILDER="${arg#*=}" ;;
+            *)           die "Usage: pod-runtime init-stage1 [--name=<image-name>] [--suite=<suite>] [--mirror=<url>] [--arch=<arch>] [--include=<pkg1,pkg2,...>] [--version=<tag>] [--builder=<auto|mmdebstrap|debootstrap>]" ;;
+        esac
+    done
+
+    if [ "$(id -u)" -ne 0 ] && [ "${POD_RUNTIME_ALLOW_NONROOT:-0}" != "1" ]; then
+        die "init-stage1 must be run as root"
+    fi
+
+    validate_token "$IMG_NAME" "image name"
+    validate_token "$SUITE" "suite"
+    case "$BUILDER" in
+        auto|mmdebstrap|debootstrap) ;;
+        *) die "Invalid builder: ${BUILDER} (expected auto, mmdebstrap, or debootstrap)" ;;
+    esac
+    if [ -n "$ARCH" ]; then
+        validate_token "$ARCH" "arch"
+    fi
+    case "$MIRROR" in
+        ""|*[[:space:]]*)
+            die "Invalid mirror URL: ${MIRROR}"
+            ;;
+    esac
+    if [ -n "$VERSION_OVERRIDE" ]; then
+        validate_token "$VERSION_OVERRIDE" "version tag"
+    fi
+
+    case "$BUILDER" in
+        auto)
+            if command -v mmdebstrap >/dev/null 2>&1; then
+                BUILDER="mmdebstrap"
+            elif command -v debootstrap >/dev/null 2>&1; then
+                BUILDER="debootstrap"
+            else
+                die "Missing required tool: install mmdebstrap or debootstrap (for example: sudo apt-get install -y mmdebstrap)"
+            fi
+            ;;
+        mmdebstrap|debootstrap)
+            if ! command -v "$BUILDER" >/dev/null 2>&1; then
+                die "Missing required tool: ${BUILDER}"
+            fi
+            ;;
+    esac
+
+    PKGS="systemd,systemd-sysv,dbus,iproute2,util-linux,procps"
+    if [ -n "$EXTRA_INCLUDE" ]; then
+        PKGS="${PKGS},${EXTRA_INCLUDE}"
+    fi
+
+    mkdir -p -m 0755 "${MACHINES_DIR}" "${STORE_BASE}"
+    STAGE_TMP="$(mktemp -d "${STORE_BASE}/.init-stage1-${IMG_NAME}.XXXXXX")"
+    trap 'rm -rf "${STAGE_TMP}"' EXIT INT TERM
+    STAGE_ROOT="${STAGE_TMP}/rootfs"
+    mkdir -p "${STAGE_ROOT}"
+
+    case "$BUILDER" in
+        mmdebstrap)
+            set -- mmdebstrap --variant=minbase '--aptopt=Apt::Install-Recommends "false"'
+            if [ -n "$ARCH" ]; then
+                set -- "$@" "--arch=${ARCH}"
+            fi
+            set -- "$@" "--include=${PKGS}" "${SUITE}" "${STAGE_ROOT}" "${MIRROR}"
+            ;;
+        debootstrap)
+            set -- debootstrap --variant=minbase
+            if [ -n "$ARCH" ]; then
+                set -- "$@" "--arch=${ARCH}"
+            fi
+            set -- "$@" "--include=${PKGS}" "${SUITE}" "${STAGE_ROOT}" "${MIRROR}"
+            ;;
+    esac
+    "$@"
+
+    mkdir -p "${STAGE_ROOT}/opt/stage2" "${STAGE_ROOT}/vol" "${STAGE_ROOT}/etc"
+    : > "${STAGE_ROOT}/etc/machine-id"
+    : > "${STAGE_ROOT}/etc/hostname"
+    rm -f "${STAGE_ROOT}/etc/resolv.conf"
+    : > "${STAGE_ROOT}/etc/resolv.conf"
+    ln -snf ../proc/self/mounts "${STAGE_ROOT}/etc/mtab"
+
+    (
+        set -- "${STAGE_ROOT}" "${IMG_NAME}" "--origin=init-stage1:${SUITE}"
+        if [ -n "$VERSION_OVERRIDE" ]; then
+            set -- "$@" "--version=${VERSION_OVERRIDE}"
+        fi
+        cmd_seal "$@"
+    )
+}
+
 cmd_gc() {
     DRY_RUN=0 STATUS_ONLY=0 INSPECT_IMG=""
     while [ "$#" -gt 0 ]; do
@@ -3118,6 +3225,9 @@ shift || usage
 case "$cmd" in
     inspect|execute|seal|import|gc|exec|enter)
         "cmd_${cmd}" "$@"
+        ;;
+    init-stage1)
+        cmd_init_stage1 "$@"
         ;;
     stage2-post)
         cmd_stage2_post "$@"
