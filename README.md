@@ -33,7 +33,7 @@ Packaged installations place `10-defaults.conf` in `/usr/lib/systemd/system/pod-
 Download the prebuilt `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/RHEL) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases):
 
 ```sh
-# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.1.0)
+# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.2.0)
 curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod_<version>_all.deb"
 sudo apt-get update
 sudo apt-get install -y "./systemd-pod_<version>_all.deb"
@@ -637,7 +637,13 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | `POD_MESH_LOCAL_SPEAKER_PORT` | `1791` | TCP port for the local SAFI 133 speaker socket |
 | `POD_MESH_BMP_LISTEN` | `127.0.0.1:1790` | Local address and port for the FRR BMP event stream |
 | `POD_MESH_BGP_POD` | `pod-bgp` | Name of the host BGP container unit |
+| `POD_MESH_BGP_APP` | `bgpd` | Stage 2 app identifier inside the host BGP pod that runs FRR `bgpd` |
 | `POD_MESH_FRR_BASE_DIR` | `--volume=conf,...` / `Volume=conf,...` `source`/`src` in unit (`[X-Pod]` or `SetCredential=pod.spec:`), else `/etc/frr` | Directory containing the base underlay `frr.conf` |
+| `POD_MESH_FRR_CONF_VOL` | `conf` | Volume name in `--volume=` / `Volume=` inspected to locate the base FRR configuration directory |
+| `POD_MESH_FRR_CONF_TARGET` | `/vol/conf` | Container mount target intercepted by `pod-runtime` to inject the composed `frr.conf` |
+| `POD_MESH_FRR_RUN_VOL` | `run` | Volume subdirectory under `/run/pods/<pod>/vol/` holding `bgpd.vty` |
+| `POD_MESH_SELF_ANNOUNCE_UNICAST` | `false` | When enabled (`true`/`1`/`yes`/`on`), advertise `POD_MESH_SELF_V6/128` over an `ipv6 unicast` address family across the mesh peers with RFC 8212 prefix-lists and route-maps |
+| `POD_MESH_UNDERLAY_CHECK` | `unicast` | Underlay reachability check applied to received FlowSpec rules (`unicast` requires the originator `/128` in IPv6 unicast RIB; `none` disables the check) |
 | `POD_MESH_RESERVE_MEM_MB` | derived from static `pod-*.service` | Override static memory reserve in MiB |
 | `POD_MESH_RESERVE_CPU_PCT` | derived from static `pod-*.service` | Override static CPU reserve in percent |
 | `POD_MESH_PRE_WITHDRAW_HOOK` | empty | Global fallback executable run as `<hook> "<unit>" --on-stop` before claim withdrawal |
@@ -666,6 +672,7 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | `Environment=POD_MESH_HEALTH_APPS=<csv>` | empty | Stage 2 units verified via `systemctl -M <pod> is-active --quiet` |
 | `Environment=POD_MESH_HEALTH_BGP_AFI=ipv4\|ipv6` | empty | Verify inner `bgpd` has at least one `Established` peer in this address family |
 | `Environment=POD_MESH_HEALTH_BGP_PEERS=<csv>` | all peers | Restrict the inner BGP health check to specific peer interfaces or addresses |
+| `Environment=POD_MESH_HEALTH_BGP_APP=<app>` | `bgpd` | Stage 2 app identifier passed to `pod-exec` when running the inner BGP health check |
 | `Environment=POD_MESH_HEALTH_CMD=<cmd>` | empty | Custom shell health check run on the host in addition to built-in probes |
 | `Environment=POD_MESH_PRE_WITHDRAW_HOOK=<path>` | global default | Per-pod hook run as `<path> "<unit>" --on-stop` before withdrawing ownership |
 

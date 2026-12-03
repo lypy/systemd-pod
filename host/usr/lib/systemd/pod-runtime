@@ -1186,10 +1186,27 @@ apply_stage2_app() {
             printf '%s\n' "$app_svc_ini" | tr -d '\r' >> "${dropin_dir}/20-credential.conf"
         fi
     fi
-    if [ "$MESH_ENABLED" -eq 1 ] && [ "$app_id" = "bgpd" ] && [ -f "${dropin_dir}/20-credential.conf" ]; then
-        if grep -q '^ExecStart=/usr/lib/frr/bgpd' "${dropin_dir}/20-credential.conf" && \
-           ! grep -q -- '-M bmp' "${dropin_dir}/20-credential.conf"; then
-            sed -i 's|^ExecStart=/usr/lib/frr/bgpd|ExecStart=/usr/lib/frr/bgpd -M bmp|' "${dropin_dir}/20-credential.conf"
+    _mesh_bgp_app="${POD_MESH_BGP_APP:-bgpd}"
+    if [ "$MESH_ENABLED" -eq 1 ] && [ "$app_id" = "$_mesh_bgp_app" ]; then
+        if [ -f "${dropin_dir}/20-credential.conf" ] && \
+           grep -q '^ExecStart=/usr/lib/frr/bgpd' "${dropin_dir}/20-credential.conf"; then
+            if ! grep -q -- '-M bmp' "${dropin_dir}/20-credential.conf"; then
+                sed -i 's|^ExecStart=/usr/lib/frr/bgpd|ExecStart=/usr/lib/frr/bgpd -M bmp|' "${dropin_dir}/20-credential.conf"
+            fi
+        elif [ -f "${dropin_dir}/10-image.conf" ] && \
+             grep -q '^ExecStart=/usr/lib/frr/bgpd' "${dropin_dir}/10-image.conf" && \
+             ! grep -q '^ExecStart=' "${dropin_dir}/20-credential.conf" 2>/dev/null; then
+            _bmp_exec="$(grep '^ExecStart=/usr/lib/frr/bgpd' "${dropin_dir}/10-image.conf" | tail -n 1 | tr -d '\r')"
+            case "$_bmp_exec" in
+                *"-M bmp"*) ;;
+                *)
+                    if ! grep -q '^\[Service\]' "${dropin_dir}/20-credential.conf" 2>/dev/null; then
+                        printf '[Service]\n' >> "${dropin_dir}/20-credential.conf"
+                    fi
+                    _bmp_exec="$(printf '%s' "$_bmp_exec" | sed 's|^ExecStart=/usr/lib/frr/bgpd|ExecStart=/usr/lib/frr/bgpd -M bmp|')"
+                    printf 'ExecStart=\n%s\n' "$_bmp_exec" >> "${dropin_dir}/20-credential.conf"
+                    ;;
+            esac
         fi
     fi
     if [ ! -s "${dropin_dir}/20-credential.conf" ]; then
@@ -2341,7 +2358,8 @@ EOF
                 esac
             done
             IFS="$old_ifs"; set +f
-            if [ "$MESH_ENABLED" -eq 1 ] && [ "$dst" = "/vol/conf" ] && [ -f "${src}/frr.conf" ]; then
+            _mesh_frr_conf_target="${POD_MESH_FRR_CONF_TARGET:-/vol/conf}"
+            if [ "$MESH_ENABLED" -eq 1 ] && [ "$dst" = "$_mesh_frr_conf_target" ] && [ -f "${src}/frr.conf" ]; then
                 if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
                     printf 'compose-frr src=%s dst=/run/systemd-pod-mesh-frr\n' "${src}" >> "${RUN_DIR}/stage-only-hooks.log"
                 else

@@ -43,6 +43,10 @@ MESH_FW_CHAIN: Final[str] = "POD-MESH-BGP"
 STAGE0_FLOOR_MEM_16M: Final[int] = 64
 STAGE0_FLOOR_CPU_PCT: Final[int] = 50
 DEFAULT_BGP_POD: Final[str] = "pod-bgp"
+DEFAULT_BGP_APP: Final[str] = "bgpd"
+DEFAULT_FRR_CONF_VOL: Final[str] = "conf"
+DEFAULT_FRR_RUN_VOL: Final[str] = "run"
+DEFAULT_UNDERLAY_CHECK: Final[str] = "unicast"
 DEFAULT_FANOUT_TRIADS: Final[int] = 32
 DEFAULT_EBGP_MULTIHOP_2LEVEL: Final[int] = 4
 DEFAULT_EBGP_MULTIHOP_SPILLOVER: Final[int] = 8
@@ -122,6 +126,7 @@ class PodSpec:
     health_apps: tuple[str, ...] = ()
     health_bgp_afi: str = ""
     health_bgp_peers: tuple[str, ...] = ()
+    health_bgp_app: str = DEFAULT_BGP_APP
     health_interval_ms: int = 0
     health_startup_grace_ms: int = 0
     health_fail_threshold: int = 0
@@ -572,7 +577,8 @@ def _load_pod_spec_tokens(unit_name: str) -> list[str]:
     return tokens
 
 
-def _resolve_frr_rootfs(bgp_unit: str) -> Path | None:
+def _resolve_frr_rootfs(bgp_unit: str, bgp_app: str = DEFAULT_BGP_APP) -> Path | None:
+    bgp_app = (bgp_app or DEFAULT_BGP_APP).strip() or DEFAULT_BGP_APP
     unit_prefix = bgp_unit[:-8] if bgp_unit.endswith(".service") else bgp_unit
     tokens = _load_pod_spec_tokens(unit_prefix)
     if tokens:
@@ -586,7 +592,7 @@ def _resolve_frr_rootfs(bgp_unit: str) -> Path | None:
             if tok == "--":
                 in_cmd = True
                 continue
-            if tok.startswith("bgpd="):
+            if tok.startswith(f"{bgp_app}="):
                 head = tok.split("=", 1)[1].strip().strip("\"'")
                 if head:
                     img_name = head
@@ -595,23 +601,32 @@ def _resolve_frr_rootfs(bgp_unit: str) -> Path | None:
             if cand.is_dir():
                 return cand
 
-    img_file = RUN_PODS_DIR / unit_prefix / "stage1" / "opt" / "stage2" / "bgpd" / "image"
-    if img_file.is_file():
-        img = img_file.read_text(encoding="utf-8").strip()
-        if img:
-            cand = (MACHINES_DIR / img).resolve()
-            if cand.is_dir():
-                return cand
+    for img_file in (
+        RUN_PODS_DIR / unit_prefix / "stage2-meta" / bgp_app / "image",
+        RUN_PODS_DIR / unit_prefix / "stage1" / "opt" / "stage2" / bgp_app / "image",
+    ):
+        if img_file.is_file():
+            img = img_file.read_text(encoding="utf-8").strip()
+            if img:
+                cand = (MACHINES_DIR / img).resolve()
+                if cand.is_dir():
+                    return cand
 
-    app_rootfs = RUN_PODS_DIR / unit_prefix / "app-rootfs" / "bgpd"
+    app_rootfs = RUN_PODS_DIR / unit_prefix / "app-rootfs" / bgp_app
     if app_rootfs.is_dir():
         return app_rootfs
     return None
 
 
-def _resolve_frr_base_dir(bgp_unit: str, explicit_dir: str = "") -> Path:
+def _resolve_frr_base_dir(
+    bgp_unit: str,
+    explicit_dir: str = "",
+    conf_vol: str = DEFAULT_FRR_CONF_VOL,
+) -> Path:
     if explicit_dir.strip():
         return Path(explicit_dir.strip())
+    conf_vol = (conf_vol or DEFAULT_FRR_CONF_VOL).strip() or DEFAULT_FRR_CONF_VOL
+    vol_prefix = f"--volume={conf_vol},"
     tokens = _load_pod_spec_tokens(bgp_unit)
     if tokens:
         found: Path | None = None
@@ -624,8 +639,8 @@ def _resolve_frr_base_dir(bgp_unit: str, explicit_dir: str = "") -> Path:
             if tok == "--":
                 in_cmd = True
                 continue
-            if tok.startswith("--volume=conf,"):
-                rhs = tok[len("--volume=conf,"):]
+            if tok.startswith(vol_prefix):
+                rhs = tok[len(vol_prefix):]
                 for part in rhs.split(","):
                     k, _, v = part.strip().partition("=")
                     if k.strip() in ("source", "src") and v.strip():
@@ -765,6 +780,17 @@ def _env_int(env: dict[str, str], key: str, default: int) -> int:
     return int(raw) if raw else default
 
 
+def _parse_bool_env(val: str, default: bool = False) -> bool:
+    t = val.strip().lower()
+    if not t:
+        return default
+    if t in ("1", "true", "yes", "on"):
+        return True
+    if t in ("0", "false", "no", "off"):
+        return False
+    raise SystemExit(f"Invalid boolean environment value: {val!r}")
+
+
 def load_mesh_config() -> dict[str, Any]:
     bgp_unit = os.environ.get("POD_MESH_BGP_POD", DEFAULT_BGP_POD).strip() or DEFAULT_BGP_POD
     parsed = _parse_unit_env_and_limits(bgp_unit)
@@ -799,6 +825,18 @@ def load_mesh_config() -> dict[str, Any]:
         raw_res_mem = unit_env.get("POD_MESH_RESERVE_MEM_MB", "").strip()
         raw_res_cpu = unit_env.get("POD_MESH_RESERVE_CPU_PCT", "").strip()
 
+        underlay_check = (
+            unit_env.get("POD_MESH_UNDERLAY_CHECK", "").strip().lower() or DEFAULT_UNDERLAY_CHECK
+        )
+        if underlay_check not in ("unicast", "none"):
+            raise SystemExit(
+                f"Invalid 'POD_MESH_UNDERLAY_CHECK' in {bgp_unit}: {underlay_check!r} (expected 'unicast' or 'none')"
+            )
+        self_announce_unicast = _parse_bool_env(
+            unit_env.get("POD_MESH_SELF_ANNOUNCE_UNICAST", ""),
+            default=False,
+        )
+
         default_intent_ms = SPILLOVER_DEFAULT_INTENT_MS if spillover_active else 1_500
         default_takeover_ms = SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS if spillover_active else 26_000
         default_multihop = DEFAULT_EBGP_MULTIHOP_SPILLOVER if spillover_active else DEFAULT_EBGP_MULTIHOP_2LEVEL
@@ -819,7 +857,12 @@ def load_mesh_config() -> dict[str, Any]:
             "local_speaker_port": _env_int(unit_env, "POD_MESH_LOCAL_SPEAKER_PORT", 1791),
             "bmp_listen": unit_env.get("POD_MESH_BMP_LISTEN", "").strip() or "127.0.0.1:1790",
             "bgp_pod": unit_env.get("POD_MESH_BGP_POD", "").strip() or bgp_unit,
+            "bgp_app": unit_env.get("POD_MESH_BGP_APP", "").strip() or DEFAULT_BGP_APP,
             "frr_base_dir": unit_env.get("POD_MESH_FRR_BASE_DIR", "").strip(),
+            "frr_conf_vol": unit_env.get("POD_MESH_FRR_CONF_VOL", "").strip() or DEFAULT_FRR_CONF_VOL,
+            "frr_run_vol": unit_env.get("POD_MESH_FRR_RUN_VOL", "").strip() or DEFAULT_FRR_RUN_VOL,
+            "self_announce_unicast": self_announce_unicast,
+            "underlay_check": underlay_check,
             "bgp_keepalive_sec": _env_int(unit_env, "POD_MESH_BGP_KEEPALIVE_SEC", 2),
             "bgp_hold_sec": _env_int(unit_env, "POD_MESH_BGP_HOLD_SEC", 6),
             "gr_stalepath_sec": _env_int(unit_env, "POD_MESH_GR_STALEPATH_SEC", 20),
@@ -947,6 +990,7 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
     health_apps: list[str] = []
     health_bgp_afi = ""
     health_bgp_peers: list[str] = []
+    health_bgp_app = DEFAULT_BGP_APP
     health_interval_ms = 0
     health_startup_grace_ms = 0
     health_fail_threshold = 0
@@ -982,6 +1026,10 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
                     elif tok.startswith("POD_MESH_HEALTH_BGP_PEERS="):
                         val = tok.split("=", 1)[1].strip()
                         health_bgp_peers = [t.strip() for t in re.split(r"[,\s]+", val) if t.strip()]
+                    elif tok.startswith("POD_MESH_HEALTH_BGP_APP="):
+                        val = tok.split("=", 1)[1].strip()
+                        if val:
+                            health_bgp_app = val
                     elif tok.startswith("POD_MESH_HEALTH_INTERVAL_MS="):
                         try:
                             health_interval_ms = max(0, int(tok.split("=", 1)[1].strip()))
@@ -1052,6 +1100,7 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
         health_apps=tuple(health_apps),
         health_bgp_afi=health_bgp_afi,
         health_bgp_peers=tuple(health_bgp_peers),
+        health_bgp_app=health_bgp_app,
         health_interval_ms=health_interval_ms,
         health_startup_grace_ms=health_startup_grace_ms,
         health_fail_threshold=health_fail_threshold,
@@ -1779,7 +1828,7 @@ class BmpRibCache:
             return should_reconcile
         return False
 
-    def current_rules(self) -> list[FlowSpecRule]:
+    def current_rules(self, require_unicast: bool = True) -> list[FlowSpecRule]:
         unicast: set[IPv6Address] = set(self._seeded_unicast)
         for pu in self._peer_unicast.values():
             unicast.update(pu)
@@ -1790,6 +1839,8 @@ class BmpRibCache:
         for pr in self._peer_rules.values():
             merged.update(pr)
 
+        if not require_unicast:
+            return list(merged.values())
         if self._seeded or unicast:
             return [r for r in merged.values() if r.src in unicast]
         return list(merged.values())
@@ -1799,8 +1850,10 @@ def query_bgpd_vty_socket(
     bgp_pod: str,
     commands: list[str],
     timeout: float = 5.0,
+    run_vol: str = DEFAULT_FRR_RUN_VOL,
 ) -> str:
-    sock_path = RUN_PODS_DIR / bgp_pod / "vol" / "run" / "bgpd.vty"
+    run_vol = (run_vol or DEFAULT_FRR_RUN_VOL).strip() or DEFAULT_FRR_RUN_VOL
+    sock_path = RUN_PODS_DIR / bgp_pod / "vol" / run_vol / "bgpd.vty"
     outputs: list[str] = []
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
@@ -1824,9 +1877,13 @@ def query_bgpd_vty_socket(
     return "\n".join(outputs)
 
 
-def _ping_bgpd_vty(bgp_pod: str, timeout: float = 1.0) -> bool:
+def _ping_bgpd_vty(
+    bgp_pod: str,
+    timeout: float = 1.0,
+    run_vol: str = DEFAULT_FRR_RUN_VOL,
+) -> bool:
     try:
-        query_bgpd_vty_socket(bgp_pod, ["enable"], timeout=timeout)
+        query_bgpd_vty_socket(bgp_pod, ["enable"], timeout=timeout, run_vol=run_vol)
         return True
     except (OSError, ValueError):
         return False
@@ -1835,11 +1892,15 @@ def _ping_bgpd_vty(bgp_pod: str, timeout: float = 1.0) -> bool:
 def _fetch_bgpd_outputs(
     bgp_pod: str,
     timeout: float = 5.0,
+    bgp_app: str = DEFAULT_BGP_APP,
+    run_vol: str = DEFAULT_FRR_RUN_VOL,
+    require_unicast: bool = True,
 ) -> tuple[dict[str, Any], list[FlowSpecRule]]:
+    bgp_app = (bgp_app or DEFAULT_BGP_APP).strip() or DEFAULT_BGP_APP
     cmds = ["show bgp ipv6 unicast json", "show bgp ipv6 flowspec detail json"]
     try:
-        raw = query_bgpd_vty_socket(bgp_pod, cmds, timeout=timeout)
-        return parse_frr_vtysh_stream(raw)
+        raw = query_bgpd_vty_socket(bgp_pod, cmds, timeout=timeout, run_vol=run_vol)
+        return parse_frr_vtysh_stream(raw, require_unicast=require_unicast)
     except (OSError, ValueError):
         pass
 
@@ -1853,7 +1914,7 @@ def _fetch_bgpd_outputs(
             "--pipe",
             "--wait",
             "pod-exec",
-            "bgpd",
+            bgp_app,
             "vtysh",
             "-c",
             cmds[0],
@@ -1871,10 +1932,13 @@ def _fetch_bgpd_outputs(
         if detail:
             msg = f"{msg}: {detail}"
         raise RuntimeError(msg)
-    return parse_frr_vtysh_stream(proc.stdout)
+    return parse_frr_vtysh_stream(proc.stdout, require_unicast=require_unicast)
 
 
-def parse_frr_vtysh_stream(raw_out: str) -> tuple[dict[str, Any], list[FlowSpecRule]]:
+def parse_frr_vtysh_stream(
+    raw_out: str,
+    require_unicast: bool = True,
+) -> tuple[dict[str, Any], list[FlowSpecRule]]:
     decoder = json.JSONDecoder()
     idx = 0
     n = len(raw_out)
@@ -1916,7 +1980,7 @@ def parse_frr_vtysh_stream(raw_out: str) -> tuple[dict[str, Any], list[FlowSpecR
                 src = parse_v6(str(obj["from"]))
             except (AddressValueError, ValueError):
                 continue
-            if src not in unicast_v6s:
+            if require_unicast and src not in unicast_v6s:
                 continue
             try:
                 state = PodWireState(clean_int(obj.get("proto", "= 2"), 2))
@@ -2494,6 +2558,7 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
     topo = _resolve_mesh_topology(cfg)
     self_v6 = topo["self_v6"]
     spillover_active = bool(topo["spillover_active"])
+    self_announce_unicast = bool(cfg.get("self_announce_unicast", False))
     speaker_v6 = canon_ipv6(str(cfg.get("local_speaker_v6") or "fd00::2"))
     speaker_port = int(cfg.get("local_speaker_port", 1791))
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
@@ -2609,6 +2674,105 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
                 "exit",
                 "!",
             ])
+
+    if self_announce_unicast:
+        active_nodes: list[str] = []
+        seen_nodes: set[str] = set()
+        for raw_node in cfg.get("nodes", []):
+            if raw_node is None:
+                continue
+            t = str(raw_node).strip()
+            if not t or t.lower() in TOMBSTONE_TOKENS:
+                continue
+            c = canon_ipv6(t.split("/")[0])
+            if c not in seen_nodes:
+                seen_nodes.add(c)
+                active_nodes.append(c)
+        if self_v6 not in seen_nodes:
+            active_nodes.append(self_v6)
+
+        pre_lines.append("bgp as-path access-list as-mesh-u6-self permit ^$")
+        if not spillover_active and remote_spokes:
+            pre_lines.append("bgp as-path access-list as-mesh-u6-one-hop permit ^([0-9]+)?$")
+        pre_lines.append(f"ipv6 prefix-list pl-mesh-self-v6 seq 10 permit {self_v6}/128")
+        for idx_node, node_v6 in enumerate(active_nodes, start=1):
+            pre_lines.append(
+                f"ipv6 prefix-list pl-mesh-nodes-v6 seq {idx_node * 10} permit {node_v6}/128"
+            )
+        pre_lines.append("!")
+
+        if spillover_active:
+            pre_lines.extend([
+                "route-map rm-mesh-u6-down-in permit 10",
+                " match ipv6 address prefix-list pl-mesh-nodes-v6",
+                " set large-comm-list lc-mesh-any delete",
+                f" set large-community {SPILLOVER_LCOMM_DOWN} additive",
+                "exit",
+                "!",
+                "route-map rm-mesh-u6-lateral-in permit 10",
+                " match ipv6 address prefix-list pl-mesh-nodes-v6",
+                " set large-comm-list lc-mesh-any delete",
+                f" set large-community {SPILLOVER_LCOMM_LATERAL} additive",
+                "exit",
+                "!",
+                "route-map rm-mesh-u6-up-in permit 10",
+                " match ipv6 address prefix-list pl-mesh-nodes-v6",
+                " set large-comm-list lc-mesh-any delete",
+                f" set large-community {SPILLOVER_LCOMM_UP} additive",
+                "exit",
+                "!",
+                "route-map rm-mesh-u6-up-out permit 10",
+                " match ipv6 address prefix-list pl-mesh-self-v6",
+                " match as-path as-mesh-u6-self",
+                " set large-comm-list lc-mesh-any delete",
+                "exit",
+                "route-map rm-mesh-u6-up-out permit 20",
+                " match ipv6 address prefix-list pl-mesh-nodes-v6",
+                " match large-community lc-mesh-from-down",
+                " set large-comm-list lc-mesh-any delete",
+                "exit",
+                "!",
+                "route-map rm-mesh-u6-lateral-out permit 10",
+                " match ipv6 address prefix-list pl-mesh-self-v6",
+                " match as-path as-mesh-u6-self",
+                " set large-comm-list lc-mesh-any delete",
+                "exit",
+                "route-map rm-mesh-u6-lateral-out permit 20",
+                " match ipv6 address prefix-list pl-mesh-nodes-v6",
+                " match large-community lc-mesh-from-down",
+                " set large-comm-list lc-mesh-any delete",
+                "exit",
+                "!",
+                "route-map rm-mesh-u6-down-out permit 10",
+                " match ipv6 address prefix-list pl-mesh-nodes-v6",
+                " set large-comm-list lc-mesh-any delete",
+                "exit",
+                "!",
+            ])
+        else:
+            pre_lines.extend([
+                "route-map rm-mesh-u6-in permit 10",
+                " match ipv6 address prefix-list pl-mesh-nodes-v6",
+                "exit",
+                "!",
+                "route-map rm-mesh-u6-origin-out permit 10",
+                " match ipv6 address prefix-list pl-mesh-self-v6",
+                " match as-path as-mesh-u6-self",
+                "exit",
+                "!",
+            ])
+            if remote_spokes:
+                pre_lines.extend([
+                    "route-map rm-mesh-u6-hub-to-spoke permit 10",
+                    " match ipv6 address prefix-list pl-mesh-self-v6",
+                    " match as-path as-mesh-u6-self",
+                    "exit",
+                    "route-map rm-mesh-u6-hub-to-spoke permit 20",
+                    " match ipv6 address prefix-list pl-mesh-nodes-v6",
+                    " match as-path as-mesh-u6-one-hop",
+                    "exit",
+                    "!",
+                ])
 
     in_bgp_lines = [
         " !",
@@ -2730,6 +2894,47 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             ])
     in_bgp_lines.append(" exit-address-family")
 
+    if self_announce_unicast:
+        in_bgp_lines.extend([
+            " !",
+            " no bgp network import-check",
+            " address-family ipv6 unicast",
+            f"  network {self_v6}/128",
+        ])
+        if spillover_active:
+            if mesh_lateral:
+                in_bgp_lines.extend([
+                    "  neighbor mesh-lateral activate",
+                    "  neighbor mesh-lateral route-map rm-mesh-u6-lateral-in in",
+                    "  neighbor mesh-lateral route-map rm-mesh-u6-lateral-out out",
+                ])
+            if mesh_up:
+                in_bgp_lines.extend([
+                    "  neighbor mesh-up activate",
+                    "  neighbor mesh-up route-map rm-mesh-u6-up-in in",
+                    "  neighbor mesh-up route-map rm-mesh-u6-up-out out",
+                ])
+            if mesh_down:
+                in_bgp_lines.extend([
+                    "  neighbor mesh-down activate",
+                    "  neighbor mesh-down route-map rm-mesh-u6-down-in in",
+                    "  neighbor mesh-down route-map rm-mesh-u6-down-out out",
+                ])
+        else:
+            if remote_hubs:
+                in_bgp_lines.extend([
+                    "  neighbor mesh-hubs activate",
+                    "  neighbor mesh-hubs route-map rm-mesh-u6-in in",
+                    "  neighbor mesh-hubs route-map rm-mesh-u6-origin-out out",
+                ])
+            if remote_spokes:
+                in_bgp_lines.extend([
+                    "  neighbor mesh-spokes activate",
+                    "  neighbor mesh-spokes route-map rm-mesh-u6-in in",
+                    "  neighbor mesh-spokes route-map rm-mesh-u6-hub-to-spoke out",
+                ])
+        in_bgp_lines.append(" exit-address-family")
+
     out_lines = (
         lines[:bgp_start_idx]
         + pre_lines
@@ -2758,7 +2963,12 @@ def cmd_compose_frr(src_dir: Path | None = None, dst_dir: Path | None = None) ->
         bgp_pod = str(cfg.get("bgp_pod") or DEFAULT_BGP_POD).strip()
         if bgp_pod.endswith(".service"):
             bgp_pod = bgp_pod[:-8]
-        src_dir = _resolve_frr_base_dir(bgp_pod, str(cfg.get("frr_base_dir") or ""))
+        conf_vol = str(cfg.get("frr_conf_vol") or DEFAULT_FRR_CONF_VOL).strip() or DEFAULT_FRR_CONF_VOL
+        src_dir = _resolve_frr_base_dir(
+            bgp_pod,
+            str(cfg.get("frr_base_dir") or ""),
+            conf_vol=conf_vol,
+        )
     if dst_dir is None:
         dst_dir = COMPOSED_FRR_DIR
 
@@ -2788,14 +2998,16 @@ def cmd_reload_frr(test_only: bool = False) -> None:
     if bgp_pod.endswith(".service"):
         bgp_pod = bgp_pod[:-8]
 
+    bgp_app = str(cfg.get("bgp_app") or DEFAULT_BGP_APP).strip() or DEFAULT_BGP_APP
+    run_vol = str(cfg.get("frr_run_vol") or DEFAULT_FRR_RUN_VOL).strip() or DEFAULT_FRR_RUN_VOL
     dst_dir = cmd_compose_frr()
-    vol_run = RUN_PODS_DIR / bgp_pod / "vol" / "run"
+    vol_run = RUN_PODS_DIR / bgp_pod / "vol" / run_vol
     if not vol_run.is_dir():
         raise SystemExit(f"FRR runtime directory not found: {vol_run}")
 
-    rootfs = _resolve_frr_rootfs(bgp_pod)
+    rootfs = _resolve_frr_rootfs(bgp_pod, bgp_app=bgp_app)
     if rootfs is None or not rootfs.is_dir():
-        raise SystemExit(f"FRR bgpd rootfs not found for {bgp_pod}")
+        raise SystemExit(f"FRR {bgp_app} rootfs not found for {bgp_pod}")
 
     proc = subprocess.run(
         [
@@ -3118,11 +3330,29 @@ def cmd_evict(target: str) -> None:
     cmd_notify("unclaim", unit_prefix, v6)
     cmd_notify("ineligible", unit_prefix, v6)
     cmd_notify("veto", unit_prefix, v6)
-    subprocess.run(
-        ["/bin/systemctl", "stop", f"mesh-elect@{unit_prefix}.target"],
-        check=False,
-        timeout=30,
-    )
+    try:
+        subprocess.run(
+            ["/bin/systemctl", "stop", f"mesh-elect@{unit_prefix}.target"],
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            subprocess.run(
+                ["/bin/systemctl", "kill", "--signal=SIGKILL", "--kill-who=all", f"{unit_prefix}.service"],
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            subprocess.run(
+                ["/bin/systemctl", "stop", f"mesh-elect@{unit_prefix}.target", f"{unit_prefix}.service"],
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     cmd_notify("withdraw", unit_prefix, v6)
 
 
@@ -3162,6 +3392,7 @@ def run_health_probe(unit_prefix: str, meta: PodSpec | None, timeout_sec: float)
             return False
 
     if meta.health_bgp_afi:
+        bgp_app = meta.health_bgp_app or DEFAULT_BGP_APP
         try:
             proc = subprocess.run(
                 [
@@ -3173,7 +3404,7 @@ def run_health_probe(unit_prefix: str, meta: PodSpec | None, timeout_sec: float)
                     "--pipe",
                     "--wait",
                     "pod-exec",
-                    "bgpd",
+                    bgp_app,
                     "vtysh",
                     "-c",
                     f"show bgp {meta.health_bgp_afi} unicast summary json",
@@ -3679,9 +3910,12 @@ def reconcile_once(
     timing = timing_from_config(cfg)
     self_v6 = parse_v6(cfg["self_v6"])
     anchors = [parse_v6(a) for a in cfg.get("anchors", [])]
-    bgp_pod = str(cfg.get("bgp_pod") or "pod-bgp").strip()
+    bgp_pod = str(cfg.get("bgp_pod") or DEFAULT_BGP_POD).strip()
     if bgp_pod.endswith(".service"):
         bgp_pod = bgp_pod[:-8]
+    bgp_app = str(cfg.get("bgp_app") or DEFAULT_BGP_APP).strip() or DEFAULT_BGP_APP
+    run_vol = str(cfg.get("frr_run_vol") or DEFAULT_FRR_RUN_VOL).strip() or DEFAULT_FRR_RUN_VOL
+    require_unicast = str(cfg.get("underlay_check") or DEFAULT_UNDERLAY_CHECK).strip().lower() != "none"
 
     probe_start_ms = mono_ms()
     if state is None:
@@ -3699,16 +3933,22 @@ def reconcile_once(
     used_cache = False
     if rib_cache is not None and bmp_connected and rib_cache.is_clean(probe_start_ms):
         if rib_cache.is_bmp_fresh(probe_start_ms) or _ping_bgpd_vty(
-            bgp_pod, timeout=min(1.0, vtysh_timeout)
+            bgp_pod, timeout=min(1.0, vtysh_timeout), run_vol=run_vol
         ):
-            rules = rib_cache.current_rules()
+            rules = rib_cache.current_rules(require_unicast=require_unicast)
             used_cache = True
         else:
             rib_cache.mark_dirty()
 
     if not used_cache:
         try:
-            unicast_routes, rules = _fetch_bgpd_outputs(bgp_pod, timeout=vtysh_timeout)
+            unicast_routes, rules = _fetch_bgpd_outputs(
+                bgp_pod,
+                timeout=vtysh_timeout,
+                bgp_app=bgp_app,
+                run_vol=run_vol,
+                require_unicast=require_unicast,
+            )
             if rib_cache is not None:
                 rib_cache.seed(unicast_routes, rules, probe_start_ms)
         except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError):
@@ -3886,9 +4126,18 @@ def cmd_status(as_json: bool = False) -> None:
     bgp_pod = str(cfg.get("bgp_pod") or DEFAULT_BGP_POD).strip()
     if bgp_pod.endswith(".service"):
         bgp_pod = bgp_pod[:-8]
+    bgp_app = str(cfg.get("bgp_app") or DEFAULT_BGP_APP).strip() or DEFAULT_BGP_APP
+    run_vol = str(cfg.get("frr_run_vol") or DEFAULT_FRR_RUN_VOL).strip() or DEFAULT_FRR_RUN_VOL
+    require_unicast = str(cfg.get("underlay_check") or DEFAULT_UNDERLAY_CHECK).strip().lower() != "none"
 
     try:
-        _, rules = _fetch_bgpd_outputs(bgp_pod, timeout=5.0)
+        _, rules = _fetch_bgpd_outputs(
+            bgp_pod,
+            timeout=5.0,
+            bgp_app=bgp_app,
+            run_vol=run_vol,
+            require_unicast=require_unicast,
+        )
     except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
         raise SystemExit(f"Failed to query BGP RIB from {bgp_pod}: {exc}") from exc
 
