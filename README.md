@@ -5,17 +5,21 @@ This repository implements an OCI-compatible, [rkt](https://github.com/rkt)-styl
 Images live symlinked under `/var/lib/machines` with a CAS under `/var/lib/machines/.store/<image>_<version>` as read-only directory trees. Image configuration is stored in extended attributes on the directory inode in the CAS.
 
 ```mermaid
-flowchart TD
-    S0["Stage 0 (Host systemd)<br/>pod-*.service + 10-defaults.conf<br/>pod-runtime execute"]
-    CAS["Image CAS (/var/lib/machines/.store/)<br/>user.pod.* xattrs + /var/lib/machines/&lt;name&gt; symlinks"]
-    S1["Stage 1 (systemd-nspawn pod PID 1)<br/>shared namespaces + optional UserNS="]
-    S2["Stage 2 (in-pod systemd)<br/>pod-rootfs@&lt;app&gt;.service (OverlayFS)<br/>app@&lt;app&gt;.service (Security=)"]
+flowchart LR
+    CAS["Image CAS<br/>/var/lib/machines/.store/<br/>user.pod.* xattrs"]
 
-    S0 -->|"resolves stage1 &amp; app images"| CAS
-    S0 -->|"launches supervisor"| S1
-    CAS -->|"ro rootfs + :idmap bind"| S1
-    CAS -->|"ro lowerdir"| S2
-    S1 -->|"hosts Stage 2 units"| S2
+    subgraph Pod["Pod Lifecycle"]
+        direction TB
+        S0["Stage 0: Host systemd<br/>pod-*.service + pod-runtime execute"]
+        S1["Stage 1: systemd-nspawn (PID 1)<br/>Shared pod namespaces + optional UserNS="]
+        S2["Stage 2: In-pod systemd<br/>&lt;app&gt;.service + RootDirectory= + Security="]
+        S0 -->|"boots supervisor"| S1
+        S1 -->|"supervises apps"| S2
+    end
+
+    CAS -->|"resolves metadata"| S0
+    CAS -->|"stage1 rootfs"| S1
+    CAS -->|"app lowerdir"| S2
 ```
 
 ## Installation
