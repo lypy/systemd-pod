@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.2.5
+Version:        0.2.6
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,9 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.6-1
+- Restore ipv6 route <speaker_v6>/128 lo in FRR config for bgpd Next Hop Tracking (NHT) with table-local speaker addresses
+
 * Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.5-1
 - Restore nsenter_stage2_args() in cmd_exec() and cmd_enter() to avoid util-linux 2.38.1 nsenter -a EPERM on ns/time under UserNS=pick
 - Restore USER_NS_MOVE_IFS netlink interface movement and /sys/class/net wait loops to avoid systemd 252 PrivateNetwork=yes stale /sys/class/net lookup failure with --network-interface=

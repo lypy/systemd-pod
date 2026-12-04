@@ -2248,6 +2248,8 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
     )
     pre_lines = [
         "!",
+        f"ipv6 route {speaker_v6}/128 lo",
+        "!",
         f"bgp as-path access-list as-mesh-local-only permit {as_local_regex}",
         "!",
         *(f"bgp large-community-list standard lc-mesh-any permit {lcomm}" for _, lcomm in _SPILLOVER_DIRECTION_LCOMMS),
