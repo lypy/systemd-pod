@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.2.2
+Version:        0.2.3
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -58,6 +58,11 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.3-1
+- Move pod-runtime VLAN error log to private RUN_DIR and preserve noglob across nspawn and PATH resolution
+- Resolve WORKDIR-relative slash entrypoints in import, validate --net= VLAN fields at parse time, and scan all tmpfiles.d dirs with /run prefix
+- Unify pod-mesh-ctl unit/drop-in precedence, support Publish=/Args=/LimitNOFILE=/OOMScoreAdjust= in [X-Pod], and simplify FRR rootfs lookup
+
 * Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.2-1
 - Consolidate pod-runtime mesh command dispatch, VLAN network setup, stage2-run initialization, xattr metadata tables, and relative binary resolution
 - Consolidate pod-mesh-ctl SAFI 133 RIB indexing, notify packet table dispatch, pod app spec parsing, and FRR route-map/peer-group composition

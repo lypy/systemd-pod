@@ -343,13 +343,15 @@ def parse_cpu_quota_pct(val: str, default_pct: int = 50) -> int:
     return default_pct
 
 
-def _collect_unit_files(unit_prefix: str) -> list[Path] | None:
+def _collect_unit_files(unit_prefix: str, *, include_masked: bool = False) -> list[Path] | None:
     uname = f"{unit_prefix}.service" if not unit_prefix.endswith(".service") else unit_prefix
     primary: Path | None = None
     for d in UNIT_DIRS:
         p = d / uname
         if p.exists() or p.is_symlink():
             if p.is_symlink() and os.path.realpath(p) == "/dev/null":
+                if include_masked:
+                    continue
                 return None
             if not p.is_file():
                 return None
@@ -429,6 +431,7 @@ _XPOD_POD_MAP: Final[dict[str, str]] = {
     "Stage1": "--stage1=",
     "Hostname": "--hostname=",
     "Net": "--net=",
+    "Publish": "--publish=",
     "DNS": "--dns=",
     "Sysctl": "--sysctl=",
     "Caps": "--caps=",
@@ -455,6 +458,10 @@ _XPOD_APP_MAP: Final[dict[str, str]] = {
     "Group": "--group=",
     "WorkingDirectory": "--working-dir=",
     "Exec": "--exec=",
+    "Args": "--args=",
+    "LimitNOFILE": "--limit-nofile=",
+    "OOMScoreAdjust": "--oom-score-adjust=",
+    "Publish": "--publish=",
     "Security": "--security=",
     "Env": "--env=",
     "Directive": "--directive=",
@@ -558,9 +565,9 @@ def _extract_pod_spec_tokens(unit_text: str) -> list[str]:
     return tokens
 
 
-def _load_pod_spec_tokens(unit_name: str) -> list[str]:
+def _load_pod_spec_tokens(unit_name: str, *, include_masked: bool = False) -> list[str]:
     unit_base = unit_name[:-8] if unit_name.endswith(".service") else unit_name
-    files = _collect_unit_files(unit_base)
+    files = _collect_unit_files(unit_base, include_masked=include_masked)
     if not files:
         return []
 
@@ -574,8 +581,18 @@ def _load_pod_spec_tokens(unit_name: str) -> list[str]:
         else:
             cred_toks = _extract_pod_spec_tokens(text)
             tokens.extend(cred_toks)
+            in_cmd = False
             for tok in cred_toks:
-                if "=" in tok and not tok.startswith("-"):
+                if in_cmd:
+                    if tok == "---":
+                        in_cmd = False
+                    continue
+                if tok == "--":
+                    in_cmd = True
+                    continue
+                if tok == "---":
+                    continue
+                if not tok.startswith("-"):
                     any_app_seen = True
     return tokens
 
@@ -583,26 +600,11 @@ def _load_pod_spec_tokens(unit_name: str) -> list[str]:
 def _resolve_frr_rootfs(bgp_unit: str, bgp_app: str = DEFAULT_BGP_APP) -> Path | None:
     bgp_app = (bgp_app or DEFAULT_BGP_APP).strip() or DEFAULT_BGP_APP
     unit_prefix = bgp_unit[:-8] if bgp_unit.endswith(".service") else bgp_unit
-    tokens = _load_pod_spec_tokens(unit_prefix)
-    if tokens:
-        img_name = ""
-        in_cmd = False
-        for tok in tokens:
-            if in_cmd:
-                if tok == "---":
-                    in_cmd = False
-                continue
-            if tok == "--":
-                in_cmd = True
-                continue
-            if tok.startswith(f"{bgp_app}="):
-                head = tok.split("=", 1)[1].strip().strip("\"'")
-                if head:
-                    img_name = head
-        if img_name:
-            cand = (MACHINES_DIR / img_name).resolve()
-            if cand.is_dir():
-                return cand
+    img_name = dict(_parse_pod_apps(unit_prefix)).get(bgp_app, "").strip("\"'")
+    if img_name:
+        cand = (MACHINES_DIR / img_name).resolve()
+        if cand.is_dir():
+            return cand
 
     for img_file in (
         RUN_PODS_DIR / unit_prefix / "stage2-meta" / bgp_app / "image",
@@ -929,14 +931,8 @@ def host_allocatable_resources(cfg: dict[str, Any]) -> tuple[int, int]:
 
 
 def find_real_unit_file(unit_prefix: str) -> Path | None:
-    uname = f"{unit_prefix}.service" if not unit_prefix.endswith(".service") else unit_prefix
-    for d in [Path("/usr/local/lib/systemd/system"), Path("/etc/systemd/system"), Path("/run/systemd/system")]:
-        p = d / uname
-        if p.is_file() and not p.is_symlink():
-            return p
-        if p.is_file() and os.path.realpath(p) != "/dev/null":
-            return p
-    return None
+    files = _collect_unit_files(unit_prefix, include_masked=True)
+    return files[0] if files else None
 
 
 def is_unit_masked_locally(unit_prefix: str) -> bool:
@@ -979,10 +975,10 @@ def _parse_env_tokens(rhs: str) -> list[str]:
         return [rhs]
 
 
-def _parse_pod_apps(unit_prefix: str) -> list[tuple[str, str]]:
+def _parse_pod_apps(unit_prefix: str, *, include_masked: bool = False) -> list[tuple[str, str]]:
     apps: list[tuple[str, str]] = []
     in_cmd = False
-    for tok in _load_pod_spec_tokens(unit_prefix):
+    for tok in _load_pod_spec_tokens(unit_prefix, include_masked=include_masked):
         if in_cmd:
             if tok == "---":
                 in_cmd = False
@@ -1087,8 +1083,8 @@ def _read_stage2_healthcheck(
 
 
 def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
-    p = find_real_unit_file(unit_prefix)
-    if not p:
+    files_to_parse = _collect_unit_files(unit_prefix, include_masked=True)
+    if not files_to_parse:
         return None
     v6: IPv6Address | None = None
     mem_str = "infinity"
@@ -1105,11 +1101,7 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
     health_startup_grace_ms = 0
     health_fail_threshold = 0
 
-    files_to_parse: list[Path] = [p]
-    for drop_dir in UNIT_DIRS:
-        dd = drop_dir / f"{unit_prefix}.service.d"
-        if dd.is_dir():
-            files_to_parse.extend(sorted(dd.glob("*.conf")))
+
 
     for cfg_file in files_to_parse:
         for raw_line in cfg_file.read_text(encoding="utf-8").splitlines():
@@ -1184,7 +1176,7 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
     health_oci_app = ""
     health_oci_test: tuple[str, ...] = ()
     health_timeout_sec = 0.0
-    app_images = _parse_pod_apps(unit_prefix)
+    app_images = _parse_pod_apps(unit_prefix, include_masked=True)
     if not health_cmd:
         hc = _read_stage2_healthcheck(unit_prefix, app_images)
         if hc is not None:
