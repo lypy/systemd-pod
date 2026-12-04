@@ -1501,7 +1501,7 @@ __POD_SVC_EOF__
         s2_req_line=""
         s2_after_line=""
         s2_mount_apivfs="yes"
-        s2_bind_paths="/proc:/proc /dev/shm:/dev/shm -/dev/net/tun:/dev/net/tun /run/stage2-run/${app_id}:/run"
+        s2_bind_paths="/dev/shm:/dev/shm -/dev/net/tun:/dev/net/tun /run/stage2-run/${app_id}:/run"
     fi
     cat <<EOF > "${UNIT_DIR}/${app_id}.service"
 [Unit]

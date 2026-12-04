@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.2.6
+Version:        0.2.7
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,9 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.7-1
+- Remove redundant /proc:/proc BindPaths from UserNS=no (MountAPIVFS=yes) Stage 2 units so Stage 1 read-only /proc/sys does not mask Stage 2 writable /proc/sys/net needed by VTI sysctls in VPN pods
+
 * Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.6-1
 - Restore ipv6 route <speaker_v6>/128 lo in FRR config for bgpd Next Hop Tracking (NHT) with table-local speaker addresses
 
