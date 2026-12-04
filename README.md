@@ -37,7 +37,7 @@ Packaged installations place `10-defaults.conf` in `/usr/lib/systemd/system/pod-
 Download the prebuilt `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/RHEL) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases):
 
 ```sh
-# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.2.0)
+# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.2.1)
 curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod_<version>_all.deb"
 sudo apt-get update
 sudo apt-get install -y "./systemd-pod_<version>_all.deb"
@@ -112,11 +112,11 @@ sudo /usr/lib/systemd/pod-runtime import \
 
 ```
 
-Supported flags for `pod-runtime import`: `--arch=<arch>`, `--os=<os>`, `--variant=<variant>`, `--creds=<user:pass>`, `--tls-verify=<bool>`, and `--version=<ver>`.
+Supported flags for `pod-runtime import`: `--arch=<arch>`, `--os=<os>`, `--variant=<variant>`, `--creds=<user:pass>`, `--tls-verify=<bool>`, and `--version=<ver>`. `import` also persists OCI image metadata in extended attributes: `user.pod.arch`, `user.pod.digest`, `user.pod.label.version`, `user.pod.label.revision`, `user.pod.expose`, `user.pod.volumes`, `user.pod.entrypoint`, and `user.pod.healthcheck`.
 
 ### Sealing a local root filesystem
 
-`pod-runtime seal` converts a local root filesystem directory into a read-only `/var/lib/machines/.store/<image>_<version>` with metadata and updates the `/var/lib/machines/<name>` symlink:
+`pod-runtime seal` converts a local root filesystem directory into a read-only `/var/lib/machines/.store/<image>_<version>` with metadata (including optional `--expose=`, `--volumes=`, `--healthcheck=`, `--entrypoint=`, `--arch=`, `--digest=`, `--label-version=`, and `--label-revision=` `user.pod.*` attributes) and updates the `/var/lib/machines/<name>` symlink:
 
 ```sh
 sudo /usr/lib/systemd/pod-runtime seal "${TMP_ROOT}" test-ping \
@@ -225,13 +225,14 @@ Pod-level keys must appear before the first `App=` line within a file (drop-ins 
 | `[X-Pod]` key | Scope | Equivalent `pod-runtime execute` token | Notes |
 | --- | --- | --- | --- |
 | `Stage1=` | Pod | `--stage1=<val>` | Stage 1 image name |
-| `Hostname=` | Pod | `--hostname=<val>` | Stage 1 hostname |
-| `Net=` | Pod | `--net=<val>` | `host`, `private`, or `<id>:<k=v,...>` |
+| `Hostname=` | Pod | `--hostname=<val>` | Stage 1 and Stage 2 hostname (preserved across stages when set) |
+| `Net=` | Pod | `--net=<val>` | `host`, `private`, or `<id>:<k=v,...>` (VLAN-only `kind=vlan`) |
+| `Publish=` | Pod or App | `--publish=<val>` | Publish TCP ports to the host via `systemd-socket-proxyd` (implies private net) |
 | `DNS=` | Pod | `--dns=<val>` | Comma-separated nameservers |
 | `Sysctl=` | Pod | `--sysctl=<val>` | Comma-separated sysctls (repeatable) |
 | `Caps=` | Pod | `--caps=<val>` | Pod bounding capability set |
 | `UserNS=` | Pod | `--user-ns=<val>` | User namespace mode (`no`, `pick`, or `<base>[:<count>]`) |
-| `Security=` | Pod or App | `--security=<val>` | Security preset (`baseline`, `hardened`, or `strict`) |
+| `Security=` | Pod or App | `--security=<val>` | Security preset (`baseline` with default Stage 2 seccomp, `hardened`, or `strict`) |
 | `Journal=` | Pod | `--journal=<val>` | `journald.conf(5)` settings (repeatable) |
 | `Volume=` | Pod | `--volume=<val>` | Pod volume declaration (repeatable) |
 | `App=` | App header | `<val>` (with `---` between apps) | Starts an application block (`<app>=<image>` or `<image>`) |
@@ -251,11 +252,14 @@ Pod-level keys must appear before the first `App=` line within a file (drop-ins 
 | `Group=` | App | `--group=<val>` | `Group=` |
 | `WorkingDirectory=` | App | `--working-dir=<val>` | `WorkingDirectory=` |
 | `Exec=` | App | `--exec=<val>` | Override `ExecStart=` |
+| `Args=` | App | `--args=<val>` | Append arguments to `user.pod.entrypoint` (mutually exclusive with `Exec=`) |
+| `LimitNOFILE=` | App | `--limit-nofile=<val>` | `LimitNOFILE=` (`infinity` or `soft[:hard]`) |
+| `OOMScoreAdjust=` | App | `--oom-score-adjust=<val>` | `OOMScoreAdjust=` (`-1000..1000`) |
 | `AppCaps=` | App | `--app-caps=<val>` | Capability set (empty value emits `none`) |
 | `Env=` | App | `--env=<val>` | `KEY=VALUE` environment variable |
 | `Directive=` | App | `--directive=<val>` | `[Service]` (default) or `Unit.` directive |
 | `NoSwap=` | App | `--no-swap` | Boolean (`yes|true|1|on` emits; `no|false|0|off` omits) |
-| `ReadOnly=` | App | `--read-only` | Boolean (`yes|true|1|on` emits; `no|false|0|off` omits) |
+| `ReadOnly=` | App | `--read-only` | Boolean (`yes|true|1|on` emits; preserves `VOLUME` targets via `ReadWritePaths=`) |
 | `FailPod=` | App | `--fail-pod` | Boolean (`yes|true|1|on` emits; `no|false|0|off` omits) |
 
 ## Pod inspection and management
@@ -295,32 +299,43 @@ sudo systemctl stop pod-bgp.service
 | --- | --- | --- | --- |
 | `--net=host` | `host` | Pod | Use the host network namespace |
 | `--net=private`, `-n` | `false` | Pod | Allocate a private network namespace (`-p PrivateNetwork=yes`) |
-| `--net=<id>:<k=v,...>` | none | Pod | Allocate a private network namespace and configure interface `<id>` |
+| `--net=<id>:<k=v,...>` | none | Pod | Allocate a private network namespace and configure VLAN interface `<id>` (`kind=vlan` only) |
+| `--publish=<spec>` | none | Pod or App | Publish TCP ports to host via `systemd-socket-proxyd` (`auto`/`exposed`, `<port>`, `<hport>:<cport>`, `<ip>:<hport>:<cport>`, `[<ipv6>]:<hport>:<cport>`, optional `/tcp`) |
 | `--dns=<ip1,ip2>` | host `/etc/resolv.conf` | Pod | Set DNS servers in Stage 1 `/etc/resolv.conf` |
 | `--sysctl=<k=v,...>` | none | Pod | Allocate a private network namespace and set kernel sysctls (repeatable) |
-| `--hostname=<name>` | pod `INVOCATION_ID` | Pod | Set Stage 1 hostname |
+| `--hostname=<name>` | pod `INVOCATION_ID` | Pod | Set and preserve hostname across Stage 1 and Stage 2 |
 | `--stage1=<image>` | auto-resolved `stage1-*` | Pod | Select Stage 1 image |
 | `--caps=<cap1,cap2>` | standard nspawn set | Pod | Set bounding capability set for the pod |
 | `--user-ns=<mode>` | `no` | Pod | Map container UIDs to an unprivileged host range (`no`, `pick`, or `<base>[:<count>]`) |
-| `--security=<preset>` | `baseline` | Pod or App | Apply security preset (`baseline`, `hardened`, or `strict`) |
+| `--security=<preset>` | `baseline` | Pod or App | Apply security preset (`baseline` applies Stage 2 seccomp deny list, `hardened`, or `strict`) |
 | `--journal=<k=v,...>` | `64M` max, `8M` file | Pod | Append native `journald.conf(5)` `[Journal]` settings (repeatable; `90-volatile.conf` locks `Storage=volatile`) |
 | `--volume=<name>,kind=empty[,mode=...,uid=...,gid=...]` | `mode=0755,uid=0,gid=0` | Pod | Create an empty shared tmpfs volume at `/vol/<name>` |
 | `--volume=<name>,kind=host,source=<path>[,target=...,ro=true]` | `target=/vol/<name>,ro=false` | Pod | Bind-mount a host directory into the pod |
 | `<image>` or `<app>=<image>` | none | App | Start a Stage 2 application block |
 | `--name=<app>` | derived from `<image>` | App | Set or override the Stage 2 application name |
 | `--exec=<cmd>` or `-- <cmd> <args...>` | image `user.pod.unit` | App | Override `ExecStart=` for the application |
+| `--args=<arg...>` | none | App | Append arguments to `user.pod.entrypoint` (mutually exclusive with `--exec=`/`--`) |
+| `--limit-nofile=<val>` | none | App | Set `LimitNOFILE=` (`infinity` or `soft[:hard]`) |
+| `--oom-score-adjust=<n>` | none | App | Set `OOMScoreAdjust=` (`-1000..1000`) |
 | `--mount=volume=<name>,target=<dst>[,ro=true]` | `ro` from volume | App | Mount a declared pod volume into the application root filesystem |
 | `--bind=<src>:<dst>`, `--bind-ro=<src>:<dst>` | none | App | Add a read-write or read-only bind path to the application |
 | `--after=<app>`, `--before=<app>`, `--requires=<app>` | none | App | Add `[Unit]` ordering or dependency directives between applications |
 | `--memory=`, `--memory-high=`, `--no-swap`, `--oom-policy=` | none | App | Set `MemoryMax=`, `MemoryHigh=`, `MemorySwapMax=0`, or `OOMPolicy=` on the application |
 | `--cpu=`, `--tasks=` | none | App | Set `CPUQuota=` or `TasksMax=` on the application |
 | `--user=`, `--group=`, `--working-dir=` | image `user.pod.unit` | App | Override `User=`, `Group=`, or `WorkingDirectory=` |
-| `--read-only` | writable overlay | App | Mount the Stage 2 root filesystem read-only (`ProtectSystem=strict`, `ProtectHome=read-only`, `TemporaryFileSystem=/tmp:mode=1777`) |
+| `--read-only` | writable overlay | App | Mount the Stage 2 root filesystem read-only (`ProtectSystem=strict`, `ProtectHome=read-only`, `TemporaryFileSystem=/tmp:mode=1777`, `VOLUME` `ReadWritePaths=`) |
 | `--fail-pod` | Stage 1 restarts app | App | Propagate Stage 2 exit failure to the host pod unit (`Restart=no`, `FailureAction=exit`, `FailureActionExitStatus=1`) |
 | `--app-caps=<cap1,cap2|none>` | pod capability set | App | Set `CapabilityBoundingSet=` and `AmbientCapabilities=` (auto-enabling `CAP_SETPCAP` in Stage 1; `none` clears both) |
 | `--env=<KEY=VAL>` | image `user.pod.env` | App | Add an `Environment=` assignment |
 | `--directive=<[Unit.|Service.]Key=Value>` | none | App | Append a native `[Service]` (default) or `[Unit]` (`Unit.` prefix) directive |
 | `---` | none | Delimiter | Close the current application block
+
+### Runtime isolation and OCI alignment details
+
+* **VLAN-only `Net=` and `JoinsNamespaceOf=` under `UserNS=pick`:** `Net=` / `--net=<id>:<k=v,...>` only supports `kind=vlan`. When `UserNS=pick` is used without `Net=private`, `Net=<id>:...`, or `Sysctl=`, `pod-runtime` does not force `--private-network`, preserving systemd `JoinsNamespaceOf=` network namespace sharing.
+* **Stage 1 `systemd-networkd` gating:** Stage 1 automatically masks `systemd-networkd.service` and `systemd-networkd.socket` in host-network or `Net=<id>:...` pods, and enables them only in private-network pods that supply `.network`/`.netdev` configuration in `/etc/systemd/network` (baked into Stage 1 or host-bound).
+* **TCP port publishing (`Publish=` / `--publish=`):** Uses `systemd-socket-activate` on the host namespace and `systemd-socket-proxyd` inside the pod network namespace (`127.0.0.1:<cport>`). UDP publishing is not supported.
+* **Stage 2 environment and filesystem alignment:** Populates `/etc/hosts` (including `127.0.1.1 <hostname>`), shares `/dev/shm` and `/dev/net/tun` (when present on the host) across Stage 1 and Stage 2 containers, mounts a per-app `/run` tmpfs populated from `tmpfiles.d`, automatically grants `ReadWritePaths=` for OCI `user.pod.volumes` paths when `ReadOnly=` or `Security=strict` is enabled, and applies a default Stage 2 seccomp deny list (`@clock`, `@cpu-emulation`, `@debug`, `@module`, `@obsolete`, `@raw-io`, `@reboot`, `@swap`) under `Security=baseline`.
 
 ## Clustering and automatic pod failover
 
@@ -677,7 +692,7 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 | `Environment=POD_MESH_HEALTH_BGP_AFI=ipv4\|ipv6` | empty | Verify inner `bgpd` has at least one `Established` peer in this address family |
 | `Environment=POD_MESH_HEALTH_BGP_PEERS=<csv>` | all peers | Restrict the inner BGP health check to specific peer interfaces or addresses |
 | `Environment=POD_MESH_HEALTH_BGP_APP=<app>` | `bgpd` | Stage 2 app identifier passed to `pod-exec` when running the inner BGP health check |
-| `Environment=POD_MESH_HEALTH_CMD=<cmd>` | empty | Custom shell health check run on the host in addition to built-in probes |
+| `Environment=POD_MESH_HEALTH_CMD=<cmd>` | empty | Custom shell health check run on the host in addition to built-in probes (when `POD_MESH_HEALTH_APPS`, `POD_MESH_HEALTH_BGP_AFI`, and `POD_MESH_HEALTH_CMD` are all unset, `pod-mesh-ctl` automatically falls back to `user.pod.healthcheck` from the Stage 2 image metadata) |
 | `Environment=POD_MESH_PRE_WITHDRAW_HOOK=<path>` | global default | Per-pod hook run as `<path> "<unit>" --on-stop` before withdrawing ownership |
 
 #### Runtime units and SAFI 133 protocol states

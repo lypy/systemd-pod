@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -56,3 +56,10 @@ fi
 /usr/lib/systemd/pod-mesh-ctl
 %dir %{_unitdir}/pod-.service.d
 %{_unitdir}/pod-.service.d/10-defaults.conf
+
+%changelog
+* Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.1-1
+- Enforce VLAN-only Net= interfaces, preserve JoinsNamespaceOf= under UserNS=pick, and gate Stage 1 systemd-networkd
+- Add Publish= TCP port forwarding via systemd-socket-proxyd, Args=, LimitNOFILE=, and OOMScoreAdjust=
+- Apply baseline seccomp filtering, preserve explicit Hostname=, and populate /etc/hosts, shared /dev/shm, /dev/net/tun, /run tmpfs, tmpfiles.d, and VOLUME ReadWritePaths=
+- Store and inspect OCI user.pod.* metadata and add user.pod.healthcheck fallback in pod-mesh-ctl

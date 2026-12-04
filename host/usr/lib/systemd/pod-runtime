@@ -235,6 +235,11 @@ emit_stage2_security_directives() {
     _out_file="$5"
     case "$_sec" in
         ''|baseline)
+            cat <<'EOF' >> "$_out_file"
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+EOF
             return 0
             ;;
         hardened|strict)
@@ -309,6 +314,234 @@ resolve_default_stage1() {
     printf 'stage1-debian'
 }
 
+host_oci_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64)   printf 'amd64' ;;
+        i386|i686)      printf '386' ;;
+        aarch64|arm64)  printf 'arm64' ;;
+        armv7l)         printf 'arm/v7' ;;
+        armv6l)         printf 'arm/v6' ;;
+        ppc64le)        printf 'ppc64le' ;;
+        s390x)          printf 's390x' ;;
+        riscv64)        printf 'riscv64' ;;
+        *)              uname -m ;;
+    esac
+}
+
+validate_port_num() {
+    case "$1" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 5 ] || return 1
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+parse_publish_spec() {
+    _pub_raw="$1"
+    [ -n "$_pub_raw" ] || die "pod-runtime: empty --publish specification"
+    _pub="$_pub_raw"
+    case "$_pub" in
+        */udp|*/UDP)
+            die "pod-runtime: UDP publish is not supported in '${_pub_raw}' (only TCP is supported)"
+            ;;
+        */tcp|*/TCP)
+            _pub="${_pub%/*}"
+            ;;
+        */*)
+            die "pod-runtime: unsupported protocol in --publish '${_pub_raw}' (only /tcp is supported)"
+            ;;
+    esac
+    case "$_pub" in
+        auto|exposed)
+            printf 'AUTO\n'
+            return 0
+            ;;
+        \[*\]:*:*)
+            _p_ip="${_pub%%\]*}]"
+            _p_rest="${_pub#*\]:}"
+            case "$_p_rest" in
+                *:*)
+                    _p_hp="${_p_rest%%:*}"
+                    _p_cp="${_p_rest#*:}"
+                    ;;
+                *)
+                    die "pod-runtime: invalid --publish specification '${_pub_raw}'"
+                    ;;
+            esac
+            _p_ip_inner="${_p_ip#\[}"
+            _p_ip_inner="${_p_ip_inner%\]}"
+            case "$_p_ip_inner" in
+                ""|*[[:space:]]*|*\[*|*\]*)
+                    die "pod-runtime: invalid IPv6 bind address in '${_pub_raw}'"
+                    ;;
+            esac
+            validate_port_num "$_p_hp" || die "pod-runtime: invalid host port '${_p_hp}' in '${_pub_raw}'"
+            validate_port_num "$_p_cp" || die "pod-runtime: invalid container port '${_p_cp}' in '${_pub_raw}'"
+            printf 'MAP:%s:%s:%s\n' "$_p_ip" "$_p_hp" "$_p_cp"
+            return 0
+            ;;
+        \[*)
+            die "pod-runtime: invalid IPv6 --publish specification '${_pub_raw}' (expected [<ipv6>]:<hport>:<cport>)"
+            ;;
+    esac
+    case "$_pub" in
+        *:*:*:*)
+            die "pod-runtime: invalid --publish specification '${_pub_raw}' (wrap IPv6 addresses in [...])"
+            ;;
+        *:*:*)
+            _p_ip="${_pub%%:*}"
+            _p_rest="${_pub#*:}"
+            _p_hp="${_p_rest%%:*}"
+            _p_cp="${_p_rest#*:}"
+            if ! printf '%s' "$_p_ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+                die "pod-runtime: invalid bind IP '${_p_ip}' in '${_pub_raw}'"
+            fi
+            validate_port_num "$_p_hp" || die "pod-runtime: invalid host port '${_p_hp}' in '${_pub_raw}'"
+            validate_port_num "$_p_cp" || die "pod-runtime: invalid container port '${_p_cp}' in '${_pub_raw}'"
+            printf 'MAP:%s:%s:%s\n' "$_p_ip" "$_p_hp" "$_p_cp"
+            ;;
+        *:*)
+            _p_hp="${_pub%%:*}"
+            _p_cp="${_pub#*:}"
+            validate_port_num "$_p_hp" || die "pod-runtime: invalid host port '${_p_hp}' in '${_pub_raw}'"
+            validate_port_num "$_p_cp" || die "pod-runtime: invalid container port '${_p_cp}' in '${_pub_raw}'"
+            printf 'MAP:%s:%s\n' "$_p_hp" "$_p_cp"
+            ;;
+        *)
+            validate_port_num "$_pub" || die "pod-runtime: invalid port '${_pub}' in '${_pub_raw}'"
+            printf 'SINGLE:%s\n' "$_pub"
+            ;;
+    esac
+}
+
+add_resolved_publish() {
+    _rp_listen="$1"
+    _rp_cport="$2"
+    if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
+        if printf '%s\n' "$RESOLVED_PUBLISH_LIST" | grep -Fqx "${_rp_listen} " ||            printf '%s\n' "$RESOLVED_PUBLISH_LIST" | awk -v k="$_rp_listen" '$1 == k { found = 1; exit } END { exit(found ? 0 : 1) }'; then
+            die "pod-runtime: duplicate publish listen address '${_rp_listen}'"
+        fi
+    fi
+    RESOLVED_PUBLISH_LIST="${RESOLVED_PUBLISH_LIST}${RESOLVED_PUBLISH_LIST:+${nl}}${_rp_listen} ${_rp_cport}"
+}
+
+resolve_publish_list() {
+    _rpl_specs="$1"
+    _rpl_expose="$2"
+    _rpl_ctx="$3"
+    [ -n "$_rpl_specs" ] || return 0
+    _rpl_uniq_expose=""
+    _rpl_exp_cnt=0
+    _rpl_sole_exp=""
+    if [ -n "$_rpl_expose" ]; then
+        _rpl_old_ifs="$IFS"; set -f; IFS=','
+        for _ep in $_rpl_expose; do
+            [ -n "$_ep" ] || continue
+            case ",${_rpl_uniq_expose}," in
+                *,"${_ep}",*) ;;
+                *)
+                    _rpl_uniq_expose="${_rpl_uniq_expose:+${_rpl_uniq_expose},}${_ep}"
+                    _rpl_exp_cnt=$((_rpl_exp_cnt + 1))
+                    _rpl_sole_exp="$_ep"
+                    ;;
+            esac
+        done
+        IFS="$_rpl_old_ifs"; set +f
+    fi
+    while IFS= read -r _rpl_line || [ -n "$_rpl_line" ]; do
+        [ -n "$_rpl_line" ] || continue
+        case "$_rpl_line" in
+            MAP:*)
+                _rpl_rest="${_rpl_line#MAP:}"
+                _rpl_cp="${_rpl_rest##*:}"
+                _rpl_ls="${_rpl_rest%:*}"
+                add_resolved_publish "$_rpl_ls" "$_rpl_cp"
+                ;;
+            AUTO)
+                if [ "$_rpl_exp_cnt" -eq 0 ]; then
+                    die "pod-runtime: Publish=auto requires exposed ports (${_rpl_ctx})"
+                fi
+                _rpl_old_ifs="$IFS"; set -f; IFS=','
+                for _ep in $_rpl_uniq_expose; do
+                    [ -n "$_ep" ] || continue
+                    add_resolved_publish "$_ep" "$_ep"
+                done
+                IFS="$_rpl_old_ifs"; set +f
+                ;;
+            SINGLE:*)
+                _rpl_hp="${_rpl_line#SINGLE:}"
+                if [ "$_rpl_exp_cnt" -eq 1 ]; then
+                    add_resolved_publish "$_rpl_hp" "$_rpl_sole_exp"
+                elif [ "$_rpl_exp_cnt" -gt 1 ]; then
+                    case ",${_rpl_uniq_expose}," in
+                        *,"${_rpl_hp}",*)
+                            add_resolved_publish "$_rpl_hp" "$_rpl_hp"
+                            ;;
+                        *)
+                            die "pod-runtime: Publish=${_rpl_hp} is ambiguous against exposed ports '${_rpl_uniq_expose}' (${_rpl_ctx}); use <hostPort>:<containerPort>"
+                            ;;
+                    esac
+                else
+                    die "pod-runtime: Publish=${_rpl_hp} requires exposed ports (${_rpl_ctx}); use <hostPort>:<containerPort>"
+                fi
+                ;;
+            *)
+                die "pod-runtime: internal error in publish spec '${_rpl_line}'"
+                ;;
+        esac
+    done <<EOF
+${_rpl_specs}
+EOF
+}
+
+has_stage1_networkd_config() {
+    for _nd_f in "${STAGE1_ETC}/systemd/network"/*.network "${STAGE1_ETC}/systemd/network"/*.netdev; do
+        if [ -f "$_nd_f" ]; then
+            return 0
+        fi
+    done
+    if [ -n "${SPEC_HOST_BINDS:-}" ]; then
+        while IFS= read -r _nd_line || [ -n "$_nd_line" ]; do
+            [ -n "$_nd_line" ] || continue
+            _nd_src="" _nd_dst=""
+            _nd_old_ifs="$IFS"; set -f; IFS=','
+            for _nd_pair in $(printf '%s' "$_nd_line" | tr -d ' \t\r\n'); do
+                case "$_nd_pair" in
+                    src=*) _nd_src="${_nd_pair#src=}" ;;
+                    dst=*) _nd_dst="${_nd_pair#dst=}" ;;
+                esac
+            done
+            IFS="$_nd_old_ifs"; set +f
+            case "$_nd_dst" in
+                /etc/systemd/network|/etc/systemd/network/)
+                    for _nd_f in "${_nd_src}"/*.network "${_nd_src}"/*.netdev; do
+                        if [ -f "$_nd_f" ]; then
+                            return 0
+                        fi
+                    done
+                    ;;
+                /etc/systemd/network/*.network|/etc/systemd/network/*.netdev)
+                    return 0
+                    ;;
+            esac
+        done <<EOF
+${SPEC_HOST_BINDS}
+EOF
+    fi
+    return 1
+}
+
+spawn_publish_proxies() {
+    _pod_net_pid="$1"
+    [ -n "${RESOLVED_PUBLISH_LIST:-}" ] || return 0
+    while IFS=' ' read -r _p_listen _p_cport || [ -n "$_p_listen" ]; do
+        [ -n "$_p_listen" ] && [ -n "$_p_cport" ] || continue
+        nsenter --net=/proc/1/ns/net /usr/bin/systemd-socket-activate -l "${_p_listen}" /usr/bin/nsenter --target="${_pod_net_pid}" --net /lib/systemd/systemd-socket-proxyd "127.0.0.1:${_p_cport}" </dev/null >/dev/null 2>&1 &
+    done <<EOF
+${RESOLVED_PUBLISH_LIST}
+EOF
+}
+
 # ---- Host network setup ----
 
 setup_network() {
@@ -316,8 +549,12 @@ setup_network() {
     USER_NS_PRIV_NET=0
     USER_NS_MOVE_IFS=""
     STAGE1_NET_SCRIPT=""
+    HOST_NET_ACTIVE=0
 
     if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
+        if [ "$priv_net" -eq 0 ] && [ -z "$SPEC_NET_IFS" ] && [ -z "$SPEC_SYSCTL" ]; then
+            HOST_NET_ACTIVE=1
+        fi
         _s1_net_cmds=""
         if [ -n "$SPEC_NET_IFS" ]; then
             while IFS= read -r net_line || [ -n "$net_line" ]; do
@@ -339,6 +576,9 @@ setup_network() {
                     esac
                 done
                 IFS="$old_ifs"; set +f
+                if [ "$kind" != "vlan" ]; then
+                    die "pod-runtime: unsupported network interface kind '${kind}' (only 'vlan' is supported)"
+                fi
                 printf 'if %s ifname=%s kind=%s master=%s vlan_id=%s peer=%s addr=%s gw=%s\n' \
                     "$n_id" "$ifname" "$kind" "$master" "$vlan_id" "$peer" "$addr" "$gw" \
                     >> "${RUN_DIR}/stage-only-net.log"
@@ -380,6 +620,7 @@ EOF
     fi
 
     if [ "$(readlink /proc/self/ns/net)" = "$(readlink /proc/1/ns/net)" ]; then
+        HOST_NET_ACTIVE=1
         if [ -n "$SPEC_NET_IFS" ]; then
             die "net.if.* (--net=...) requires PrivateNetwork=yes on the pod service unit"
         fi
@@ -390,30 +631,33 @@ EOF
     fi
 
     if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-        USER_NS_PRIV_NET=1
-        NSPAWN_NET_ARGS="--private-network"
-        _s1_net_cmds=""
-        if [ -n "$SPEC_NET_IFS" ]; then
-            while IFS= read -r net_line || [ -n "$net_line" ]; do
-                [ -n "$net_line" ] || continue
-                n_spec="${net_line#*:}"
-                ifname="" master="" peer="" kind="vlan" vlan_id="" addr="" gw=""
-                old_ifs="$IFS"; set -f; IFS=','
-                for pair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
-                    k="${pair%%=*}"; v="${pair#*=}"
-                    case "$k" in
-                        ifname)  ifname="$v" ;;
-                        master)  master="$v" ;;
-                        peer)    peer="$v" ;;
-                        kind)    kind="$v" ;;
-                        vlan_id) vlan_id="$v" ;;
-                        addr)    addr="$v" ;;
-                        gw)      gw="$v" ;;
-                    esac
-                done
-                IFS="$old_ifs"; set +f
+        if [ "$priv_net" -eq 1 ] || [ -n "$SPEC_NET_IFS" ] || [ -n "$SPEC_SYSCTL" ]; then
+            USER_NS_PRIV_NET=1
+            NSPAWN_NET_ARGS="--private-network"
+            _s1_net_cmds=""
+            if [ -n "$SPEC_NET_IFS" ]; then
+                while IFS= read -r net_line || [ -n "$net_line" ]; do
+                    [ -n "$net_line" ] || continue
+                    n_spec="${net_line#*:}"
+                    ifname="" master="" peer="" kind="vlan" vlan_id="" addr="" gw=""
+                    old_ifs="$IFS"; set -f; IFS=','
+                    for pair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
+                        k="${pair%%=*}"; v="${pair#*=}"
+                        case "$k" in
+                            ifname)  ifname="$v" ;;
+                            master)  master="$v" ;;
+                            peer)    peer="$v" ;;
+                            kind)    kind="$v" ;;
+                            vlan_id) vlan_id="$v" ;;
+                            addr)    addr="$v" ;;
+                            gw)      gw="$v" ;;
+                        esac
+                    done
+                    IFS="$old_ifs"; set +f
 
-                if [ "$kind" = "vlan" ]; then
+                    if [ "$kind" != "vlan" ]; then
+                        die "pod-runtime: unsupported network interface kind '${kind}' (only 'vlan' is supported)"
+                    fi
                     vlan_attempt=0
                     while ! nsenter --net=/proc/1/ns/net \
                         ip link add link "$master" netns "$$" name "$ifname" type vlan id "$vlan_id" </dev/null 2>/tmp/.pod-vlan-err.$$; do
@@ -426,43 +670,31 @@ EOF
                         sleep 0.2
                     done
                     rm -f /tmp/.pod-vlan-err.$$
-                elif [ "$kind" = "veth" ]; then
-                    if [ -z "$peer" ]; then
-                        peer="$(printf 'v-%.8s-%s' "${INVOCATION_ID}" "${ifname}" | cut -c1-15)"
-                    fi
-                    nsenter --net=/proc/1/ns/net ip link del "$peer" </dev/null 2>/dev/null || true
-                    nsenter --net=/proc/1/ns/net ip link add name "$peer" type veth peer name "$ifname" netns "$$" </dev/null
-                    if [ -n "$master" ]; then
-                        nsenter --net=/proc/1/ns/net ip link set dev "$peer" master "$master" </dev/null
-                    fi
-                    nsenter --net=/proc/1/ns/net ip link set dev "$peer" up </dev/null
-                else
-                    nsenter --net=/proc/1/ns/net ip link add link "$master" netns "$$" name "$ifname" type "$kind" </dev/null
-                fi
 
-                USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
-                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}_w=0${nl}while [ ! -e \"/sys/class/net/${ifname}\" ]; do${nl}    _w=\$((_w + 1))${nl}    if [ \"\$_w\" -ge 200 ]; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}    sleep 0.05${nl}done${nl}/bin/ip link set dev ${ifname} up"
-                if [ -n "$addr" ]; then
-                    _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
-                fi
-                if [ -n "$gw" ]; then
-                    _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip route add default via ${gw} dev ${ifname}"
-                fi
-            done <<EOF
+                    USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
+                    _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}_w=0${nl}while [ ! -e \"/sys/class/net/${ifname}\" ]; do${nl}    _w=\$((_w + 1))${nl}    if [ \"\$_w\" -ge 200 ]; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}    sleep 0.05${nl}done${nl}/bin/ip link set dev ${ifname} up"
+                    if [ -n "$addr" ]; then
+                        _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
+                    fi
+                    if [ -n "$gw" ]; then
+                        _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip route add default via ${gw} dev ${ifname}"
+                    fi
+                done <<EOF
 ${SPEC_NET_IFS}
 EOF
-        fi
-        if [ -n "$SPEC_SYSCTL" ]; then
-            while IFS= read -r sc_line || [ -n "$sc_line" ]; do
-                sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
-                [ -n "$sc_line" ] || continue
-                _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\\\''/g")"
-                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
-            done <<EOF
+            fi
+            if [ -n "$SPEC_SYSCTL" ]; then
+                while IFS= read -r sc_line || [ -n "$sc_line" ]; do
+                    sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+                    [ -n "$sc_line" ] || continue
+                    _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\\\''/g")"
+                    _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
+                done <<EOF
 ${SPEC_SYSCTL}
 EOF
+            fi
+            STAGE1_NET_SCRIPT="#!/bin/sh${nl}set -eu${nl}/bin/ip link set dev lo up${nl}/usr/sbin/sysctl -q -w net.ipv4.ping_group_range='0 2147483647' 2>/dev/null || true${_s1_net_cmds:+${nl}${_s1_net_cmds}}"
         fi
-        STAGE1_NET_SCRIPT="#!/bin/sh${nl}set -eu${nl}/bin/ip link set dev lo up${nl}/usr/sbin/sysctl -q -w net.ipv4.ping_group_range='0 2147483647' 2>/dev/null || true${_s1_net_cmds:+${nl}${_s1_net_cmds}}"
         return 0
     fi
 
@@ -489,32 +721,21 @@ EOF
             done
             IFS="$old_ifs"; set +f
 
-            if [ "$kind" = "vlan" ]; then
-                vlan_attempt=0
-                while ! nsenter --net=/proc/1/ns/net \
-                    ip link add link "$master" netns "$$" name "$ifname" type vlan id "$vlan_id" </dev/null 2>/tmp/.pod-vlan-err.$$; do
-                    vlan_attempt=$((vlan_attempt + 1))
-                    if [ "$vlan_attempt" -ge 15 ]; then
-                        cat /tmp/.pod-vlan-err.$$ >&2 || true
-                        rm -f /tmp/.pod-vlan-err.$$
-                        exit 1
-                    fi
-                    sleep 0.2
-                done
-                rm -f /tmp/.pod-vlan-err.$$
-            elif [ "$kind" = "veth" ]; then
-                if [ -z "$peer" ]; then
-                    peer="$(printf 'v-%.8s-%s' "${INVOCATION_ID}" "${ifname}" | cut -c1-15)"
-                fi
-                nsenter --net=/proc/1/ns/net ip link del "$peer" </dev/null 2>/dev/null || true
-                nsenter --net=/proc/1/ns/net ip link add name "$peer" type veth peer name "$ifname" netns "$$" </dev/null
-                if [ -n "$master" ]; then
-                    nsenter --net=/proc/1/ns/net ip link set dev "$peer" master "$master" </dev/null
-                fi
-                nsenter --net=/proc/1/ns/net ip link set dev "$peer" up </dev/null
-            else
-                nsenter --net=/proc/1/ns/net ip link add link "$master" netns "$$" name "$ifname" type "$kind" </dev/null
+            if [ "$kind" != "vlan" ]; then
+                die "pod-runtime: unsupported network interface kind '${kind}' (only 'vlan' is supported)"
             fi
+            vlan_attempt=0
+            while ! nsenter --net=/proc/1/ns/net \
+                ip link add link "$master" netns "$$" name "$ifname" type vlan id "$vlan_id" </dev/null 2>/tmp/.pod-vlan-err.$$; do
+                vlan_attempt=$((vlan_attempt + 1))
+                if [ "$vlan_attempt" -ge 15 ]; then
+                    cat /tmp/.pod-vlan-err.$$ >&2 || true
+                    rm -f /tmp/.pod-vlan-err.$$
+                    exit 1
+                fi
+                sleep 0.2
+            done
+            rm -f /tmp/.pod-vlan-err.$$
 
             ip link set dev "$ifname" up
             if [ -n "$addr" ]; then
@@ -567,6 +788,30 @@ cmd_inspect() {
     fi
     if xhas user.xdg.origin.url "$img_dir"; then
         printf 'Origin:    %s\n' "$(xget user.xdg.origin.url "$img_dir")"
+    fi
+    if xhas user.pod.arch "$img_dir"; then
+        printf 'Arch:      %s\n' "$(xget user.pod.arch "$img_dir")"
+    fi
+    if xhas user.pod.digest "$img_dir"; then
+        printf 'Digest:    %s\n' "$(xget user.pod.digest "$img_dir")"
+    fi
+    if xhas user.pod.label.version "$img_dir"; then
+        printf 'LabelVer:  %s\n' "$(xget user.pod.label.version "$img_dir")"
+    fi
+    if xhas user.pod.label.revision "$img_dir"; then
+        printf 'Revision:  %s\n' "$(xget user.pod.label.revision "$img_dir")"
+    fi
+    if xhas user.pod.expose "$img_dir"; then
+        printf 'Expose:    %s\n' "$(xget user.pod.expose "$img_dir")"
+    fi
+    if xhas user.pod.volumes "$img_dir"; then
+        printf 'Volumes:   %s\n' "$(xget user.pod.volumes "$img_dir")"
+    fi
+    if xhas user.pod.entrypoint "$img_dir"; then
+        printf 'Entrypoint: %s\n' "$(xget user.pod.entrypoint "$img_dir")"
+    fi
+    if xhas user.pod.healthcheck "$img_dir"; then
+        printf 'Healthcheck: %s\n' "$(xget user.pod.healthcheck "$img_dir")"
     fi
     for attr in user.pod.unit user.pod.env; do
         if xhas "$attr" "$img_dir"; then
@@ -844,6 +1089,24 @@ EOF
         ln -sfn /dev/null "${UNIT_DIR}/${masked}"
     done
 
+    STAGE1_NETWORKD_ACTIVE=0
+    if [ "$priv_net" -eq 0 ] || [ "${HOST_NET_ACTIVE:-0}" -eq 1 ] || [ -n "$SPEC_NET_IFS" ]; then
+        ln -sfn /dev/null "${UNIT_DIR}/systemd-networkd.service"
+        ln -sfn /dev/null "${UNIT_DIR}/systemd-networkd.socket"
+    elif has_stage1_networkd_config; then
+        STAGE1_NETWORKD_ACTIVE=1
+        mkdir -p "${UNIT_DIR}/systemd-networkd.socket.d" "${UNIT_DIR}/systemd-networkd.service.d"
+        printf '[Unit]\nDefaultDependencies=no\n' > "${UNIT_DIR}/systemd-networkd.socket.d/10-no-deps.conf"
+        printf '[Unit]\nDefaultDependencies=no\nRequires=systemd-networkd.socket\nAfter=systemd-networkd.socket\n' \
+            > "${UNIT_DIR}/systemd-networkd.service.d/10-no-deps.conf"
+        _nd_unit_dir="/lib/systemd/system"
+        if [ ! -e "${STAGE1_LOWER}/lib/systemd/system/systemd-networkd.service" ] && [ -e "${STAGE1_LOWER}/usr/lib/systemd/system/systemd-networkd.service" ]; then
+            _nd_unit_dir="/usr/lib/systemd/system"
+        fi
+        ln -sfn "${_nd_unit_dir}/systemd-networkd.socket" "${UNIT_DIR}/pod-idle.target.wants/systemd-networkd.socket"
+        ln -sfn "${_nd_unit_dir}/systemd-networkd.service" "${UNIT_DIR}/pod-idle.target.wants/systemd-networkd.service"
+    fi
+
     cat <<EOF > "${UNIT_DIR}/pod-stdio@.service"
 [Unit]
 Description=FIFO stdio bridge to journald for Stage 2 %i
@@ -899,9 +1162,29 @@ case "$cmd" in
         fi
         mkdir -p "${root}/etc" "${root}/proc" "${root}/sys" "${root}/dev" "${root}/run" "${root}/tmp"
         chmod 1777 "${root}/tmp"
-        rm -f "${root}/etc/resolv.conf" "${root}/etc/hostname"
+        rm -f "${root}/etc/resolv.conf" "${root}/etc/hostname" "${root}/etc/hosts"
         cp /etc/resolv.conf "${root}/etc/resolv.conf"
         cp /etc/hostname "${root}/etc/hostname"
+        if [ -f /etc/hosts ]; then
+            cp /etc/hosts "${root}/etc/hosts"
+        fi
+        s2run="/run/stage2-run/${app}"
+        mkdir -p -m 0755 "$s2run"
+        if [ -d "${root}/run" ]; then
+            (
+                cd "${root}/run" && find . -mindepth 1 -type d | while IFS= read -r _rd; do
+                    _rd="${_rd#./}"
+                    mkdir -p "${s2run}/${_rd}"
+                    chmod --reference="${root}/run/${_rd}" "${s2run}/${_rd}" 2>/dev/null || true
+                    chown --reference="${root}/run/${_rd}" "${s2run}/${_rd}" 2>/dev/null || true
+                done
+            )
+        fi
+        if command -v systemd-tmpfiles >/dev/null 2>&1 && ls "${root}/usr/lib/tmpfiles.d/"*.conf >/dev/null 2>&1; then
+            mount --bind "$s2run" "${root}/run"
+            systemd-tmpfiles --root="${root}" --create 2>/dev/null || true
+            umount "${root}/run" || umount -l "${root}/run" || true
+        fi
         if [ -s "${meta}/bind-dirs" ]; then
             while IFS= read -r d || [ -n "$d" ]; do
                 [ -n "$d" ] && mkdir -p "${root}${d}"
@@ -928,6 +1211,11 @@ case "$cmd" in
             mkdir -p "${dev}/pts" "${dev}/shm"
             mount --bind /dev/pts "${dev}/pts"
             mount --bind /dev/shm "${dev}/shm"
+            if [ -c /dev/net/tun ]; then
+                mkdir -p "${dev}/net"
+                : > "${dev}/net/tun"
+                mount --bind /dev/net/tun "${dev}/net/tun"
+            fi
         fi
         ;;
     stop)
@@ -939,6 +1227,7 @@ case "$cmd" in
         if mountpoint -q "$root"; then
             umount -l "$root" || true
         fi
+        rm -rf "/run/stage2-run/${app}"
         ;;
     *)
         echo "Usage: $0 {start|stop} <app>" >&2
@@ -992,7 +1281,7 @@ quote_systemd_arg() {
         printf '""'
         return 0
     fi
-    q_pct="$(printf '%s' "$1" | sed 's/%/%%/g')"
+    q_pct="$(printf '%s' "$1" | sed 's/%/%%/g; s/\$/\$\$/g')"
     case "$q_pct" in
         *[[:space:]]*|*\"*|*\'*|*\\*|*\;*|*\$*|*\`*|*\|*)
             printf '"%s"' "$(printf '%s' "$q_pct" | sed 's/\\/\\\\/g; s/"/\\"/g')"
@@ -1116,6 +1405,8 @@ apply_stage2_app() {
     app_unit_ini="$3"
     app_svc_ini="$4"
     app_sec="${5:-}"
+    app_args="${6:-}"
+    app_publish="${7:-}"
     eff_sec="${app_sec:-${POD_SECURITY:-baseline}}"
 
     img_name="$(printf '%s' "$img_name" | tr -d ' \t\r')"
@@ -1126,6 +1417,31 @@ apply_stage2_app() {
         die "Stage 2 image ${img_name} not found in ${MACHINES_DIR}"
     fi
     img_dir="$(readlink -f "${MACHINES_DIR}/${img_name}")"
+
+    _img_arch="$(xget user.pod.arch "${img_dir}" 2>/dev/null || true)"
+    if [ -n "$_img_arch" ]; then
+        _host_arch="$(host_oci_arch)"
+        if [ "${_img_arch%%/*}" != "${_host_arch%%/*}" ]; then
+            printf 'Warning: image %s architecture (%s) differs from host architecture (%s)\n' \
+                "$img_name" "$_img_arch" "$_host_arch" >&2
+        fi
+    fi
+
+    _img_expose="$(xget user.pod.expose "${img_dir}" 2>/dev/null || true)"
+    if [ -n "$_img_expose" ]; then
+        _exp_old_ifs="$IFS"; set -f; IFS=','
+        for _ep in $_img_expose; do
+            [ -n "$_ep" ] || continue
+            case ",${POD_EXPOSED_PORTS:-}," in
+                *,"${_ep}",*) ;;
+                *) POD_EXPOSED_PORTS="${POD_EXPOSED_PORTS:+${POD_EXPOSED_PORTS},}${_ep}" ;;
+            esac
+        done
+        IFS="$_exp_old_ifs"; set +f
+    fi
+    if [ -n "$app_publish" ]; then
+        resolve_publish_list "$app_publish" "$_img_expose" "app '${app_id}'"
+    fi
 
     app_target="/opt/stage2/${app_id}/rootfs"
     if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
@@ -1143,9 +1459,32 @@ apply_stage2_app() {
         mount_overlay "${img_dir}" "${RUN_DIR}/app-upper/${app_id}" "${RUN_DIR}/app-work/${app_id}" "${app_merged}"
         mkdir -p "${app_merged}/etc" "${app_merged}/proc" "${app_merged}/sys" "${app_merged}/dev" "${app_merged}/run" "${app_merged}/tmp"
         chmod 1777 "${app_merged}/tmp"
-        rm -f "${app_merged}/etc/resolv.conf" "${app_merged}/etc/hostname"
+        rm -f "${app_merged}/etc/resolv.conf" "${app_merged}/etc/hostname" "${app_merged}/etc/hosts"
         cp "${STAGE1_ETC}/resolv.conf" "${app_merged}/etc/resolv.conf"
         cp "${STAGE1_ETC}/hostname" "${app_merged}/etc/hostname"
+        if [ -f "${STAGE1_ETC}/hosts" ]; then
+            cp "${STAGE1_ETC}/hosts" "${app_merged}/etc/hosts"
+        fi
+        _s2_run_host="${RUN_DIR}/stage2-run/${app_id}"
+        mkdir -p -m 0755 "$_s2_run_host"
+        if [ -d "${app_merged}/run" ]; then
+            (
+                cd "${app_merged}/run" && find . -mindepth 1 -type d | while IFS= read -r _rd; do
+                    _rd="${_rd#./}"
+                    mkdir -p "${_s2_run_host}/${_rd}"
+                    if [ "${POD_RUNTIME_STAGE_ONLY:-0}" != "1" ]; then
+                        chmod --reference="${app_merged}/run/${_rd}" "${_s2_run_host}/${_rd}" 2>/dev/null || true
+                        chown --reference="${app_merged}/run/${_rd}" "${_s2_run_host}/${_rd}" 2>/dev/null || true
+                    fi
+                done
+            )
+        fi
+        if [ "${POD_RUNTIME_STAGE_ONLY:-0}" != "1" ] && command -v systemd-tmpfiles >/dev/null 2>&1 && ls "${app_merged}/usr/lib/tmpfiles.d/"*.conf >/dev/null 2>&1; then
+            mount --bind "$_s2_run_host" "${app_merged}/run"
+            systemd-tmpfiles --root="${app_merged}" --create 2>/dev/null || true
+            umount "${app_merged}/run" || umount -l "${app_merged}/run" || true
+        fi
+        NSPAWN_APP_BINDS="${NSPAWN_APP_BINDS} --bind=${_s2_run_host}:/run/stage2-run/${app_id}"
     fi
 
     dropin_dir="${UNIT_DIR}/${app_id}.service.d"
@@ -1177,13 +1516,62 @@ apply_stage2_app() {
     if [ -n "$app_unit_ini" ]; then
         printf '[Unit]\n%s\n' "$app_unit_ini" | tr -d '\r' >> "${dropin_dir}/20-credential.conf"
     fi
-    if [ "$eff_sec" != "baseline" ] || [ -n "$app_svc_ini" ]; then
-        printf '[Service]\n' >> "${dropin_dir}/20-credential.conf"
-        if [ "$eff_sec" != "baseline" ]; then
-            emit_stage2_security_directives "$eff_sec" "$app_has_caps" "$app_has_readonly" "${USER_NS_ACTIVE:-0}" "${dropin_dir}/20-credential.conf"
+    printf '[Service]\n' >> "${dropin_dir}/20-credential.conf"
+    emit_stage2_security_directives "$eff_sec" "$app_has_caps" "$app_has_readonly" "${USER_NS_ACTIVE:-0}" "${dropin_dir}/20-credential.conf"
+    if [ -n "$app_args" ]; then
+        _ep="$(xget user.pod.entrypoint "${img_dir}" 2>/dev/null || true)"
+        printf 'ExecStart=\nExecStart=%s\n' "${_ep:+${_ep} }${app_args}" >> "${dropin_dir}/20-credential.conf"
+    fi
+    if [ -n "$app_svc_ini" ]; then
+        printf '%s\n' "$app_svc_ini" | tr -d '\r' >> "${dropin_dir}/20-credential.conf"
+    fi
+    if [ "$app_has_readonly" -eq 1 ] || [ "$eff_sec" = "strict" ]; then
+        _img_vols="$(xget user.pod.volumes "${img_dir}" 2>/dev/null || true)"
+        if [ -n "$_img_vols" ]; then
+            _bound_targets=" "
+            for _vcfg in "${dropin_dir}/10-image.conf" "${dropin_dir}/20-credential.conf"; do
+                [ -f "$_vcfg" ] || continue
+                while IFS= read -r _vline || [ -n "$_vline" ]; do
+                    case "$_vline" in
+                        BindPaths=*|BindReadOnlyPaths=*)
+                            _vb_old_ifs="$IFS"; set -f; IFS=' '
+                            for _vb_ent in ${_vline#*=}; do
+                                _vb_raw="${_vb_ent#-}"
+                                case "$_vb_raw" in
+                                    *:*)
+                                        _vb_rest="${_vb_raw#*:}"
+                                        _vb_dst="${_vb_rest%%:*}"
+                                        ;;
+                                    *)
+                                        _vb_dst="$_vb_raw"
+                                        ;;
+                                esac
+                                [ -n "$_vb_dst" ] && _bound_targets="${_bound_targets}${_vb_dst} "
+                            done
+                            IFS="$_vb_old_ifs"; set +f
+                            ;;
+                    esac
+                done < "$_vcfg"
+            done
+            _vol_old_ifs="$IFS"; set -f; IFS=','
+            for _vp in $_img_vols; do
+                [ -n "$_vp" ] || continue
+                case "$_bound_targets" in
+                    *" ${_vp} "*) continue ;;
+                esac
+                if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+                    printf '%s\n' "$_vp" >> "${STAGE2_META_DIR}/${app_id}/bind-dirs"
+                else
+                    mkdir -p "${app_merged}${_vp}"
+                fi
+                printf 'ReadWritePaths=-%s\n' "$_vp" >> "${dropin_dir}/20-credential.conf"
+            done
+            IFS="$_vol_old_ifs"; set +f
         fi
-        if [ -n "$app_svc_ini" ]; then
-            printf '%s\n' "$app_svc_ini" | tr -d '\r' >> "${dropin_dir}/20-credential.conf"
+    fi
+    if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+        if grep -Eq '^OOMScoreAdjust=-' "${dropin_dir}/10-image.conf" "${dropin_dir}/20-credential.conf" 2>/dev/null; then
+            printf 'Warning: negative OOMScoreAdjust= for app %s is unsupported under UserNS and may fail\n' "$app_id" >&2
         fi
     fi
     _mesh_bgp_app="${POD_MESH_BGP_APP:-bgpd}"
@@ -1245,6 +1633,16 @@ apply_stage2_app() {
         die "No effective ExecStart= for app '${app_id}' (${img_name})"
     fi
 
+    s2_post_line=""
+    if [ -z "${SPEC_HOSTNAME:-}" ]; then
+        s2_post_line="Wants=pod-stage2-post@${app_id}.service${nl}"
+    fi
+    s2_netd_after=""
+    s2_resolv_bind=""
+    if [ "${STAGE1_NETWORKD_ACTIVE:-0}" -eq 1 ]; then
+        s2_netd_after=" systemd-networkd.service"
+        s2_resolv_bind=" -/etc/resolv.conf:/etc/resolv.conf"
+    fi
     if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
         s2_req="Requires=pod-rootfs@${app_id}.service"
         s2_after="After=pod-rootfs@${app_id}.service"
@@ -1255,10 +1653,9 @@ apply_stage2_app() {
         cat <<EOF > "${UNIT_DIR}/${app_id}.service"
 [Unit]
 Description=Pod Stage 2 Application ${app_id} (${img_name})
-Wants=pod-stage2-post@${app_id}.service
-${s2_req}
+${s2_post_line}${s2_req}
 DefaultDependencies=no
-After=systemd-journald.socket systemd-journald-dev-log.socket dbus.socket
+After=systemd-journald.socket systemd-journald-dev-log.socket dbus.socket${s2_netd_after}
 ${s2_after}
 Before=pod-idle.target shutdown.target
 Conflicts=shutdown.target
@@ -1270,8 +1667,8 @@ Restart=always
 RestartSec=2s
 TimeoutStartSec=30s
 MountAPIVFS=no
-BindPaths=/proc:/proc /run/stage2-dev/${app_id}:/dev
-BindReadOnlyPaths=/sys:/sys
+BindPaths=/proc:/proc /run/stage2-dev/${app_id}:/dev /run/stage2-run/${app_id}:/run
+BindReadOnlyPaths=/sys:/sys${s2_resolv_bind}
 ProtectHostname=yes
 LogExtraFields=POD_UNIT=${MACHINE_NAME}
 RootDirectory=${app_target}
@@ -1281,9 +1678,8 @@ EOF
         cat <<EOF > "${UNIT_DIR}/${app_id}.service"
 [Unit]
 Description=Pod Stage 2 Application ${app_id} (${img_name})
-Wants=pod-stage2-post@${app_id}.service
-DefaultDependencies=no
-After=systemd-journald.socket systemd-journald-dev-log.socket dbus.socket
+${s2_post_line}DefaultDependencies=no
+After=systemd-journald.socket systemd-journald-dev-log.socket dbus.socket${s2_netd_after}
 Before=pod-idle.target shutdown.target
 Conflicts=shutdown.target
 
@@ -1294,6 +1690,8 @@ Restart=always
 RestartSec=2s
 TimeoutStartSec=30s
 MountAPIVFS=yes
+BindPaths=/proc:/proc /dev/shm:/dev/shm -/dev/net/tun:/dev/net/tun /run/stage2-run/${app_id}:/run
+BindReadOnlyPaths=/sys:/sys${s2_resolv_bind}
 ProtectHostname=yes
 LogExtraFields=POD_UNIT=${MACHINE_NAME}
 RootDirectory=${app_target}
@@ -1344,6 +1742,9 @@ spec_reset() {
     SPEC_HOST_BINDS=""
     SPEC_USER_NS=""
     SPEC_POD_SECURITY=""
+    SPEC_POD_PUBLISH=""
+    RESOLVED_PUBLISH_LIST=""
+    POD_EXPOSED_PORTS=""
     cur_app=""
     cur_img=""
     unit_ini=""
@@ -1351,6 +1752,8 @@ spec_reset() {
     cur_binds=""
     cur_ro_binds=""
     cur_security=""
+    cur_args=""
+    cur_publish=""
     cur_has_exec=0
     in_cmd=0
     exec_cmd=""
@@ -1408,15 +1811,21 @@ flush_app() {
         svc_ini="${svc_ini}${svc_ini:+${nl}}BindReadOnlyPaths=${cur_ro_binds}"
     fi
 
+    if [ "$cur_has_exec" -eq 1 ] && [ -n "$cur_args" ]; then
+        die "pod-runtime: cannot combine Exec=/--exec=/-- with Args=/--args= for app '${cur_app}'"
+    fi
+
     f_app="$cur_app"
     f_img="$cur_img"
     f_unit="$unit_ini"
     f_svc="$svc_ini"
     f_sec="$cur_security"
-    cur_app="" cur_img="" unit_ini="" svc_ini="" cur_binds="" cur_ro_binds="" cur_security="" cur_has_exec=0
+    f_args="$cur_args"
+    f_publish="$cur_publish"
+    cur_app="" cur_img="" unit_ini="" svc_ini="" cur_binds="" cur_ro_binds="" cur_security="" cur_args="" cur_publish="" cur_has_exec=0
 
     if [ "$SPEC_MODE" = "stage2" ]; then
-        apply_stage2_app "$f_app" "$f_img" "$f_unit" "$f_svc" "$f_sec"
+        apply_stage2_app "$f_app" "$f_img" "$f_unit" "$f_svc" "$f_sec" "$f_args" "$f_publish"
     fi
 }
 
@@ -1460,7 +1869,27 @@ spec_step() {
             if [ -z "$n_id" ] || [ "$n_id" = "$n_val" ] || [ -z "$n_spec" ]; then
                 die "pod-runtime: --net requires <id>:<k=v,...>, 'private', or 'host'"
             fi
+            _n_kind="vlan"
+            old_ifs="$IFS"; set -f; IFS=','
+            for _npair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
+                case "$_npair" in
+                    kind=*) _n_kind="${_npair#kind=}" ;;
+                esac
+            done
+            IFS="$old_ifs"; set +f
+            if [ "$_n_kind" != "vlan" ]; then
+                die "pod-runtime: unsupported network interface kind '${_n_kind}' (only 'vlan' is supported)"
+            fi
             SPEC_NET_IFS="${SPEC_NET_IFS}${SPEC_NET_IFS:+${nl}}${n_id}:${n_spec}"
+            ;;
+        --publish=*)
+            priv_net=1
+            _pub_norm="$(parse_publish_spec "${tok#--publish=}")"
+            if [ -z "$cur_img" ]; then
+                SPEC_POD_PUBLISH="${SPEC_POD_PUBLISH}${SPEC_POD_PUBLISH:+${nl}}${_pub_norm}"
+            else
+                cur_publish="${cur_publish}${cur_publish:+${nl}}${_pub_norm}"
+            fi
             ;;
         --dns=*)
             SPEC_DNS="${tok#*=}"
@@ -1644,7 +2073,34 @@ spec_step() {
             append_directive "Unit.FailureAction=exit"
             append_directive "Unit.FailureActionExitStatus=1"
             ;;
-        --exec=*)        append_directive "ExecStart=${tok#*=}" ;;
+        --exec=*)
+            _exec_esc="$(printf '%s' "${tok#*=}" | sed 's/%/%%/g')"
+            append_directive "ExecStart=${_exec_esc}"
+            ;;
+        --args=*)
+            require_open_app "$tok"
+            _args_esc="$(printf '%s' "${tok#--args=}" | sed 's/%/%%/g; s/\$/\$\$/g')"
+            cur_args="${cur_args:+${cur_args} }${_args_esc}"
+            ;;
+        --limit-nofile=*)
+            require_open_app "$tok"
+            _lnf="${tok#--limit-nofile=}"
+            if ! printf '%s' "$_lnf" | grep -Eq '^(infinity|[0-9]+(:([0-9]+|infinity))?)$'; then
+                die "pod-runtime: invalid --limit-nofile value '${_lnf}'"
+            fi
+            append_directive "LimitNOFILE=${_lnf}"
+            ;;
+        --oom-score-adjust=*)
+            require_open_app "$tok"
+            _osa="${tok#--oom-score-adjust=}"
+            if ! printf '%s' "$_osa" | grep -Eq '^-?[0-9]+$'; then
+                die "pod-runtime: invalid --oom-score-adjust value '${_osa}' (expected -1000..1000)"
+            fi
+            if [ "${#_osa}" -gt 5 ] || [ "$_osa" -lt -1000 ] || [ "$_osa" -gt 1000 ]; then
+                die "pod-runtime: --oom-score-adjust '${_osa}' out of range (-1000..1000)"
+            fi
+            append_directive "OOMScoreAdjust=${_osa}"
+            ;;
         --app-caps=*)
             ac_raw="${tok#*=}"
             if [ -z "$ac_raw" ] || [ "$ac_raw" = "none" ]; then
@@ -1987,6 +2443,9 @@ normalise_pod_spec_stream() {
         app_map["Group"]            = "--group="
         app_map["WorkingDirectory"] = "--working-dir="
         app_map["Exec"]             = "--exec="
+        app_map["Args"]             = "--args="
+        app_map["LimitNOFILE"]      = "--limit-nofile="
+        app_map["OOMScoreAdjust"]   = "--oom-score-adjust="
         app_map["Env"]              = "--env="
         app_map["Directive"]        = "--directive="
 
@@ -2067,6 +2526,16 @@ normalise_pod_spec_stream() {
                 print "---"
             }
             print "--security=" val
+            return
+        }
+        if (key == "Publish") {
+            if (val == "") {
+                fail("empty value for [X-Pod] key \047Publish\047 in " file ":" lno)
+            }
+            if (!in_app && any_app_seen) {
+                print "---"
+            }
+            print "--publish=" val
             return
         }
         if (key == "AppCaps") {
@@ -2281,6 +2750,15 @@ execute_from_pod_spec() {
     emit_stage1_supervisor
 
     printf '%s\n' "${POD_HOSTNAME}" > "${STAGE1_ETC}/hostname"
+    cat <<EOF > "${STAGE1_ETC}/hosts"
+127.0.0.1 localhost
+::1 localhost ip6-localhost ip6-loopback
+fe00::0 ip6-localnet
+ff00::0 ip6-mcastprefix
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters
+127.0.1.1 ${POD_HOSTNAME}
+EOF
     printf '%s\n' "${POD_MACHINE_ID}" > "${STAGE1_ETC}/machine-id"
 
     rm -f "${STAGE1_ETC}/resolv.conf"
@@ -2432,6 +2910,10 @@ EOF
     ensure_stage1_shell_alias "stage1" "/bin/bash"
 
     parse_spec_stream "${spec_stream}" stage2
+
+    if [ -n "${SPEC_POD_PUBLISH:-}" ]; then
+        resolve_publish_list "${SPEC_POD_PUBLISH}" "${POD_EXPOSED_PORTS:-}" "pod-level"
+    fi
 
     if [ -n "$OS_APPS" ]; then
         os_pretty="Debian GNU/Linux" os_name="Debian GNU/Linux"
@@ -2600,11 +3082,22 @@ EOF
                 "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}" \
                 > "${RUN_DIR}/nspawn.argv"
         fi
+        if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
+            printf '%s\n' "${RESOLVED_PUBLISH_LIST}" > "${RUN_DIR}/stage-publish.log"
+        fi
         return 0
     fi
 
+    if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
+        if [ "${HOST_NET_ACTIVE:-0}" -eq 1 ]; then
+            die "pod-runtime: Publish= requires PrivateNetwork=yes on the pod service unit"
+        fi
+        [ -x /usr/bin/systemd-socket-activate ] || die "pod-runtime: Publish= requires /usr/bin/systemd-socket-activate"
+        [ -x /lib/systemd/systemd-socket-proxyd ] || die "pod-runtime: Publish= requires /lib/systemd/systemd-socket-proxyd"
+    fi
+
     if [ "$USER_NS_ACTIVE" -eq 1 ]; then
-        if [ "${USER_NS_PRIV_NET:-0}" -eq 1 ] && [ -n "${USER_NS_MOVE_IFS:-}" ]; then
+        if [ "${USER_NS_PRIV_NET:-0}" -eq 1 ] && { [ -n "${USER_NS_MOVE_IFS:-}" ] || [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; }; then
             _nspawn_pid=$$
             _outer_net="$(readlink /proc/$$/ns/net)"
             (
@@ -2630,9 +3123,14 @@ EOF
                         [ -n "$_target_pid" ] && break
                     done
                     if [ -n "$_target_pid" ]; then
-                        for _if in $USER_NS_MOVE_IFS; do
-                            ip link set dev "$_if" netns "$_target_pid"
-                        done
+                        if [ -n "${USER_NS_MOVE_IFS:-}" ]; then
+                            for _if in $USER_NS_MOVE_IFS; do
+                                ip link set dev "$_if" netns "$_target_pid"
+                            done
+                        fi
+                        if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
+                            spawn_publish_proxies "$_target_pid"
+                        fi
                         exit 0
                     fi
                     _t=$((_t + 1))
@@ -2666,6 +3164,11 @@ EOF
             $NSPAWN_APP_BINDS \
             $NSPAWN_HOST_BINDS \
             "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}"
+    fi
+
+    if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
+        [ "${HOST_NET_ACTIVE:-0}" -eq 0 ] || die "pod-runtime: Publish= requires PrivateNetwork=yes on the pod service unit"
+        spawn_publish_proxies "$$"
     fi
 
     # shellcheck disable=SC2086
@@ -2746,14 +3249,24 @@ cmd_seal() {
     validate_token "$IMG_NAME" "image name"
 
     UNIT_FILE="" ENV_FILE="" EXEC_CMD="" VERSION_TAG="" ORIGIN_URL=""
+    EXPOSE_ATTR="" VOLUMES_ATTR="" HEALTHCHECK_ATTR="" ENTRYPOINT_ATTR=""
+    ARCH_ATTR="" DIGEST_ATTR="" LABEL_VER_ATTR="" LABEL_REV_ATTR=""
     for arg in "$@"; do
         case "$arg" in
-            --unit-file=*) UNIT_FILE="${arg#*=}" ;;
-            --env-file=*)  ENV_FILE="${arg#*=}" ;;
-            --exec=*)      EXEC_CMD="${arg#*=}" ;;
-            --version=*)   VERSION_TAG="${arg#*=}" ;;
-            --origin=*)    ORIGIN_URL="${arg#*=}" ;;
-            -*)            die "Unknown option: ${arg}" ;;
+            --unit-file=*)      UNIT_FILE="${arg#*=}" ;;
+            --env-file=*)       ENV_FILE="${arg#*=}" ;;
+            --exec=*)           EXEC_CMD="${arg#*=}" ;;
+            --version=*)        VERSION_TAG="${arg#*=}" ;;
+            --origin=*)         ORIGIN_URL="${arg#*=}" ;;
+            --expose=*)         EXPOSE_ATTR="${arg#*=}" ;;
+            --volumes=*)        VOLUMES_ATTR="${arg#*=}" ;;
+            --healthcheck=*)    HEALTHCHECK_ATTR="${arg#*=}" ;;
+            --entrypoint=*)     ENTRYPOINT_ATTR="${arg#*=}" ;;
+            --arch=*)           ARCH_ATTR="${arg#*=}" ;;
+            --digest=*)         DIGEST_ATTR="${arg#*=}" ;;
+            --label-version=*)  LABEL_VER_ATTR="${arg#*=}" ;;
+            --label-revision=*) LABEL_REV_ATTR="${arg#*=}" ;;
+            -*)                 die "Unknown option: ${arg}" ;;
             *)
                 if [ -z "$VERSION_TAG" ]; then
                     VERSION_TAG="$arg"
@@ -2763,6 +3276,34 @@ cmd_seal() {
                 ;;
         esac
     done
+
+    if [ -z "$ORIGIN_URL" ] && xhas user.xdg.origin.url "${STAGE_ROOT}"; then
+        ORIGIN_URL="$(xget user.xdg.origin.url "${STAGE_ROOT}")"
+    fi
+    if [ -z "$EXPOSE_ATTR" ] && xhas user.pod.expose "${STAGE_ROOT}"; then
+        EXPOSE_ATTR="$(xget user.pod.expose "${STAGE_ROOT}")"
+    fi
+    if [ -z "$VOLUMES_ATTR" ] && xhas user.pod.volumes "${STAGE_ROOT}"; then
+        VOLUMES_ATTR="$(xget user.pod.volumes "${STAGE_ROOT}")"
+    fi
+    if [ -z "$HEALTHCHECK_ATTR" ] && xhas user.pod.healthcheck "${STAGE_ROOT}"; then
+        HEALTHCHECK_ATTR="$(xget user.pod.healthcheck "${STAGE_ROOT}")"
+    fi
+    if [ -z "$ENTRYPOINT_ATTR" ] && xhas user.pod.entrypoint "${STAGE_ROOT}"; then
+        ENTRYPOINT_ATTR="$(xget user.pod.entrypoint "${STAGE_ROOT}")"
+    fi
+    if [ -z "$ARCH_ATTR" ] && xhas user.pod.arch "${STAGE_ROOT}"; then
+        ARCH_ATTR="$(xget user.pod.arch "${STAGE_ROOT}")"
+    fi
+    if [ -z "$DIGEST_ATTR" ] && xhas user.pod.digest "${STAGE_ROOT}"; then
+        DIGEST_ATTR="$(xget user.pod.digest "${STAGE_ROOT}")"
+    fi
+    if [ -z "$LABEL_VER_ATTR" ] && xhas user.pod.label.version "${STAGE_ROOT}"; then
+        LABEL_VER_ATTR="$(xget user.pod.label.version "${STAGE_ROOT}")"
+    fi
+    if [ -z "$LABEL_REV_ATTR" ] && xhas user.pod.label.revision "${STAGE_ROOT}"; then
+        LABEL_REV_ATTR="$(xget user.pod.label.revision "${STAGE_ROOT}")"
+    fi
 
     require_cmds setfattr getfattr base64 chattr
     [ -n "$VERSION_TAG" ] || VERSION_TAG="$(date -u +%Y%m%d%H%M%S)"
@@ -2808,6 +3349,14 @@ cmd_seal() {
                 if [ -s "$TMP_UNIT" ]; then tb=$((tb + 45 + $(wc -c < "$TMP_UNIT"))); fi
                 if [ -s "$TMP_ENV" ]; then tb=$((tb + 44 + $(wc -c < "$TMP_ENV"))); fi
                 if [ -n "$ORIGIN_URL" ]; then tb=$((tb + 51 + $(printf '%s' "${ORIGIN_URL}" | wc -c))); fi
+                if [ -n "$EXPOSE_ATTR" ]; then tb=$((tb + 47 + $(printf '%s' "${EXPOSE_ATTR}" | wc -c))); fi
+                if [ -n "$VOLUMES_ATTR" ]; then tb=$((tb + 48 + $(printf '%s' "${VOLUMES_ATTR}" | wc -c))); fi
+                if [ -n "$HEALTHCHECK_ATTR" ]; then tb=$((tb + 52 + $(printf '%s' "${HEALTHCHECK_ATTR}" | wc -c))); fi
+                if [ -n "$ENTRYPOINT_ATTR" ]; then tb=$((tb + 51 + $(printf '%s' "${ENTRYPOINT_ATTR}" | wc -c))); fi
+                if [ -n "$ARCH_ATTR" ]; then tb=$((tb + 45 + $(printf '%s' "${ARCH_ATTR}" | wc -c))); fi
+                if [ -n "$DIGEST_ATTR" ]; then tb=$((tb + 47 + $(printf '%s' "${DIGEST_ATTR}" | wc -c))); fi
+                if [ -n "$LABEL_VER_ATTR" ]; then tb=$((tb + 54 + $(printf '%s' "${LABEL_VER_ATTR}" | wc -c))); fi
+                if [ -n "$LABEL_REV_ATTR" ]; then tb=$((tb + 55 + $(printf '%s' "${LABEL_REV_ATTR}" | wc -c))); fi
                 if [ "$tb" -gt 3800 ]; then
                     die "Extended attribute metadata (~${tb} bytes) exceeds safe 4 KiB ext4 xattr block budget on ${STORE_BASE}; move bulky EnvironmentFile data to a host bind mount or enable ea_inode"
                 fi
@@ -2853,6 +3402,14 @@ cmd_seal() {
     if [ -s "$TMP_UNIT" ]; then xset_file user.pod.unit "$TMP_UNIT" "${STORE_DIR}"; fi
     if [ -s "$TMP_ENV" ]; then xset_file user.pod.env "$TMP_ENV" "${STORE_DIR}"; fi
     if [ -n "$ORIGIN_URL" ]; then xset user.xdg.origin.url "${ORIGIN_URL}" "${STORE_DIR}"; fi
+    if [ -n "$EXPOSE_ATTR" ]; then xset user.pod.expose "${EXPOSE_ATTR}" "${STORE_DIR}"; fi
+    if [ -n "$VOLUMES_ATTR" ]; then xset user.pod.volumes "${VOLUMES_ATTR}" "${STORE_DIR}"; fi
+    if [ -n "$HEALTHCHECK_ATTR" ]; then xset user.pod.healthcheck "${HEALTHCHECK_ATTR}" "${STORE_DIR}"; fi
+    if [ -n "$ENTRYPOINT_ATTR" ]; then xset user.pod.entrypoint "${ENTRYPOINT_ATTR}" "${STORE_DIR}"; fi
+    if [ -n "$ARCH_ATTR" ]; then xset user.pod.arch "${ARCH_ATTR}" "${STORE_DIR}"; fi
+    if [ -n "$DIGEST_ATTR" ]; then xset user.pod.digest "${DIGEST_ATTR}" "${STORE_DIR}"; fi
+    if [ -n "$LABEL_VER_ATTR" ]; then xset user.pod.label.version "${LABEL_VER_ATTR}" "${STORE_DIR}"; fi
+    if [ -n "$LABEL_REV_ATTR" ]; then xset user.pod.label.revision "${LABEL_REV_ATTR}" "${STORE_DIR}"; fi
 
     chattr +i "${STORE_DIR}"
     flip_symlink
@@ -2928,16 +3485,98 @@ cmd_import() {
             ;;
     esac
 
-    STOP_SIG="$(skopeo inspect --config "oci:${IMP_TMP}/oci:import" | jq -r '.config.StopSignal // empty')"
-    case "$STOP_SIG" in
-        *[!0-9]*)
-            STOP_SIG="$(printf '%s' "$STOP_SIG" | tr '[:lower:]' '[:upper:]')"
-            STOP_SIG="SIG${STOP_SIG#SIG}"
-            ;;
-    esac
+    IMP_CFG="${IMP_TMP}/oci-config.json"
+    IMP_RAW="${IMP_TMP}/oci-manifest.json"
+    skopeo inspect --config "oci:${IMP_TMP}/oci:import" > "${IMP_CFG}"
+    skopeo inspect --raw "oci:${IMP_TMP}/oci:import" > "${IMP_RAW}"
+
+    STOP_SIG="$(jq -r '.config.StopSignal // empty' "${IMP_CFG}")"
+    if [ -n "$STOP_SIG" ]; then
+        case "$STOP_SIG" in
+            *[!0-9]*)
+                STOP_SIG="$(printf '%s' "$STOP_SIG" | tr '[:lower:]' '[:upper:]')"
+                STOP_SIG="SIG${STOP_SIG#SIG}"
+                ;;
+        esac
+    fi
+
+    EXPOSED_PORTS="$(jq -r '
+        (.config.ExposedPorts // {} | keys)
+        | map(select((endswith("/udp") | not) and test("^[0-9]+(/tcp)?$")))
+        | map(sub("/tcp$"; ""))
+        | unique
+        | sort_by(tonumber)
+        | join(",")
+    ' "${IMP_CFG}")"
+
+    DECLARED_VOLUMES="$(jq -r '
+        (.config.Volumes // {} | keys)
+        | map(sub("/+$"; ""))
+        | map(select(startswith("/") and (. != "") and (. as $p | ["", "/", "/etc", "/proc", "/sys", "/dev", "/run", "/tmp"] | index($p) | not)))
+        | unique
+        | join(",")
+    ' "${IMP_CFG}")"
+
+    HEALTHCHECK_JSON="$(jq -c '
+        .config.Healthcheck // empty
+        | select((.Test // []) | length > 0)
+        | select(.Test != ["NONE"])
+    ' "${IMP_CFG}")"
+
+    EP0="$(jq -r '.config.Entrypoint[0] // empty' "${IMP_CFG}")"
+    ENTRYPOINT_STR=""
+    if [ -n "$EP0" ]; then
+        RESOLVED_EP0=""
+        case "$EP0" in
+            /*) RESOLVED_EP0="$EP0" ;;
+            *)
+                old_ifs="$IFS"; set -f; IFS=':'
+                for pdir in $IMG_PATH; do
+                    cand="${ROOTFS}${pdir}/${EP0}"
+                    if [ -n "$pdir" ] && { [ -L "$cand" ] || { [ -x "$cand" ] && [ ! -d "$cand" ]; }; }; then
+                        RESOLVED_EP0="${pdir}/${EP0}"
+                        break
+                    fi
+                done
+                IFS="$old_ifs"; set +f
+                [ -n "$RESOLVED_EP0" ] || RESOLVED_EP0="$EP0"
+                ;;
+        esac
+        ENTRYPOINT_STR="$(jq -r --arg ep0 "$RESOLVED_EP0" '
+            def q: gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("%"; "%%") | gsub("\\$"; "$$") | "\"\(.)\"";
+            ([$ep0] + (.config.Entrypoint[1:] // [])) | map(q) | join(" ")
+        ' "${IMP_CFG}")"
+    fi
+
+    IMG_ARCH="$(jq -r '
+        (.architecture // empty) as $a
+        | (.variant // empty) as $v
+        | if $a == "" then "" elif $v != "" then "\($a)/\($v)" else $a end
+    ' "${IMP_CFG}")"
+    MANIFEST_DIGEST="sha256:$(sha256sum "${IMP_RAW}" | awk '{print $1}')"
+    LABEL_VER="$(jq -r --slurpfile raw "${IMP_RAW}" '
+        (.config.Labels["org.opencontainers.image.version"] // $raw[0].annotations["org.opencontainers.image.version"] // empty)
+        | tostring | .[0:128]
+    ' "${IMP_CFG}")"
+    LABEL_REV="$(jq -r --slurpfile raw "${IMP_RAW}" '
+        (.config.Labels["org.opencontainers.image.revision"] // $raw[0].annotations["org.opencontainers.image.revision"] // empty)
+        | tostring | .[0:128]
+    ' "${IMP_CFG}")"
 
     jq -r --arg bin "$RESOLVED_ARGV0" --arg sig "$STOP_SIG" '
         def q: gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("%"; "%%") | gsub("\\$"; "$$") | "\"\(.)\"";
+        def rlim_val: if . < 0 then "infinity" else tostring end;
+        {
+            "RLIMIT_NOFILE":  "LimitNOFILE",
+            "RLIMIT_NPROC":   "LimitNPROC",
+            "RLIMIT_MEMLOCK": "LimitMEMLOCK",
+            "RLIMIT_CORE":    "LimitCORE",
+            "RLIMIT_STACK":   "LimitSTACK",
+            "RLIMIT_AS":      "LimitAS",
+            "RLIMIT_FSIZE":   "LimitFSIZE",
+            "RLIMIT_DATA":    "LimitDATA",
+            "RLIMIT_CPU":     "LimitCPU"
+        } as $rmap |
         .process.user.uid as $uid |
         .process.user.gid as $gid |
         ((.process.user.additionalGids // []) | map(select(. != $gid)) | unique | map(tostring) | join(" ")) as $sup |
@@ -2954,17 +3593,36 @@ cmd_import() {
             (if ($gid // 0) != 0 then "Group=\($gid)" else empty end),
             (if $sup != "" then "SupplementaryGroups=\($sup)" else empty end),
             (if $sig != "" then "KillSignal=\($sig)" else empty end),
+            ((.process.rlimits // [])[] | select($rmap[.type] != null) | select((.type == "RLIMIT_NOFILE" and .soft == 1024 and .hard == 1024) | not) | "\($rmap[.type])=\(.soft | rlim_val):\(.hard | rlim_val)"),
+            (if (.process.oomScoreAdj // 0) != 0 then "OOMScoreAdjust=\(.process.oomScoreAdj)" else empty end),
             "ExecStart=\(([ $bin ] + (.process.args[1:] // [])) | map(q) | join(" "))"
         ] | join("\n")
     ' "${BUNDLE_CFG}" > "${IMP_TMP}/unit"
 
-    DIGEST="${VERSION_OVERRIDE:-$(skopeo inspect --raw "oci:${IMP_TMP}/oci:import" | jq -r '.config.digest // empty | sub("^sha256:"; "") | .[0:16]')}"
+    CFG_DIGEST16="$(jq -r '.config.digest // empty | sub("^sha256:"; "") | .[0:16]' "${IMP_RAW}")"
+    SANITISED_LABEL_VER=""
+    if [ -n "$LABEL_VER" ]; then
+        SANITISED_LABEL_VER="$(printf '%s' "$LABEL_VER" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^\.*//; s/\.\.*/./g; s/-*$//')"
+        case "$SANITISED_LABEL_VER" in
+            ""|.*|*/*|*..*|*[[:space:]]*) SANITISED_LABEL_VER="" ;;
+        esac
+    fi
+    DIGEST="${VERSION_OVERRIDE:-${SANITISED_LABEL_VER:-${CFG_DIGEST16}}}"
     (
-        cmd_seal "${ROOTFS}" "${IMG_NAME}" \
+        set -- "${ROOTFS}" "${IMG_NAME}" \
             --unit-file="${IMP_TMP}/unit" \
             --env-file="${IMP_TMP}/env" \
-            --version="${DIGEST}" \
             --origin="${SRC_REF}"
+        [ -n "$DIGEST" ] && set -- "$@" "--version=${DIGEST}"
+        [ -n "$EXPOSED_PORTS" ] && set -- "$@" "--expose=${EXPOSED_PORTS}"
+        [ -n "$DECLARED_VOLUMES" ] && set -- "$@" "--volumes=${DECLARED_VOLUMES}"
+        [ -n "$HEALTHCHECK_JSON" ] && set -- "$@" "--healthcheck=${HEALTHCHECK_JSON}"
+        [ -n "$ENTRYPOINT_STR" ] && set -- "$@" "--entrypoint=${ENTRYPOINT_STR}"
+        [ -n "$IMG_ARCH" ] && set -- "$@" "--arch=${IMG_ARCH}"
+        [ -n "$MANIFEST_DIGEST" ] && set -- "$@" "--digest=${MANIFEST_DIGEST}"
+        [ -n "$LABEL_VER" ] && set -- "$@" "--label-version=${LABEL_VER}"
+        [ -n "$LABEL_REV" ] && set -- "$@" "--label-revision=${LABEL_REV}"
+        cmd_seal "$@"
     )
 }
 

@@ -35,7 +35,7 @@ UNIT_DIRS = [
     Path("/run/systemd/system"),
     Path("/usr/local/lib/systemd/system"),
 ]
-MACHINES_DIR = Path("/var/lib/machines")
+MACHINES_DIR = Path(os.environ.get("POD_MACHINES_DIR", "/var/lib/machines"))
 RUN_PODS_DIR = Path("/run/pods")
 
 AS_TRANS: Final[int] = 23456
@@ -130,6 +130,9 @@ class PodSpec:
     health_interval_ms: int = 0
     health_startup_grace_ms: int = 0
     health_fail_threshold: int = 0
+    health_oci_app: str = ""
+    health_oci_test: tuple[str, ...] = ()
+    health_timeout_sec: float = 0.0
 
     @property
     def dst(self) -> str:
@@ -976,6 +979,151 @@ def _parse_env_tokens(rhs: str) -> list[str]:
         return [rhs]
 
 
+def _parse_xpod_apps_from_files(files_to_parse: list[Path]) -> list[tuple[str, str]]:
+    apps: list[tuple[str, str]] = []
+    for cfg_file in files_to_parse:
+        if not cfg_file.is_file():
+            continue
+        in_xpod = False
+        cont = False
+        buf = ""
+
+        def _handle_kv(raw_line: str) -> None:
+            if "=" not in raw_line:
+                return
+            raw_k, raw_v = raw_line.split("=", 1)
+            key = raw_k.strip(" \t")
+            val = raw_v.strip()
+            if key == "App" and val:
+                if "=" in val:
+                    app_part, img_part = val.split("=", 1)
+                    app_name = app_part.strip()
+                    img_name = img_part.strip()
+                else:
+                    img_name = val
+                    app_name = re.sub(r"[-_].*$", "", img_name) or "app"
+                if img_name:
+                    apps.append((app_name or "app", img_name))
+            elif key == "Name" and val and apps:
+                _, img_name = apps[-1]
+                apps[-1] = (val, img_name)
+
+        for raw in cfg_file.read_text(encoding="utf-8").splitlines():
+            line = raw.rstrip("\r")
+            if cont:
+                stripped = line.lstrip(" \t")
+                if stripped.startswith("#") or stripped.startswith(";"):
+                    continue
+                if not stripped:
+                    _handle_kv(buf)
+                    cont = False
+                    buf = ""
+                    continue
+                if stripped.endswith("\\"):
+                    cont_part = stripped[:-1].rstrip(" \t")
+                    buf = f"{buf} {cont_part}"
+                    continue
+                buf = f"{buf} {stripped}"
+                _handle_kv(buf)
+                cont = False
+                buf = ""
+                continue
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_xpod = stripped == "[X-Pod]"
+                continue
+            if not in_xpod:
+                continue
+            if line.endswith("\\"):
+                buf = line[:-1].rstrip(" \t")
+                cont = True
+                continue
+            _handle_kv(stripped)
+        if cont:
+            _handle_kv(buf)
+    return apps
+
+
+def _read_stage2_healthcheck(
+    unit_prefix: str,
+    app_images: list[tuple[str, str]],
+) -> tuple[str, tuple[str, ...], int, int, int, float] | None:
+    candidates: list[tuple[str, str]] = list(app_images)
+    if not candidates:
+        seen: set[tuple[str, str]] = set()
+        for base in (
+            RUN_PODS_DIR / unit_prefix / "stage2-meta",
+            RUN_PODS_DIR / unit_prefix / "stage1" / "opt" / "stage2",
+        ):
+            if not base.is_dir():
+                continue
+            for img_file in sorted(base.glob("*/image")):
+                if not img_file.is_file():
+                    continue
+                img_name = img_file.read_text(encoding="utf-8").strip()
+                app_name = img_file.parent.name
+                if img_name and (app_name, img_name) not in seen:
+                    seen.add((app_name, img_name))
+                    candidates.append((app_name, img_name))
+
+    env_machines = os.environ.get("POD_MACHINES_DIR", "").strip()
+    machines_dir = Path(env_machines) if env_machines else MACHINES_DIR
+
+    for app_name, img_name in candidates:
+        raw_path = machines_dir / img_name
+        if not raw_path.exists():
+            continue
+        img_path = raw_path.resolve()
+        try:
+            raw_hc = os.getxattr(str(img_path), "user.pod.healthcheck")
+        except OSError:
+            continue
+        try:
+            hc_obj = json.loads(raw_hc.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(hc_obj, dict):
+            continue
+        test = hc_obj.get("Test")
+        if (
+            not isinstance(test, list)
+            or len(test) < 2
+            or not all(isinstance(x, str) for x in test)
+            or test[0] not in ("CMD-SHELL", "CMD")
+            or not test[1]
+        ):
+            continue
+
+        raw_int = hc_obj.get("Interval")
+        interval_ms = (
+            int(raw_int // 1_000_000)
+            if isinstance(raw_int, int) and not isinstance(raw_int, bool) and raw_int > 0
+            else 0
+        )
+        raw_sp = hc_obj.get("StartPeriod")
+        start_period_ms = (
+            int(raw_sp // 1_000_000)
+            if isinstance(raw_sp, int) and not isinstance(raw_sp, bool) and raw_sp > 0
+            else 0
+        )
+        raw_ret = hc_obj.get("Retries")
+        retries = (
+            int(raw_ret)
+            if isinstance(raw_ret, int) and not isinstance(raw_ret, bool) and raw_ret > 0
+            else 0
+        )
+        raw_to = hc_obj.get("Timeout")
+        timeout_sec = (
+            float(raw_to) / 1e9
+            if isinstance(raw_to, int) and not isinstance(raw_to, bool) and raw_to > 0
+            else 0.0
+        )
+        return (app_name, tuple(test), interval_ms, start_period_ms, retries, timeout_sec)
+    return None
+
+
 def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
     p = find_real_unit_file(unit_prefix)
     if not p:
@@ -1071,6 +1219,29 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
     if v6 is None:
         return None
 
+    health_oci_app = ""
+    health_oci_test: tuple[str, ...] = ()
+    health_timeout_sec = 0.0
+    app_images = _parse_xpod_apps_from_files(files_to_parse)
+    if not health_cmd:
+        hc = _read_stage2_healthcheck(unit_prefix, app_images)
+        if hc is not None:
+            (
+                health_oci_app,
+                health_oci_test,
+                hc_int_ms,
+                hc_grace_ms,
+                hc_retries,
+                hc_timeout_s,
+            ) = hc
+            health_timeout_sec = hc_timeout_s
+            if health_interval_ms == 0 and hc_int_ms > 0:
+                health_interval_ms = hc_int_ms
+            if health_startup_grace_ms == 0 and hc_grace_ms > 0:
+                health_startup_grace_ms = hc_grace_ms
+            if health_fail_threshold == 0 and hc_retries > 0:
+                health_fail_threshold = hc_retries
+
     colocate = ""
     for b in binds:
         if b.startswith("pod-mesh-") and b.endswith(".service"):
@@ -1104,6 +1275,9 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
         health_interval_ms=health_interval_ms,
         health_startup_grace_ms=health_startup_grace_ms,
         health_fail_threshold=health_fail_threshold,
+        health_oci_app=health_oci_app,
+        health_oci_test=health_oci_test,
+        health_timeout_sec=health_timeout_sec,
     )
 
 
@@ -3458,6 +3632,50 @@ def run_health_probe(unit_prefix: str, meta: PodSpec | None, timeout_sec: float)
                 return False
         except (OSError, subprocess.TimeoutExpired):
             return False
+    elif meta.health_oci_test:
+        hc_timeout = meta.health_timeout_sec if meta.health_timeout_sec > 0 else timeout_sec
+        if meta.health_oci_test[0] == "CMD-SHELL":
+            oci_argv = [
+                "/usr/bin/systemd-run",
+                "-M",
+                unit_prefix,
+                "-q",
+                "--collect",
+                "--pipe",
+                "--wait",
+                "pod-exec",
+                meta.health_oci_app,
+                "/bin/sh",
+                "-c",
+                meta.health_oci_test[1],
+            ]
+        elif meta.health_oci_test[0] == "CMD":
+            oci_argv = [
+                "/usr/bin/systemd-run",
+                "-M",
+                unit_prefix,
+                "-q",
+                "--collect",
+                "--pipe",
+                "--wait",
+                "pod-exec",
+                meta.health_oci_app,
+                *meta.health_oci_test[1:],
+            ]
+        else:
+            return False
+        try:
+            proc = subprocess.run(
+                oci_argv,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=hc_timeout,
+            )
+            if proc.returncode != 0:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            return False
 
     return True
 
@@ -3471,6 +3689,7 @@ def cmd_health(target: str) -> None:
     health_apps = meta.health_apps if meta else ()
     health_bgp_afi = meta.health_bgp_afi if meta else ""
     health_cmd = meta.health_cmd if meta else ""
+    health_oci_test = meta.health_oci_test if meta else ()
     interval_ms = meta.health_interval_ms if (meta and meta.health_interval_ms > 0) else timing.health_interval_ms
     startup_grace_ms = (
         meta.health_startup_grace_ms
@@ -3491,7 +3710,7 @@ def cmd_health(target: str) -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    if not (health_apps or health_bgp_afi or health_cmd):
+    if not (health_apps or health_bgp_afi or health_cmd or health_oci_test):
         cmd_notify("ready", unit_prefix)
         while not stop_event.wait(timeout=5.0):
             pass
