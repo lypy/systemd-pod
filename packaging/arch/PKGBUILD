@@ -1,11 +1,11 @@
 pkgname=systemd-pod
-pkgver=0.2.3
+pkgver=0.2.4
 pkgrel=1
 pkgdesc='OCI-compatible, rkt-style pod runtime built directly on systemd and systemd-nspawn'
 arch=('any')
 url='https://github.com/lypy/systemd-pod'
 license=('Apache-2.0')
-depends=('systemd' 'attr' 'e2fsprogs' 'iproute2' 'util-linux' 'awk' 'coreutils' 'findutils' 'sed')
+depends=('systemd' 'attr' 'e2fsprogs' 'iproute2' 'util-linux' 'awk' 'coreutils' 'findutils' 'sed' 'procps-ng')
 optdepends=(
   'skopeo: import OCI/Docker images with pod-runtime import'
   'umoci: unpack OCI images with pod-runtime import'

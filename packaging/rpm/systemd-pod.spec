@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.2.3
+Version:        0.2.4
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -16,6 +16,7 @@ Requires:       gawk
 Requires:       coreutils
 Requires:       findutils
 Requires:       sed
+Requires:       procps-ng
 
 Recommends:     skopeo
 Recommends:     umoci
@@ -58,6 +59,12 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.4-1
+- Query FRR Loc-RIB and BGP health probes directly over bgpd.vty, removing BmpRibCache and binary BGP PDU decoders
+- Unify FRR mesh route policies onto mesh-lateral/mesh-up/mesh-down with RFC 8092 large communities and unconditional pl-mesh-nodes-v6
+- Batch systemctl mesh reconciliation and unit-failure queries, switch mesh-health@.service to Type=notify with dynamic WatchdogSec, and apply firewall rules atomically via ip6tables-restore
+- Offload Stage 2 rootfs/network/nsenter/lsns/ps operations to systemd-nspawn, nsenter, lsns, and procps ps
+
 * Fri Dec 04 2026 Elijah Charles <elijah.charles@gmail.com> - 0.2.3-1
 - Move pod-runtime VLAN error log to private RUN_DIR and preserve noglob across nspawn and PATH resolution
 - Resolve WORKDIR-relative slash entrypoints in import, validate --net= VLAN fields at parse time, and scan all tmpfiles.d dirs with /run prefix

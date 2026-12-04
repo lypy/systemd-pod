@@ -43,6 +43,7 @@ overrides:
       - coreutils
       - findutils
       - sed
+      - procps
     recommends:
       - skopeo
       - umoci
@@ -60,6 +61,7 @@ overrides:
       - coreutils
       - findutils
       - sed
+      - procps-ng
     recommends:
       - skopeo
       - umoci
