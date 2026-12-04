@@ -76,6 +76,66 @@ image_version() {
     fi
 }
 
+POD_SCALAR_XATTRS="
+user.pod.version|VERSION_TAG|Version:   %s
+user.xdg.origin.url|ORIGIN_URL|Origin:    %s
+user.pod.arch|ARCH_ATTR|Arch:      %s
+user.pod.digest|DIGEST_ATTR|Digest:    %s
+user.pod.label.version|LABEL_VER_ATTR|LabelVer:  %s
+user.pod.label.revision|LABEL_REV_ATTR|Revision:  %s
+user.pod.expose|EXPOSE_ATTR|Expose:    %s
+user.pod.volumes|VOLUMES_ATTR|Volumes:   %s
+user.pod.entrypoint|ENTRYPOINT_ATTR|Entrypoint: %s
+user.pod.healthcheck|HEALTHCHECK_ATTR|Healthcheck: %s
+"
+
+init_stage2_run() {
+    _s2r_root="$1"
+    _s2r_dst="$2"
+    _s2r_live="${3:-1}"
+    mkdir -p -m 0755 "$_s2r_dst"
+    if [ -d "${_s2r_root}/run" ]; then
+        (
+            cd "${_s2r_root}/run" && find . -mindepth 1 -type d | while IFS= read -r _rd; do
+                _rd="${_rd#./}"
+                mkdir -p "${_s2r_dst}/${_rd}"
+                if [ "$_s2r_live" = "1" ]; then
+                    chmod --reference="${_s2r_root}/run/${_rd}" "${_s2r_dst}/${_rd}" 2>/dev/null || true
+                    chown --reference="${_s2r_root}/run/${_rd}" "${_s2r_dst}/${_rd}" 2>/dev/null || true
+                fi
+            done
+        )
+    fi
+    if [ "$_s2r_live" = "1" ] && command -v systemd-tmpfiles >/dev/null 2>&1 && ls "${_s2r_root}/usr/lib/tmpfiles.d/"*.conf >/dev/null 2>&1; then
+        mount --bind "$_s2r_dst" "${_s2r_root}/run"
+        systemd-tmpfiles --root="${_s2r_root}" --create 2>/dev/null || true
+        umount "${_s2r_root}/run" || umount -l "${_s2r_root}/run" || true
+    fi
+}
+
+resolve_rootfs_bin() {
+    _rrb_bin="$1"
+    _rrb_rootfs="$2"
+    _rrb_path="$3"
+    case "$_rrb_bin" in
+        /*)
+            printf '%s' "$_rrb_bin"
+            return 0
+            ;;
+    esac
+    _rrb_old_ifs="$IFS"; set -f; IFS=':'
+    for _rrb_dir in $_rrb_path; do
+        _rrb_cand="${_rrb_rootfs}${_rrb_dir}/${_rrb_bin}"
+        if [ -n "$_rrb_dir" ] && { [ -L "$_rrb_cand" ] || { [ -x "$_rrb_cand" ] && [ ! -d "$_rrb_cand" ]; }; }; then
+            IFS="$_rrb_old_ifs"; set +f
+            printf '%s' "${_rrb_dir}/${_rrb_bin}"
+            return 0
+        fi
+    done
+    IFS="$_rrb_old_ifs"; set +f
+    return 1
+}
+
 mount_overlay() {
     ov_lower="$1"
     ov_upper="$2"
@@ -544,82 +604,38 @@ EOF
 
 # ---- Host network setup ----
 
+create_pod_vlan() {
+    _cv_master="$1"
+    _cv_ifname="$2"
+    _cv_vlan_id="$3"
+    _cv_attempt=0
+    while ! nsenter --net=/proc/1/ns/net \
+        ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>/tmp/.pod-vlan-err.$$; do
+        _cv_attempt=$((_cv_attempt + 1))
+        if [ "$_cv_attempt" -ge 15 ]; then
+            cat /tmp/.pod-vlan-err.$$ >&2 || true
+            rm -f /tmp/.pod-vlan-err.$$
+            exit 1
+        fi
+        sleep 0.2
+    done
+    rm -f /tmp/.pod-vlan-err.$$
+}
+
 setup_network() {
     NSPAWN_NET_ARGS=""
     USER_NS_PRIV_NET=0
     USER_NS_MOVE_IFS=""
     STAGE1_NET_SCRIPT=""
     HOST_NET_ACTIVE=0
+    _stage_only=0
+    [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ] && _stage_only=1
 
-    if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
+    if [ "$_stage_only" -eq 1 ]; then
         if [ "$priv_net" -eq 0 ] && [ -z "$SPEC_NET_IFS" ] && [ -z "$SPEC_SYSCTL" ]; then
             HOST_NET_ACTIVE=1
         fi
-        _s1_net_cmds=""
-        if [ -n "$SPEC_NET_IFS" ]; then
-            while IFS= read -r net_line || [ -n "$net_line" ]; do
-                [ -n "$net_line" ] || continue
-                n_id="${net_line%%:*}"
-                n_spec="${net_line#*:}"
-                ifname="" master="" peer="" kind="vlan" vlan_id="" addr="" gw=""
-                old_ifs="$IFS"; set -f; IFS=','
-                for pair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
-                    k="${pair%%=*}"; v="${pair#*=}"
-                    case "$k" in
-                        ifname)  ifname="$v" ;;
-                        master)  master="$v" ;;
-                        peer)    peer="$v" ;;
-                        kind)    kind="$v" ;;
-                        vlan_id) vlan_id="$v" ;;
-                        addr)    addr="$v" ;;
-                        gw)      gw="$v" ;;
-                    esac
-                done
-                IFS="$old_ifs"; set +f
-                if [ "$kind" != "vlan" ]; then
-                    die "pod-runtime: unsupported network interface kind '${kind}' (only 'vlan' is supported)"
-                fi
-                printf 'if %s ifname=%s kind=%s master=%s vlan_id=%s peer=%s addr=%s gw=%s\n' \
-                    "$n_id" "$ifname" "$kind" "$master" "$vlan_id" "$peer" "$addr" "$gw" \
-                    >> "${RUN_DIR}/stage-only-net.log"
-                if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-                    USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
-                    _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}_w=0${nl}while [ ! -e \"/sys/class/net/${ifname}\" ]; do${nl}    _w=\$((_w + 1))${nl}    if [ \"\$_w\" -ge 200 ]; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}    sleep 0.05${nl}done${nl}/bin/ip link set dev ${ifname} up"
-                    if [ -n "$addr" ]; then
-                        _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
-                    fi
-                    if [ -n "$gw" ]; then
-                        _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip route add default via ${gw} dev ${ifname}"
-                    fi
-                fi
-            done <<EOF
-${SPEC_NET_IFS}
-EOF
-        fi
-        if [ -n "$SPEC_SYSCTL" ]; then
-            while IFS= read -r sc_line || [ -n "$sc_line" ]; do
-                sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
-                [ -n "$sc_line" ] || continue
-                printf '%s\n' "$sc_line" >> "${RUN_DIR}/stage-only-sysctl.log"
-                if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-                    _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\\\''/g")"
-                    _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
-                fi
-            done <<EOF
-${SPEC_SYSCTL}
-EOF
-        fi
-        if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-            if [ "$priv_net" -eq 1 ] || [ -n "$SPEC_NET_IFS" ] || [ -n "$SPEC_SYSCTL" ]; then
-                USER_NS_PRIV_NET=1
-                NSPAWN_NET_ARGS="--private-network"
-                STAGE1_NET_SCRIPT="#!/bin/sh${nl}set -eu${nl}/bin/ip link set dev lo up${nl}/usr/sbin/sysctl -q -w net.ipv4.ping_group_range='0 2147483647' 2>/dev/null || true${_s1_net_cmds:+${nl}${_s1_net_cmds}}"
-            fi
-        fi
-        return 0
-    fi
-
-    if [ "$(readlink /proc/self/ns/net)" = "$(readlink /proc/1/ns/net)" ]; then
+    elif [ "$(readlink /proc/self/ns/net)" = "$(readlink /proc/1/ns/net)" ]; then
         HOST_NET_ACTIVE=1
         if [ -n "$SPEC_NET_IFS" ]; then
             die "net.if.* (--net=...) requires PrivateNetwork=yes on the pod service unit"
@@ -630,80 +646,16 @@ EOF
         return 0
     fi
 
-    if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-        if [ "$priv_net" -eq 1 ] || [ -n "$SPEC_NET_IFS" ] || [ -n "$SPEC_SYSCTL" ]; then
-            USER_NS_PRIV_NET=1
-            NSPAWN_NET_ARGS="--private-network"
-            _s1_net_cmds=""
-            if [ -n "$SPEC_NET_IFS" ]; then
-                while IFS= read -r net_line || [ -n "$net_line" ]; do
-                    [ -n "$net_line" ] || continue
-                    n_spec="${net_line#*:}"
-                    ifname="" master="" peer="" kind="vlan" vlan_id="" addr="" gw=""
-                    old_ifs="$IFS"; set -f; IFS=','
-                    for pair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
-                        k="${pair%%=*}"; v="${pair#*=}"
-                        case "$k" in
-                            ifname)  ifname="$v" ;;
-                            master)  master="$v" ;;
-                            peer)    peer="$v" ;;
-                            kind)    kind="$v" ;;
-                            vlan_id) vlan_id="$v" ;;
-                            addr)    addr="$v" ;;
-                            gw)      gw="$v" ;;
-                        esac
-                    done
-                    IFS="$old_ifs"; set +f
-
-                    if [ "$kind" != "vlan" ]; then
-                        die "pod-runtime: unsupported network interface kind '${kind}' (only 'vlan' is supported)"
-                    fi
-                    vlan_attempt=0
-                    while ! nsenter --net=/proc/1/ns/net \
-                        ip link add link "$master" netns "$$" name "$ifname" type vlan id "$vlan_id" </dev/null 2>/tmp/.pod-vlan-err.$$; do
-                        vlan_attempt=$((vlan_attempt + 1))
-                        if [ "$vlan_attempt" -ge 15 ]; then
-                            cat /tmp/.pod-vlan-err.$$ >&2 || true
-                            rm -f /tmp/.pod-vlan-err.$$
-                            exit 1
-                        fi
-                        sleep 0.2
-                    done
-                    rm -f /tmp/.pod-vlan-err.$$
-
-                    USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
-                    _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}_w=0${nl}while [ ! -e \"/sys/class/net/${ifname}\" ]; do${nl}    _w=\$((_w + 1))${nl}    if [ \"\$_w\" -ge 200 ]; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}    sleep 0.05${nl}done${nl}/bin/ip link set dev ${ifname} up"
-                    if [ -n "$addr" ]; then
-                        _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
-                    fi
-                    if [ -n "$gw" ]; then
-                        _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip route add default via ${gw} dev ${ifname}"
-                    fi
-                done <<EOF
-${SPEC_NET_IFS}
-EOF
-            fi
-            if [ -n "$SPEC_SYSCTL" ]; then
-                while IFS= read -r sc_line || [ -n "$sc_line" ]; do
-                    sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
-                    [ -n "$sc_line" ] || continue
-                    _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\\\''/g")"
-                    _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
-                done <<EOF
-${SPEC_SYSCTL}
-EOF
-            fi
-            STAGE1_NET_SCRIPT="#!/bin/sh${nl}set -eu${nl}/bin/ip link set dev lo up${nl}/usr/sbin/sysctl -q -w net.ipv4.ping_group_range='0 2147483647' 2>/dev/null || true${_s1_net_cmds:+${nl}${_s1_net_cmds}}"
-        fi
-        return 0
+    if [ "$_stage_only" -eq 0 ] && [ "${USER_NS_ACTIVE:-0}" -eq 0 ]; then
+        ip link set dev lo up
+        sysctl -q -w net.ipv4.ping_group_range="0 2147483647" 2>/dev/null || true
     fi
 
-    ip link set dev lo up
-    sysctl -q -w net.ipv4.ping_group_range="0 2147483647" 2>/dev/null || true
-
+    _s1_net_cmds=""
     if [ -n "$SPEC_NET_IFS" ]; then
         while IFS= read -r net_line || [ -n "$net_line" ]; do
             [ -n "$net_line" ] || continue
+            n_id="${net_line%%:*}"
             n_spec="${net_line#*:}"
             ifname="" master="" peer="" kind="vlan" vlan_id="" addr="" gw=""
             old_ifs="$IFS"; set -f; IFS=','
@@ -720,29 +672,33 @@ EOF
                 esac
             done
             IFS="$old_ifs"; set +f
-
             if [ "$kind" != "vlan" ]; then
                 die "pod-runtime: unsupported network interface kind '${kind}' (only 'vlan' is supported)"
             fi
-            vlan_attempt=0
-            while ! nsenter --net=/proc/1/ns/net \
-                ip link add link "$master" netns "$$" name "$ifname" type vlan id "$vlan_id" </dev/null 2>/tmp/.pod-vlan-err.$$; do
-                vlan_attempt=$((vlan_attempt + 1))
-                if [ "$vlan_attempt" -ge 15 ]; then
-                    cat /tmp/.pod-vlan-err.$$ >&2 || true
-                    rm -f /tmp/.pod-vlan-err.$$
-                    exit 1
-                fi
-                sleep 0.2
-            done
-            rm -f /tmp/.pod-vlan-err.$$
-
-            ip link set dev "$ifname" up
-            if [ -n "$addr" ]; then
-                ip addr add "$addr" dev "$ifname"
+            if [ "$_stage_only" -eq 1 ]; then
+                printf 'if %s ifname=%s kind=%s master=%s vlan_id=%s peer=%s addr=%s gw=%s\n' \
+                    "$n_id" "$ifname" "$kind" "$master" "$vlan_id" "$peer" "$addr" "$gw" \
+                    >> "${RUN_DIR}/stage-only-net.log"
+            else
+                create_pod_vlan "$master" "$ifname" "$vlan_id"
             fi
-            if [ -n "$gw" ]; then
-                ip route add default via "$gw" dev "$ifname"
+            if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+                USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}_w=0${nl}while [ ! -e \"/sys/class/net/${ifname}\" ]; do${nl}    _w=\$((_w + 1))${nl}    if [ \"\$_w\" -ge 200 ]; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}    sleep 0.05${nl}done${nl}/bin/ip link set dev ${ifname} up"
+                if [ -n "$addr" ]; then
+                    _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
+                fi
+                if [ -n "$gw" ]; then
+                    _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip route add default via ${gw} dev ${ifname}"
+                fi
+            elif [ "$_stage_only" -eq 0 ]; then
+                ip link set dev "$ifname" up
+                if [ -n "$addr" ]; then
+                    ip addr add "$addr" dev "$ifname"
+                fi
+                if [ -n "$gw" ]; then
+                    ip route add default via "$gw" dev "$ifname"
+                fi
             fi
         done <<EOF
 ${SPEC_NET_IFS}
@@ -753,10 +709,26 @@ EOF
         while IFS= read -r sc_line || [ -n "$sc_line" ]; do
             sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
             [ -n "$sc_line" ] || continue
-            sysctl -q -w "$sc_line"
+            if [ "$_stage_only" -eq 1 ]; then
+                printf '%s\n' "$sc_line" >> "${RUN_DIR}/stage-only-sysctl.log"
+            fi
+            if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+                _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\\\''/g")"
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
+            elif [ "$_stage_only" -eq 0 ]; then
+                sysctl -q -w "$sc_line"
+            fi
         done <<EOF
 ${SPEC_SYSCTL}
 EOF
+    fi
+
+    if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+        if [ "$priv_net" -eq 1 ] || [ -n "$SPEC_NET_IFS" ] || [ -n "$SPEC_SYSCTL" ]; then
+            USER_NS_PRIV_NET=1
+            NSPAWN_NET_ARGS="--private-network"
+            STAGE1_NET_SCRIPT="#!/bin/sh${nl}set -eu${nl}/bin/ip link set dev lo up${nl}/usr/sbin/sysctl -q -w net.ipv4.ping_group_range='0 2147483647' 2>/dev/null || true${_s1_net_cmds:+${nl}${_s1_net_cmds}}"
+        fi
     fi
 }
 
@@ -783,36 +755,14 @@ cmd_inspect() {
             ;;
     esac
     printf 'Image:     %s\nResolved:  %s\nPinned:    %s\n' "$1" "$img_dir" "$pinned"
-    if xhas user.pod.version "$img_dir"; then
-        printf 'Version:   %s\n' "$(xget user.pod.version "$img_dir")"
-    fi
-    if xhas user.xdg.origin.url "$img_dir"; then
-        printf 'Origin:    %s\n' "$(xget user.xdg.origin.url "$img_dir")"
-    fi
-    if xhas user.pod.arch "$img_dir"; then
-        printf 'Arch:      %s\n' "$(xget user.pod.arch "$img_dir")"
-    fi
-    if xhas user.pod.digest "$img_dir"; then
-        printf 'Digest:    %s\n' "$(xget user.pod.digest "$img_dir")"
-    fi
-    if xhas user.pod.label.version "$img_dir"; then
-        printf 'LabelVer:  %s\n' "$(xget user.pod.label.version "$img_dir")"
-    fi
-    if xhas user.pod.label.revision "$img_dir"; then
-        printf 'Revision:  %s\n' "$(xget user.pod.label.revision "$img_dir")"
-    fi
-    if xhas user.pod.expose "$img_dir"; then
-        printf 'Expose:    %s\n' "$(xget user.pod.expose "$img_dir")"
-    fi
-    if xhas user.pod.volumes "$img_dir"; then
-        printf 'Volumes:   %s\n' "$(xget user.pod.volumes "$img_dir")"
-    fi
-    if xhas user.pod.entrypoint "$img_dir"; then
-        printf 'Entrypoint: %s\n' "$(xget user.pod.entrypoint "$img_dir")"
-    fi
-    if xhas user.pod.healthcheck "$img_dir"; then
-        printf 'Healthcheck: %s\n' "$(xget user.pod.healthcheck "$img_dir")"
-    fi
+    while IFS='|' read -r _xattr _xvar _xfmt; do
+        [ -n "$_xattr" ] || continue
+        if xhas "$_xattr" "$img_dir"; then
+            printf "${_xfmt}\n" "$(xget "$_xattr" "$img_dir")"
+        fi
+    done <<EOF
+${POD_SCALAR_XATTRS}
+EOF
     for attr in user.pod.unit user.pod.env; do
         if xhas "$attr" "$img_dir"; then
             printf '\n--- %s ---\n' "$attr"
@@ -1142,9 +1092,8 @@ ExecStart=${STAGE1_RUNTIME_PATH} stage2-post %i
 EOF
 
     if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-        cat <<'EOF' > "${UNIT_DIR}/pod-rootfs.sh"
-#!/bin/sh
-set -eu
+        printf '#!/bin/sh\nset -eu\nSTAGE1_RUNTIME="%s"\n' "${STAGE1_RUNTIME_PATH}" > "${UNIT_DIR}/pod-rootfs.sh"
+        cat <<'EOF' >> "${UNIT_DIR}/pod-rootfs.sh"
 cmd="${1:-}"
 app="${2:-}"
 [ -n "$app" ] || exit 1
@@ -1169,22 +1118,7 @@ case "$cmd" in
             cp /etc/hosts "${root}/etc/hosts"
         fi
         s2run="/run/stage2-run/${app}"
-        mkdir -p -m 0755 "$s2run"
-        if [ -d "${root}/run" ]; then
-            (
-                cd "${root}/run" && find . -mindepth 1 -type d | while IFS= read -r _rd; do
-                    _rd="${_rd#./}"
-                    mkdir -p "${s2run}/${_rd}"
-                    chmod --reference="${root}/run/${_rd}" "${s2run}/${_rd}" 2>/dev/null || true
-                    chown --reference="${root}/run/${_rd}" "${s2run}/${_rd}" 2>/dev/null || true
-                done
-            )
-        fi
-        if command -v systemd-tmpfiles >/dev/null 2>&1 && ls "${root}/usr/lib/tmpfiles.d/"*.conf >/dev/null 2>&1; then
-            mount --bind "$s2run" "${root}/run"
-            systemd-tmpfiles --root="${root}" --create 2>/dev/null || true
-            umount "${root}/run" || umount -l "${root}/run" || true
-        fi
+        "$STAGE1_RUNTIME" stage2-run-init "$root" "$s2run"
         if [ -s "${meta}/bind-dirs" ]; then
             while IFS= read -r d || [ -n "$d" ]; do
                 [ -n "$d" ] && mkdir -p "${root}${d}"
@@ -1466,24 +1400,9 @@ apply_stage2_app() {
             cp "${STAGE1_ETC}/hosts" "${app_merged}/etc/hosts"
         fi
         _s2_run_host="${RUN_DIR}/stage2-run/${app_id}"
-        mkdir -p -m 0755 "$_s2_run_host"
-        if [ -d "${app_merged}/run" ]; then
-            (
-                cd "${app_merged}/run" && find . -mindepth 1 -type d | while IFS= read -r _rd; do
-                    _rd="${_rd#./}"
-                    mkdir -p "${_s2_run_host}/${_rd}"
-                    if [ "${POD_RUNTIME_STAGE_ONLY:-0}" != "1" ]; then
-                        chmod --reference="${app_merged}/run/${_rd}" "${_s2_run_host}/${_rd}" 2>/dev/null || true
-                        chown --reference="${app_merged}/run/${_rd}" "${_s2_run_host}/${_rd}" 2>/dev/null || true
-                    fi
-                done
-            )
-        fi
-        if [ "${POD_RUNTIME_STAGE_ONLY:-0}" != "1" ] && command -v systemd-tmpfiles >/dev/null 2>&1 && ls "${app_merged}/usr/lib/tmpfiles.d/"*.conf >/dev/null 2>&1; then
-            mount --bind "$_s2_run_host" "${app_merged}/run"
-            systemd-tmpfiles --root="${app_merged}" --create 2>/dev/null || true
-            umount "${app_merged}/run" || umount -l "${app_merged}/run" || true
-        fi
+        _s2_live=1
+        [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ] && _s2_live=0
+        init_stage2_run "${app_merged}" "${_s2_run_host}" "${_s2_live}"
         NSPAWN_APP_BINDS="${NSPAWN_APP_BINDS} --bind=${_s2_run_host}:/run/stage2-run/${app_id}"
     fi
 
@@ -1650,37 +1569,22 @@ apply_stage2_app() {
             s2_req="${s2_req} pod-net-setup.service"
             s2_after="${s2_after} pod-net-setup.service"
         fi
-        cat <<EOF > "${UNIT_DIR}/${app_id}.service"
-[Unit]
-Description=Pod Stage 2 Application ${app_id} (${img_name})
-${s2_post_line}${s2_req}
-DefaultDependencies=no
-After=systemd-journald.socket systemd-journald-dev-log.socket dbus.socket${s2_netd_after}
-${s2_after}
-Before=pod-idle.target shutdown.target
-Conflicts=shutdown.target
-
-[Service]
-Type=exec
-NotifyAccess=all
-Restart=always
-RestartSec=2s
-TimeoutStartSec=30s
-MountAPIVFS=no
-BindPaths=/proc:/proc /run/stage2-dev/${app_id}:/dev /run/stage2-run/${app_id}:/run
-BindReadOnlyPaths=/sys:/sys${s2_resolv_bind}
-ProtectHostname=yes
-LogExtraFields=POD_UNIT=${MACHINE_NAME}
-RootDirectory=${app_target}
-${env_line}
-EOF
+        s2_req_line="${s2_req}${nl}"
+        s2_after_line="${s2_after}${nl}"
+        s2_mount_apivfs="no"
+        s2_bind_paths="/proc:/proc /run/stage2-dev/${app_id}:/dev /run/stage2-run/${app_id}:/run"
     else
-        cat <<EOF > "${UNIT_DIR}/${app_id}.service"
+        s2_req_line=""
+        s2_after_line=""
+        s2_mount_apivfs="yes"
+        s2_bind_paths="/proc:/proc /dev/shm:/dev/shm -/dev/net/tun:/dev/net/tun /run/stage2-run/${app_id}:/run"
+    fi
+    cat <<EOF > "${UNIT_DIR}/${app_id}.service"
 [Unit]
 Description=Pod Stage 2 Application ${app_id} (${img_name})
-${s2_post_line}DefaultDependencies=no
+${s2_post_line}${s2_req_line}DefaultDependencies=no
 After=systemd-journald.socket systemd-journald-dev-log.socket dbus.socket${s2_netd_after}
-Before=pod-idle.target shutdown.target
+${s2_after_line}Before=pod-idle.target shutdown.target
 Conflicts=shutdown.target
 
 [Service]
@@ -1689,15 +1593,14 @@ NotifyAccess=all
 Restart=always
 RestartSec=2s
 TimeoutStartSec=30s
-MountAPIVFS=yes
-BindPaths=/proc:/proc /dev/shm:/dev/shm -/dev/net/tun:/dev/net/tun /run/stage2-run/${app_id}:/run
+MountAPIVFS=${s2_mount_apivfs}
+BindPaths=${s2_bind_paths}
 BindReadOnlyPaths=/sys:/sys${s2_resolv_bind}
 ProtectHostname=yes
 LogExtraFields=POD_UNIT=${MACHINE_NAME}
 RootDirectory=${app_target}
 ${env_line}
 EOF
-    fi
 
     case "$OS_SEEN" in
         *,"${img_name}",*) ;;
@@ -3033,55 +2936,42 @@ EOF
 
     export SYSTEMD_NSPAWN_LOCK=0 SYSTEMD_NSPAWN_SECCOMP=0
 
+    # shellcheck disable=SC2086
+    set -- \
+        --quiet \
+        --keep-unit \
+        --boot \
+        --notify-ready=yes \
+        --register=yes \
+        --link-journal=no \
+        "--capability=${POD_CAPS}" \
+        $DROP_CAP_ARG \
+        "--machine=${MACHINE_NAME}" \
+        "--hostname=${POD_HOSTNAME}" \
+        "--uuid=${POD_MACHINE_ID}"
+    if [ "$USER_NS_ACTIVE" -eq 1 ]; then
+        # shellcheck disable=SC2086
+        set -- "$@" \
+            "--directory=${STAGE1_LOWER}" \
+            --read-only \
+            "--private-users=${UID_BASE}:${UID_COUNT}" \
+            --private-users-ownership=map \
+            "--bind=${STAGE1_ETC}:/etc" \
+            "--bind=${STAGE1_BIN_HOST_DIR}:${STAGE1_BIN_TARGET}" \
+            "--bind=${STAGE2_META_DIR}:/opt/stage2" \
+            $NSPAWN_NET_ARGS
+    else
+        set -- "$@" "--directory=${STAGE1_ROOT}"
+    fi
+    # shellcheck disable=SC2086
+    set -- "$@" \
+        "--bind=${RUN_DIR}/vol:/vol" \
+        $NSPAWN_APP_BINDS \
+        $NSPAWN_HOST_BINDS \
+        "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}"
+
     if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
-        if [ "$USER_NS_ACTIVE" -eq 1 ]; then
-            # shellcheck disable=SC2086
-            printf '%s\n' \
-                --quiet \
-                --keep-unit \
-                --boot \
-                --notify-ready=yes \
-                --register=yes \
-                --link-journal=no \
-                "--capability=${POD_CAPS}" \
-                $DROP_CAP_ARG \
-                "--machine=${MACHINE_NAME}" \
-                "--hostname=${POD_HOSTNAME}" \
-                "--uuid=${POD_MACHINE_ID}" \
-                "--directory=${STAGE1_LOWER}" \
-                --read-only \
-                "--private-users=${UID_BASE}:${UID_COUNT}" \
-                --private-users-ownership=map \
-                "--bind=${STAGE1_ETC}:/etc" \
-                "--bind=${STAGE1_BIN_HOST_DIR}:${STAGE1_BIN_TARGET}" \
-                "--bind=${STAGE2_META_DIR}:/opt/stage2" \
-                $NSPAWN_NET_ARGS \
-                "--bind=${RUN_DIR}/vol:/vol" \
-                $NSPAWN_APP_BINDS \
-                $NSPAWN_HOST_BINDS \
-                "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}" \
-                > "${RUN_DIR}/nspawn.argv"
-        else
-            # shellcheck disable=SC2086
-            printf '%s\n' \
-                --quiet \
-                --keep-unit \
-                --boot \
-                --notify-ready=yes \
-                --register=yes \
-                --link-journal=no \
-                "--capability=${POD_CAPS}" \
-                $DROP_CAP_ARG \
-                "--machine=${MACHINE_NAME}" \
-                "--hostname=${POD_HOSTNAME}" \
-                "--uuid=${POD_MACHINE_ID}" \
-                "--directory=${STAGE1_ROOT}" \
-                "--bind=${RUN_DIR}/vol:/vol" \
-                $NSPAWN_APP_BINDS \
-                $NSPAWN_HOST_BINDS \
-                "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}" \
-                > "${RUN_DIR}/nspawn.argv"
-        fi
+        printf '%s\n' "$@" > "${RUN_DIR}/nspawn.argv"
         if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
             printf '%s\n' "${RESOLVED_PUBLISH_LIST}" > "${RUN_DIR}/stage-publish.log"
         fi
@@ -3139,56 +3029,11 @@ EOF
                 exit 1
             ) </dev/null >/dev/null 2>&1 &
         fi
-        # shellcheck disable=SC2086
-        exec /usr/bin/systemd-nspawn \
-            --quiet \
-            --keep-unit \
-            --boot \
-            --notify-ready=yes \
-            --register=yes \
-            --link-journal=no \
-            --capability="${POD_CAPS}" \
-            $DROP_CAP_ARG \
-            --machine="${MACHINE_NAME}" \
-            --hostname="${POD_HOSTNAME}" \
-            --uuid="${POD_MACHINE_ID}" \
-            --directory="${STAGE1_LOWER}" \
-            --read-only \
-            --private-users="${UID_BASE}:${UID_COUNT}" \
-            --private-users-ownership=map \
-            --bind="${STAGE1_ETC}:/etc" \
-            --bind="${STAGE1_BIN_HOST_DIR}:${STAGE1_BIN_TARGET}" \
-            --bind="${STAGE2_META_DIR}:/opt/stage2" \
-            $NSPAWN_NET_ARGS \
-            --bind="${RUN_DIR}/vol:/vol" \
-            $NSPAWN_APP_BINDS \
-            $NSPAWN_HOST_BINDS \
-            "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}"
-    fi
-
-    if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
-        [ "${HOST_NET_ACTIVE:-0}" -eq 0 ] || die "pod-runtime: Publish= requires PrivateNetwork=yes on the pod service unit"
+    elif [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
         spawn_publish_proxies "$$"
     fi
 
-    # shellcheck disable=SC2086
-    exec /usr/bin/systemd-nspawn \
-        --quiet \
-        --keep-unit \
-        --boot \
-        --notify-ready=yes \
-        --register=yes \
-        --link-journal=no \
-        --capability="${POD_CAPS}" \
-        $DROP_CAP_ARG \
-        --machine="${MACHINE_NAME}" \
-        --hostname="${POD_HOSTNAME}" \
-        --uuid="${POD_MACHINE_ID}" \
-        --directory="${STAGE1_ROOT}" \
-        --bind="${RUN_DIR}/vol:/vol" \
-        $NSPAWN_APP_BINDS \
-        $NSPAWN_HOST_BINDS \
-        "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}"
+    exec /usr/bin/systemd-nspawn "$@"
 }
 
 # ---- Pod execution & transient CLI generator: execute ----
@@ -3277,33 +3122,16 @@ cmd_seal() {
         esac
     done
 
-    if [ -z "$ORIGIN_URL" ] && xhas user.xdg.origin.url "${STAGE_ROOT}"; then
-        ORIGIN_URL="$(xget user.xdg.origin.url "${STAGE_ROOT}")"
-    fi
-    if [ -z "$EXPOSE_ATTR" ] && xhas user.pod.expose "${STAGE_ROOT}"; then
-        EXPOSE_ATTR="$(xget user.pod.expose "${STAGE_ROOT}")"
-    fi
-    if [ -z "$VOLUMES_ATTR" ] && xhas user.pod.volumes "${STAGE_ROOT}"; then
-        VOLUMES_ATTR="$(xget user.pod.volumes "${STAGE_ROOT}")"
-    fi
-    if [ -z "$HEALTHCHECK_ATTR" ] && xhas user.pod.healthcheck "${STAGE_ROOT}"; then
-        HEALTHCHECK_ATTR="$(xget user.pod.healthcheck "${STAGE_ROOT}")"
-    fi
-    if [ -z "$ENTRYPOINT_ATTR" ] && xhas user.pod.entrypoint "${STAGE_ROOT}"; then
-        ENTRYPOINT_ATTR="$(xget user.pod.entrypoint "${STAGE_ROOT}")"
-    fi
-    if [ -z "$ARCH_ATTR" ] && xhas user.pod.arch "${STAGE_ROOT}"; then
-        ARCH_ATTR="$(xget user.pod.arch "${STAGE_ROOT}")"
-    fi
-    if [ -z "$DIGEST_ATTR" ] && xhas user.pod.digest "${STAGE_ROOT}"; then
-        DIGEST_ATTR="$(xget user.pod.digest "${STAGE_ROOT}")"
-    fi
-    if [ -z "$LABEL_VER_ATTR" ] && xhas user.pod.label.version "${STAGE_ROOT}"; then
-        LABEL_VER_ATTR="$(xget user.pod.label.version "${STAGE_ROOT}")"
-    fi
-    if [ -z "$LABEL_REV_ATTR" ] && xhas user.pod.label.revision "${STAGE_ROOT}"; then
-        LABEL_REV_ATTR="$(xget user.pod.label.revision "${STAGE_ROOT}")"
-    fi
+    while IFS='|' read -r _xattr _xvar _xfmt; do
+        [ -n "$_xattr" ] && [ "$_xattr" != "user.pod.version" ] || continue
+        eval "_xval=\"\${${_xvar}}\""
+        if [ -z "$_xval" ] && xhas "$_xattr" "${STAGE_ROOT}"; then
+            _xval="$(xget "$_xattr" "${STAGE_ROOT}")"
+            eval "${_xvar}=\"\$_xval\""
+        fi
+    done <<EOF
+${POD_SCALAR_XATTRS}
+EOF
 
     require_cmds setfattr getfattr base64 chattr
     [ -n "$VERSION_TAG" ] || VERSION_TAG="$(date -u +%Y%m%d%H%M%S)"
@@ -3345,18 +3173,23 @@ cmd_seal() {
         ext2/ext3|ext4)
             dev_src="$(findmnt -no SOURCE -T "${STORE_BASE}" 2>/dev/null || true)"
             if ! { [ -n "$dev_src" ] && command -v tune2fs >/dev/null 2>&1 && tune2fs -l "$dev_src" 2>/dev/null | grep -q 'Filesystem features:.*ea_inode'; }; then
-                tb=$((112 + $(printf '%s' "${VERSION_TAG}" | wc -c)))
-                if [ -s "$TMP_UNIT" ]; then tb=$((tb + 45 + $(wc -c < "$TMP_UNIT"))); fi
-                if [ -s "$TMP_ENV" ]; then tb=$((tb + 44 + $(wc -c < "$TMP_ENV"))); fi
-                if [ -n "$ORIGIN_URL" ]; then tb=$((tb + 51 + $(printf '%s' "${ORIGIN_URL}" | wc -c))); fi
-                if [ -n "$EXPOSE_ATTR" ]; then tb=$((tb + 47 + $(printf '%s' "${EXPOSE_ATTR}" | wc -c))); fi
-                if [ -n "$VOLUMES_ATTR" ]; then tb=$((tb + 48 + $(printf '%s' "${VOLUMES_ATTR}" | wc -c))); fi
-                if [ -n "$HEALTHCHECK_ATTR" ]; then tb=$((tb + 52 + $(printf '%s' "${HEALTHCHECK_ATTR}" | wc -c))); fi
-                if [ -n "$ENTRYPOINT_ATTR" ]; then tb=$((tb + 51 + $(printf '%s' "${ENTRYPOINT_ATTR}" | wc -c))); fi
-                if [ -n "$ARCH_ATTR" ]; then tb=$((tb + 45 + $(printf '%s' "${ARCH_ATTR}" | wc -c))); fi
-                if [ -n "$DIGEST_ATTR" ]; then tb=$((tb + 47 + $(printf '%s' "${DIGEST_ATTR}" | wc -c))); fi
-                if [ -n "$LABEL_VER_ATTR" ]; then tb=$((tb + 54 + $(printf '%s' "${LABEL_VER_ATTR}" | wc -c))); fi
-                if [ -n "$LABEL_REV_ATTR" ]; then tb=$((tb + 55 + $(printf '%s' "${LABEL_REV_ATTR}" | wc -c))); fi
+                tb=64
+                for _xf in "user.pod.unit|${TMP_UNIT}" "user.pod.env|${TMP_ENV}"; do
+                    _xattr="${_xf%%|*}"
+                    _xpath="${_xf#*|}"
+                    if [ -s "$_xpath" ]; then
+                        tb=$((tb + 32 + ${#_xattr} + $(wc -c < "$_xpath")))
+                    fi
+                done
+                while IFS='|' read -r _xattr _xvar _xfmt; do
+                    [ -n "$_xattr" ] || continue
+                    eval "_xval=\"\${${_xvar}}\""
+                    if [ -n "$_xval" ]; then
+                        tb=$((tb + 32 + ${#_xattr} + $(printf '%s' "$_xval" | wc -c)))
+                    fi
+                done <<EOF
+${POD_SCALAR_XATTRS}
+EOF
                 if [ "$tb" -gt 3800 ]; then
                     die "Extended attribute metadata (~${tb} bytes) exceeds safe 4 KiB ext4 xattr block budget on ${STORE_BASE}; move bulky EnvironmentFile data to a host bind mount or enable ea_inode"
                 fi
@@ -3398,18 +3231,17 @@ cmd_seal() {
         rm -rf "${STAGE_ROOT}"
     fi
 
-    xset user.pod.version "${VERSION_TAG}" "${STORE_DIR}"
     if [ -s "$TMP_UNIT" ]; then xset_file user.pod.unit "$TMP_UNIT" "${STORE_DIR}"; fi
     if [ -s "$TMP_ENV" ]; then xset_file user.pod.env "$TMP_ENV" "${STORE_DIR}"; fi
-    if [ -n "$ORIGIN_URL" ]; then xset user.xdg.origin.url "${ORIGIN_URL}" "${STORE_DIR}"; fi
-    if [ -n "$EXPOSE_ATTR" ]; then xset user.pod.expose "${EXPOSE_ATTR}" "${STORE_DIR}"; fi
-    if [ -n "$VOLUMES_ATTR" ]; then xset user.pod.volumes "${VOLUMES_ATTR}" "${STORE_DIR}"; fi
-    if [ -n "$HEALTHCHECK_ATTR" ]; then xset user.pod.healthcheck "${HEALTHCHECK_ATTR}" "${STORE_DIR}"; fi
-    if [ -n "$ENTRYPOINT_ATTR" ]; then xset user.pod.entrypoint "${ENTRYPOINT_ATTR}" "${STORE_DIR}"; fi
-    if [ -n "$ARCH_ATTR" ]; then xset user.pod.arch "${ARCH_ATTR}" "${STORE_DIR}"; fi
-    if [ -n "$DIGEST_ATTR" ]; then xset user.pod.digest "${DIGEST_ATTR}" "${STORE_DIR}"; fi
-    if [ -n "$LABEL_VER_ATTR" ]; then xset user.pod.label.version "${LABEL_VER_ATTR}" "${STORE_DIR}"; fi
-    if [ -n "$LABEL_REV_ATTR" ]; then xset user.pod.label.revision "${LABEL_REV_ATTR}" "${STORE_DIR}"; fi
+    while IFS='|' read -r _xattr _xvar _xfmt; do
+        [ -n "$_xattr" ] || continue
+        eval "_xval=\"\${${_xvar}}\""
+        if [ -n "$_xval" ]; then
+            xset "$_xattr" "$_xval" "${STORE_DIR}"
+        fi
+    done <<EOF
+${POD_SCALAR_XATTRS}
+EOF
 
     chattr +i "${STORE_DIR}"
     flip_symlink
@@ -3465,25 +3297,10 @@ cmd_import() {
         die "OCI image ${SRC_REF} does not define an Entrypoint or Cmd"
     fi
 
-    RESOLVED_ARGV0=""
-    case "$ARGV0" in
-        /*) RESOLVED_ARGV0="$ARGV0" ;;
-        *)
-            old_ifs="$IFS"; set -f; IFS=':'
-            for pdir in $IMG_PATH; do
-                cand="${ROOTFS}${pdir}/${ARGV0}"
-                if [ -n "$pdir" ] && { [ -L "$cand" ] || { [ -x "$cand" ] && [ ! -d "$cand" ]; }; }; then
-                    RESOLVED_ARGV0="${pdir}/${ARGV0}"
-                    break
-                fi
-            done
-            IFS="$old_ifs"; set +f
-            if [ -z "$RESOLVED_ARGV0" ]; then
-                echo "Warning: could not locate ${ARGV0} in container PATH (${IMG_PATH}); defaulting to /usr/bin/${ARGV0}" >&2
-                RESOLVED_ARGV0="/usr/bin/${ARGV0}"
-            fi
-            ;;
-    esac
+    if ! RESOLVED_ARGV0="$(resolve_rootfs_bin "$ARGV0" "$ROOTFS" "$IMG_PATH")"; then
+        echo "Warning: could not locate ${ARGV0} in container PATH (${IMG_PATH}); defaulting to /usr/bin/${ARGV0}" >&2
+        RESOLVED_ARGV0="/usr/bin/${ARGV0}"
+    fi
 
     IMP_CFG="${IMP_TMP}/oci-config.json"
     IMP_RAW="${IMP_TMP}/oci-manifest.json"
@@ -3526,22 +3343,7 @@ cmd_import() {
     EP0="$(jq -r '.config.Entrypoint[0] // empty' "${IMP_CFG}")"
     ENTRYPOINT_STR=""
     if [ -n "$EP0" ]; then
-        RESOLVED_EP0=""
-        case "$EP0" in
-            /*) RESOLVED_EP0="$EP0" ;;
-            *)
-                old_ifs="$IFS"; set -f; IFS=':'
-                for pdir in $IMG_PATH; do
-                    cand="${ROOTFS}${pdir}/${EP0}"
-                    if [ -n "$pdir" ] && { [ -L "$cand" ] || { [ -x "$cand" ] && [ ! -d "$cand" ]; }; }; then
-                        RESOLVED_EP0="${pdir}/${EP0}"
-                        break
-                    fi
-                done
-                IFS="$old_ifs"; set +f
-                [ -n "$RESOLVED_EP0" ] || RESOLVED_EP0="$EP0"
-                ;;
-        esac
+        RESOLVED_EP0="$(resolve_rootfs_bin "$EP0" "$ROOTFS" "$IMG_PATH" || printf '%s' "$EP0")"
         ENTRYPOINT_STR="$(jq -r --arg ep0 "$RESOLVED_EP0" '
             def q: gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("%"; "%%") | gsub("\\$"; "$$") | "\"\(.)\"";
             ([$ep0] + (.config.Entrypoint[1:] // [])) | map(q) | join(" ")
@@ -3908,41 +3710,11 @@ case "$cmd" in
     stage2-post)
         cmd_stage2_post "$@"
         ;;
-    mesh-bootstrap)
-        exec /usr/lib/systemd/pod-mesh-ctl bootstrap
+    stage2-run-init)
+        init_stage2_run "${1:?}" "${2:?}" 1
         ;;
-    mesh-speak)
-        exec /usr/lib/systemd/pod-mesh-ctl speak
-        ;;
-    mesh-bmp)
-        exec /usr/lib/systemd/pod-mesh-ctl bmp
-        ;;
-    mesh-notify)
-        exec /usr/lib/systemd/pod-mesh-ctl notify "$@"
-        ;;
-    mesh-evict)
-        exec /usr/lib/systemd/pod-mesh-ctl evict "$@"
-        ;;
-    mesh-unevict)
-        exec /usr/lib/systemd/pod-mesh-ctl unevict "$@"
-        ;;
-    mesh-health)
-        exec /usr/lib/systemd/pod-mesh-ctl health "$@"
-        ;;
-    mesh-config)
-        exec /usr/lib/systemd/pod-mesh-ctl config "$@"
-        ;;
-    mesh-status)
-        exec /usr/lib/systemd/pod-mesh-ctl status "$@"
-        ;;
-    mesh-compose-frr)
-        exec /usr/lib/systemd/pod-mesh-ctl compose-frr "$@"
-        ;;
-    mesh-reload-frr)
-        exec /usr/lib/systemd/pod-mesh-ctl reload-frr "$@"
-        ;;
-    mesh-sync-firewall)
-        exec /usr/lib/systemd/pod-mesh-ctl sync-firewall "$@"
+    mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-evict|mesh-unevict|mesh-health|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
+        exec /usr/lib/systemd/pod-mesh-ctl "${cmd#mesh-}" "$@"
         ;;
     *)
         usage

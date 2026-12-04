@@ -979,70 +979,32 @@ def _parse_env_tokens(rhs: str) -> list[str]:
         return [rhs]
 
 
-def _parse_xpod_apps_from_files(files_to_parse: list[Path]) -> list[tuple[str, str]]:
+def _parse_pod_apps(unit_prefix: str) -> list[tuple[str, str]]:
     apps: list[tuple[str, str]] = []
-    for cfg_file in files_to_parse:
-        if not cfg_file.is_file():
+    in_cmd = False
+    for tok in _load_pod_spec_tokens(unit_prefix):
+        if in_cmd:
+            if tok == "---":
+                in_cmd = False
             continue
-        in_xpod = False
-        cont = False
-        buf = ""
-
-        def _handle_kv(raw_line: str) -> None:
-            if "=" not in raw_line:
-                return
-            raw_k, raw_v = raw_line.split("=", 1)
-            key = raw_k.strip(" \t")
-            val = raw_v.strip()
-            if key == "App" and val:
-                if "=" in val:
-                    app_part, img_part = val.split("=", 1)
-                    app_name = app_part.strip()
-                    img_name = img_part.strip()
-                else:
-                    img_name = val
-                    app_name = re.sub(r"[-_].*$", "", img_name) or "app"
-                if img_name:
-                    apps.append((app_name or "app", img_name))
-            elif key == "Name" and val and apps:
-                _, img_name = apps[-1]
-                apps[-1] = (val, img_name)
-
-        for raw in cfg_file.read_text(encoding="utf-8").splitlines():
-            line = raw.rstrip("\r")
-            if cont:
-                stripped = line.lstrip(" \t")
-                if stripped.startswith("#") or stripped.startswith(";"):
-                    continue
-                if not stripped:
-                    _handle_kv(buf)
-                    cont = False
-                    buf = ""
-                    continue
-                if stripped.endswith("\\"):
-                    cont_part = stripped[:-1].rstrip(" \t")
-                    buf = f"{buf} {cont_part}"
-                    continue
-                buf = f"{buf} {stripped}"
-                _handle_kv(buf)
-                cont = False
-                buf = ""
-                continue
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or stripped.startswith(";"):
-                continue
-            if stripped.startswith("[") and stripped.endswith("]"):
-                in_xpod = stripped == "[X-Pod]"
-                continue
-            if not in_xpod:
-                continue
-            if line.endswith("\\"):
-                buf = line[:-1].rstrip(" \t")
-                cont = True
-                continue
-            _handle_kv(stripped)
-        if cont:
-            _handle_kv(buf)
+        if tok == "--":
+            in_cmd = True
+            continue
+        if tok == "---":
+            continue
+        if tok.startswith("--name=") and apps:
+            new_name = tok.split("=", 1)[1].strip()
+            if new_name:
+                apps[-1] = (new_name, apps[-1][1])
+        elif not tok.startswith("-"):
+            if "=" in tok:
+                app_part, img_part = tok.split("=", 1)
+                app_name, img_name = app_part.strip(), img_part.strip()
+            else:
+                img_name = tok.strip()
+                app_name = re.sub(r"[-_].*$", "", img_name) or "app"
+            if img_name:
+                apps.append((app_name or "app", img_name))
     return apps
 
 
@@ -1222,7 +1184,7 @@ def parse_unit_file_metadata(unit_prefix: str) -> PodSpec | None:
     health_oci_app = ""
     health_oci_test: tuple[str, ...] = ()
     health_timeout_sec = 0.0
-    app_images = _parse_xpod_apps_from_files(files_to_parse)
+    app_images = _parse_pod_apps(unit_prefix)
     if not health_cmd:
         hc = _read_stage2_healthcheck(unit_prefix, app_images)
         if hc is not None:
@@ -1502,6 +1464,22 @@ def build_bgp_open_and_keepalive(
     return open_pdu + keepalive_pdu
 
 
+_NOTIFY_POD_ACTIONS: Final[dict[str, tuple[bool, PodWireState]]] = {
+    "eligible": (False, PodWireState.ELIGIBLE),
+    "ineligible": (True, PodWireState.ELIGIBLE),
+    "claim": (False, PodWireState.CLAIM_INTENT),
+    "unclaim": (True, PodWireState.CLAIM_INTENT),
+    "announce": (False, PodWireState.OWNED_RUNNING),
+    "withdraw": (True, PodWireState.OWNED_RUNNING),
+    "ready": (False, PodWireState.READY),
+    "unready": (True, PodWireState.READY),
+    "stop-cluster": (False, PodWireState.STOPPED),
+    "start-cluster": (True, PodWireState.STOPPED),
+    "veto": (False, PodWireState.VETOED),
+    "unveto": (True, PodWireState.VETOED),
+}
+
+
 def build_notify_packet(
     action: str,
     v6: IPv6Address | None,
@@ -1511,87 +1489,32 @@ def build_notify_packet(
     local_asn: int = 0,
     is_ibgp: bool = True,
 ) -> bytes | None:
-    match (action, v6):
-        case ("drain-node", _):
-            return build_safi133_update(
-                False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-                PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            ) + build_safi133_update(
-                True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-                PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("undrain-node", _):
-            return build_safi133_update(
-                False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-                PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn, is_ibgp=is_ibgp,
-            ) + build_safi133_update(
-                True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
-                PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case (_, None):
-            return None
-        case ("eligible", target_v6):
-            return build_safi133_update(
-                False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.ELIGIBLE, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("ineligible", target_v6):
-            return build_safi133_update(
-                True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.ELIGIBLE, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("claim", target_v6):
-            return build_safi133_update(
-                False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.CLAIM_INTENT, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("unclaim", target_v6):
-            return build_safi133_update(
-                True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.CLAIM_INTENT, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("announce", target_v6):
-            return build_safi133_update(
-                False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("withdraw", target_v6):
-            return build_safi133_update(
-                True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("ready", target_v6):
-            return build_safi133_update(
-                False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.READY, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("unready", target_v6):
-            return build_safi133_update(
-                True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.READY, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("stop-cluster", target_v6):
-            return build_safi133_update(
-                False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("start-cluster", target_v6):
-            return build_safi133_update(
-                True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("veto", target_v6):
-            return build_safi133_update(
-                False, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.VETOED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case ("unveto", target_v6):
-            return build_safi133_update(
-                True, ServiceKind.POD_RECORD, target_v6, src_v6,
-                PodWireState.VETOED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-        case _:
-            return None
+    if action == "drain-node":
+        return build_safi133_update(
+            False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+            PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+        ) + build_safi133_update(
+            True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+            PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn, is_ibgp=is_ibgp,
+        )
+    if action == "undrain-node":
+        return build_safi133_update(
+            False, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+            PodWireState.READY, mem_16m, cpu_pct, local_asn=local_asn, is_ibgp=is_ibgp,
+        ) + build_safi133_update(
+            True, ServiceKind.HOST_CAPACITY, src_v6, src_v6,
+            PodWireState.STOPPED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+        )
+    if v6 is None:
+        return None
+    spec = _NOTIFY_POD_ACTIONS.get(action)
+    if spec is None:
+        return None
+    is_withdraw, wire_state = spec
+    return build_safi133_update(
+        is_withdraw, ServiceKind.POD_RECORD, v6, src_v6,
+        wire_state, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+    )
 
 
 def build_refresh_capacity_packet(
@@ -2189,61 +2112,24 @@ def _index_mesh_rib(
     dict[str, set[IPv6Address]],
     dict[str, bool],
 ]:
-    drained_nodes: set[IPv6Address] = {
-        r.src
-        for r in rules
-        if r.svc == ServiceKind.HOST_CAPACITY and r.state == PodWireState.STOPPED
-    }
-    nodes: dict[IPv6Address, HostState] = {}
-    for r in rules:
-        if (
-            r.svc == ServiceKind.HOST_CAPACITY
-            and r.state == PodWireState.READY
-            and r.mem_16m > 0
-            and r.cpu_pct > 0
-            and r.src not in drained_nodes
-        ):
-            nodes[r.src] = HostState(
-                addr=r.src,
-                rem_mem=r.mem_16m,
-                rem_cpu=r.cpu_pct,
-                max_mem=r.mem_16m,
-                max_cpu=r.cpu_pct,
-            )
+    (
+        drained_nodes,
+        nodes,
+        live_hosts,
+        v6_elig,
+        v6_veto,
+        v6_intent,
+        v6_owned,
+        v6_ready,
+        v6_stopped,
+    ) = _index_safi_rib(rules)
 
-    live_hosts = set(nodes.keys()) | drained_nodes
-    by_v6: dict[IPv6Address, list[PodSpec]] = {}
-    for p in pods:
-        by_v6.setdefault(p.v6, []).append(p)
-
-    eligible_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    veto_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    intent_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    owned_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    ready_srcs: dict[str, set[IPv6Address]] = {p.name: set() for p in pods}
-    stopped_pods: dict[str, bool] = {p.name: False for p in pods}
-
-    for r in rules:
-        if r.svc != ServiceKind.POD_RECORD or r.src not in live_hosts:
-            continue
-        matched_pods = by_v6.get(r.dst)
-        if not matched_pods:
-            continue
-        for p in matched_pods:
-            match r.state:
-                case PodWireState.ELIGIBLE:
-                    eligible_srcs[p.name].add(r.src)
-                case PodWireState.VETOED:
-                    veto_srcs[p.name].add(r.src)
-                case PodWireState.CLAIM_INTENT:
-                    intent_srcs[p.name].add(r.src)
-                case PodWireState.OWNED_RUNNING:
-                    owned_srcs[p.name].add(r.src)
-                case PodWireState.READY:
-                    ready_srcs[p.name].add(r.src)
-                    owned_srcs[p.name].add(r.src)
-                case PodWireState.STOPPED:
-                    stopped_pods[p.name] = True
+    eligible_srcs: dict[str, set[IPv6Address]] = {p.name: set(v6_elig.get(p.v6, ())) for p in pods}
+    veto_srcs: dict[str, set[IPv6Address]] = {p.name: set(v6_veto.get(p.v6, ())) for p in pods}
+    intent_srcs: dict[str, set[IPv6Address]] = {p.name: set(v6_intent.get(p.v6, ())) for p in pods}
+    owned_srcs: dict[str, set[IPv6Address]] = {p.name: set(v6_owned.get(p.v6, ())) for p in pods}
+    ready_srcs: dict[str, set[IPv6Address]] = {p.name: set(v6_ready.get(p.v6, ())) for p in pods}
+    stopped_pods: dict[str, bool] = {p.name: (p.v6 in v6_stopped) for p in pods}
 
     return (
         drained_nodes,
@@ -2709,6 +2595,51 @@ def marshal_cluster_status(
     }
 
 
+_SPILLOVER_DIRECTION_LCOMMS: Final[tuple[tuple[str, str], ...]] = (
+    ("down", SPILLOVER_LCOMM_DOWN),
+    ("lateral", SPILLOVER_LCOMM_LATERAL),
+    ("up", SPILLOVER_LCOMM_UP),
+)
+
+
+def _emit_spillover_route_maps(
+    prefix: str,
+    match_nodes: list[str],
+    match_self: list[str],
+) -> list[str]:
+    out: list[str] = []
+    for direction, lcomm in _SPILLOVER_DIRECTION_LCOMMS:
+        out.extend([
+            f"route-map {prefix}-{direction}-in permit 10",
+            *match_nodes,
+            " set large-comm-list lc-mesh-any delete",
+            f" set large-community {lcomm} additive",
+            "exit",
+            "!",
+        ])
+    for direction in ("up", "lateral"):
+        out.extend([
+            f"route-map {prefix}-{direction}-out permit 10",
+            *match_self,
+            " set large-comm-list lc-mesh-any delete",
+            "exit",
+            f"route-map {prefix}-{direction}-out permit 20",
+            *match_nodes,
+            " match large-community lc-mesh-from-down",
+            " set large-comm-list lc-mesh-any delete",
+            "exit",
+            "!",
+        ])
+    out.extend([
+        f"route-map {prefix}-down-out permit 10",
+        *match_nodes,
+        " set large-comm-list lc-mesh-any delete",
+        "exit",
+        "!",
+    ])
+    return out
+
+
 def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
     lines = base_frr_text.splitlines()
     bgp_start_idx: int | None = None
@@ -2767,67 +2698,31 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
         f"bgp as-path access-list as-mesh-local-only permit {as_local_regex}",
     ]
 
-    remote_hubs: list[str] = []
     remote_spokes: list[str] = []
-    mesh_lateral: list[str] = []
-    mesh_up: list[str] = []
-    mesh_down: list[str] = []
-
     if spillover_active:
-        mesh_lateral = topo["triad_peers"]
-        mesh_up = topo["mesh_up"]
-        mesh_down = topo["mesh_down"]
+        peer_group_specs: tuple[tuple[str, list[str], str, str, str, str], ...] = (
+            ("mesh-lateral", topo["triad_peers"], "rm-mesh-lateral-in", "rm-mesh-lateral-out", "rm-mesh-u6-lateral-in", "rm-mesh-u6-lateral-out"),
+            ("mesh-up", topo["mesh_up"], "rm-mesh-up-in", "rm-mesh-up-out", "rm-mesh-u6-up-in", "rm-mesh-u6-up-out"),
+            ("mesh-down", topo["mesh_down"], "rm-mesh-down-in", "rm-mesh-down-out", "rm-mesh-u6-down-in", "rm-mesh-u6-down-out"),
+        )
+        pre_lines.append("!")
+        for _, lcomm in _SPILLOVER_DIRECTION_LCOMMS:
+            pre_lines.append(f"bgp large-community-list standard lc-mesh-any permit {lcomm}")
         pre_lines.extend([
-            "!",
-            f"bgp large-community-list standard lc-mesh-any permit {SPILLOVER_LCOMM_DOWN}",
-            f"bgp large-community-list standard lc-mesh-any permit {SPILLOVER_LCOMM_LATERAL}",
-            f"bgp large-community-list standard lc-mesh-any permit {SPILLOVER_LCOMM_UP}",
             f"bgp large-community-list standard lc-mesh-from-down permit {SPILLOVER_LCOMM_DOWN}",
             "!",
             "route-map rm-mesh-fs-in permit 10",
             "exit",
             "!",
-            "route-map rm-mesh-down-in permit 10",
-            " set large-comm-list lc-mesh-any delete",
-            f" set large-community {SPILLOVER_LCOMM_DOWN} additive",
-            "exit",
-            "!",
-            "route-map rm-mesh-lateral-in permit 10",
-            " set large-comm-list lc-mesh-any delete",
-            f" set large-community {SPILLOVER_LCOMM_LATERAL} additive",
-            "exit",
-            "!",
-            "route-map rm-mesh-up-in permit 10",
-            " set large-comm-list lc-mesh-any delete",
-            f" set large-community {SPILLOVER_LCOMM_UP} additive",
-            "exit",
-            "!",
-            "route-map rm-mesh-up-out permit 10",
-            " match as-path as-mesh-local-only",
-            " set large-comm-list lc-mesh-any delete",
-            "exit",
-            "route-map rm-mesh-up-out permit 20",
-            " match large-community lc-mesh-from-down",
-            " set large-comm-list lc-mesh-any delete",
-            "exit",
-            "!",
-            "route-map rm-mesh-lateral-out permit 10",
-            " match as-path as-mesh-local-only",
-            " set large-comm-list lc-mesh-any delete",
-            "exit",
-            "route-map rm-mesh-lateral-out permit 20",
-            " match large-community lc-mesh-from-down",
-            " set large-comm-list lc-mesh-any delete",
-            "exit",
-            "!",
-            "route-map rm-mesh-down-out permit 10",
-            " set large-comm-list lc-mesh-any delete",
-            "exit",
-            "!",
+            *_emit_spillover_route_maps("rm-mesh", [], [" match as-path as-mesh-local-only"]),
         ])
     else:
         remote_hubs = topo["triad_peers"] if topo["tier"] == 0 else topo["mesh_up"]
         remote_spokes = topo["mesh_down"] if topo["tier"] == 0 else []
+        peer_group_specs = (
+            ("mesh-hubs", remote_hubs, "rm-mesh-fs-in", "rm-mesh-fs-origin-out", "rm-mesh-u6-in", "rm-mesh-u6-origin-out"),
+            ("mesh-spokes", remote_spokes, "rm-mesh-fs-in", "rm-mesh-fs-hub-to-spoke", "rm-mesh-u6-in", "rm-mesh-u6-hub-to-spoke"),
+        )
         if remote_spokes:
             as_one_hop_regex = "^([0-9]+)?$" if local_is_ibgp else f"^([0-9]+ )?{local_asn}$"
             pre_lines.append(f"bgp as-path access-list as-mesh-one-hop permit {as_one_hop_regex}")
@@ -2876,53 +2771,16 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
         pre_lines.append("!")
 
         if spillover_active:
-            pre_lines.extend([
-                "route-map rm-mesh-u6-down-in permit 10",
-                " match ipv6 address prefix-list pl-mesh-nodes-v6",
-                " set large-comm-list lc-mesh-any delete",
-                f" set large-community {SPILLOVER_LCOMM_DOWN} additive",
-                "exit",
-                "!",
-                "route-map rm-mesh-u6-lateral-in permit 10",
-                " match ipv6 address prefix-list pl-mesh-nodes-v6",
-                " set large-comm-list lc-mesh-any delete",
-                f" set large-community {SPILLOVER_LCOMM_LATERAL} additive",
-                "exit",
-                "!",
-                "route-map rm-mesh-u6-up-in permit 10",
-                " match ipv6 address prefix-list pl-mesh-nodes-v6",
-                " set large-comm-list lc-mesh-any delete",
-                f" set large-community {SPILLOVER_LCOMM_UP} additive",
-                "exit",
-                "!",
-                "route-map rm-mesh-u6-up-out permit 10",
-                " match ipv6 address prefix-list pl-mesh-self-v6",
-                " match as-path as-mesh-u6-self",
-                " set large-comm-list lc-mesh-any delete",
-                "exit",
-                "route-map rm-mesh-u6-up-out permit 20",
-                " match ipv6 address prefix-list pl-mesh-nodes-v6",
-                " match large-community lc-mesh-from-down",
-                " set large-comm-list lc-mesh-any delete",
-                "exit",
-                "!",
-                "route-map rm-mesh-u6-lateral-out permit 10",
-                " match ipv6 address prefix-list pl-mesh-self-v6",
-                " match as-path as-mesh-u6-self",
-                " set large-comm-list lc-mesh-any delete",
-                "exit",
-                "route-map rm-mesh-u6-lateral-out permit 20",
-                " match ipv6 address prefix-list pl-mesh-nodes-v6",
-                " match large-community lc-mesh-from-down",
-                " set large-comm-list lc-mesh-any delete",
-                "exit",
-                "!",
-                "route-map rm-mesh-u6-down-out permit 10",
-                " match ipv6 address prefix-list pl-mesh-nodes-v6",
-                " set large-comm-list lc-mesh-any delete",
-                "exit",
-                "!",
-            ])
+            pre_lines.extend(
+                _emit_spillover_route_maps(
+                    "rm-mesh-u6",
+                    [" match ipv6 address prefix-list pl-mesh-nodes-v6"],
+                    [
+                        " match ipv6 address prefix-list pl-mesh-self-v6",
+                        " match as-path as-mesh-u6-self",
+                    ],
+                )
+            )
         else:
             pre_lines.extend([
                 "route-map rm-mesh-u6-in permit 10",
@@ -2982,47 +2840,19 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
         f" neighbor {speaker_v6} port {speaker_port}",
     ])
 
-    if spillover_active:
-        for pg_name, peers_list in (
-            ("mesh-lateral", mesh_lateral),
-            ("mesh-up", mesh_up),
-            ("mesh-down", mesh_down),
-        ):
-            if peers_list:
-                in_bgp_lines.extend([
-                    " !",
-                    f" neighbor {pg_name} peer-group",
-                    f" neighbor {pg_name} remote-as external",
-                    f" neighbor {pg_name} update-source {self_v6}",
-                    f" neighbor {pg_name} ebgp-multihop {ebgp_multihop}",
-                    f" neighbor {pg_name} timers {keepalive_sec} {hold_sec}",
-                ])
-                for p_v6 in peers_list:
-                    in_bgp_lines.append(f" neighbor {p_v6} peer-group {pg_name}")
-    else:
-        if remote_hubs:
-            in_bgp_lines.extend([
-                " !",
-                " neighbor mesh-hubs peer-group",
-                " neighbor mesh-hubs remote-as external",
-                f" neighbor mesh-hubs update-source {self_v6}",
-                f" neighbor mesh-hubs ebgp-multihop {ebgp_multihop}",
-                f" neighbor mesh-hubs timers {keepalive_sec} {hold_sec}",
-            ])
-            for hub_v6 in remote_hubs:
-                in_bgp_lines.append(f" neighbor {hub_v6} peer-group mesh-hubs")
-
-        if remote_spokes:
-            in_bgp_lines.extend([
-                " !",
-                " neighbor mesh-spokes peer-group",
-                " neighbor mesh-spokes remote-as external",
-                f" neighbor mesh-spokes update-source {self_v6}",
-                f" neighbor mesh-spokes ebgp-multihop {ebgp_multihop}",
-                f" neighbor mesh-spokes timers {keepalive_sec} {hold_sec}",
-            ])
-            for spoke_v6 in remote_spokes:
-                in_bgp_lines.append(f" neighbor {spoke_v6} peer-group mesh-spokes")
+    for pg_name, peers_list, *_ in peer_group_specs:
+        if not peers_list:
+            continue
+        in_bgp_lines.extend([
+            " !",
+            f" neighbor {pg_name} peer-group",
+            f" neighbor {pg_name} remote-as external",
+            f" neighbor {pg_name} update-source {self_v6}",
+            f" neighbor {pg_name} ebgp-multihop {ebgp_multihop}",
+            f" neighbor {pg_name} timers {keepalive_sec} {hold_sec}",
+        ])
+        for p_v6 in peers_list:
+            in_bgp_lines.append(f" neighbor {p_v6} peer-group {pg_name}")
 
     in_bgp_lines.extend([
         " !",
@@ -3034,38 +2864,14 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             "  neighbor mesh-local route-map rm-mesh-fs-in in",
             "  neighbor mesh-local route-map rm-mesh-fs-in out",
         ])
-    if spillover_active:
-        if mesh_lateral:
-            in_bgp_lines.extend([
-                "  neighbor mesh-lateral activate",
-                "  neighbor mesh-lateral route-map rm-mesh-lateral-in in",
-                "  neighbor mesh-lateral route-map rm-mesh-lateral-out out",
-            ])
-        if mesh_up:
-            in_bgp_lines.extend([
-                "  neighbor mesh-up activate",
-                "  neighbor mesh-up route-map rm-mesh-up-in in",
-                "  neighbor mesh-up route-map rm-mesh-up-out out",
-            ])
-        if mesh_down:
-            in_bgp_lines.extend([
-                "  neighbor mesh-down activate",
-                "  neighbor mesh-down route-map rm-mesh-down-in in",
-                "  neighbor mesh-down route-map rm-mesh-down-out out",
-            ])
-    else:
-        if remote_hubs:
-            in_bgp_lines.extend([
-                "  neighbor mesh-hubs activate",
-                "  neighbor mesh-hubs route-map rm-mesh-fs-in in",
-                "  neighbor mesh-hubs route-map rm-mesh-fs-origin-out out",
-            ])
-        if remote_spokes:
-            in_bgp_lines.extend([
-                "  neighbor mesh-spokes activate",
-                "  neighbor mesh-spokes route-map rm-mesh-fs-in in",
-                "  neighbor mesh-spokes route-map rm-mesh-fs-hub-to-spoke out",
-            ])
+    for pg_name, peers_list, fs_in, fs_out, _, _ in peer_group_specs:
+        if not peers_list:
+            continue
+        in_bgp_lines.extend([
+            f"  neighbor {pg_name} activate",
+            f"  neighbor {pg_name} route-map {fs_in} in",
+            f"  neighbor {pg_name} route-map {fs_out} out",
+        ])
     in_bgp_lines.append(" exit-address-family")
 
     if self_announce_unicast:
@@ -3075,38 +2881,14 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             " address-family ipv6 unicast",
             f"  network {self_v6}/128",
         ])
-        if spillover_active:
-            if mesh_lateral:
-                in_bgp_lines.extend([
-                    "  neighbor mesh-lateral activate",
-                    "  neighbor mesh-lateral route-map rm-mesh-u6-lateral-in in",
-                    "  neighbor mesh-lateral route-map rm-mesh-u6-lateral-out out",
-                ])
-            if mesh_up:
-                in_bgp_lines.extend([
-                    "  neighbor mesh-up activate",
-                    "  neighbor mesh-up route-map rm-mesh-u6-up-in in",
-                    "  neighbor mesh-up route-map rm-mesh-u6-up-out out",
-                ])
-            if mesh_down:
-                in_bgp_lines.extend([
-                    "  neighbor mesh-down activate",
-                    "  neighbor mesh-down route-map rm-mesh-u6-down-in in",
-                    "  neighbor mesh-down route-map rm-mesh-u6-down-out out",
-                ])
-        else:
-            if remote_hubs:
-                in_bgp_lines.extend([
-                    "  neighbor mesh-hubs activate",
-                    "  neighbor mesh-hubs route-map rm-mesh-u6-in in",
-                    "  neighbor mesh-hubs route-map rm-mesh-u6-origin-out out",
-                ])
-            if remote_spokes:
-                in_bgp_lines.extend([
-                    "  neighbor mesh-spokes activate",
-                    "  neighbor mesh-spokes route-map rm-mesh-u6-in in",
-                    "  neighbor mesh-spokes route-map rm-mesh-u6-hub-to-spoke out",
-                ])
+        for pg_name, peers_list, _, _, u6_in, u6_out in peer_group_specs:
+            if not peers_list:
+                continue
+            in_bgp_lines.extend([
+                f"  neighbor {pg_name} activate",
+                f"  neighbor {pg_name} route-map {u6_in} in",
+                f"  neighbor {pg_name} route-map {u6_out} out",
+            ])
         in_bgp_lines.append(" exit-address-family")
 
     out_lines = (
