@@ -637,8 +637,8 @@ create_pod_vlan() {
 
 setup_network() {
     NSPAWN_NET_ARGS=""
-    NSPAWN_NET_IFS=""
     USER_NS_PRIV_NET=0
+    USER_NS_MOVE_IFS=""
     STAGE1_NET_SCRIPT=""
     HOST_NET_ACTIVE=0
     _stage_only=0
@@ -679,8 +679,8 @@ setup_network() {
                 create_pod_vlan "$master" "$ifname" "$vlan_id"
             fi
             if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-                NSPAWN_NET_IFS="${NSPAWN_NET_IFS} --network-interface=${ifname}"
-                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/bin/ip link set dev ${ifname} up"
+                USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}_w=0${nl}while [ ! -e \"/sys/class/net/${ifname}\" ]; do${nl}    _w=\$((_w + 1))${nl}    if [ \"\$_w\" -ge 200 ]; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}    sleep 0.05${nl}done${nl}/bin/ip link set dev ${ifname} up"
                 if [ -n "$addr" ]; then
                     _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
                 fi
@@ -722,7 +722,7 @@ EOF
     if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
         if [ "$priv_net" -eq 1 ] || [ -n "$SPEC_NET_IFS" ] || [ -n "$SPEC_SYSCTL" ]; then
             USER_NS_PRIV_NET=1
-            NSPAWN_NET_ARGS="--private-network${NSPAWN_NET_IFS}"
+            NSPAWN_NET_ARGS="--private-network"
             STAGE1_NET_SCRIPT="#!/bin/sh${nl}set -eu${nl}/bin/ip link set dev lo up${nl}/usr/sbin/sysctl -q -w net.ipv4.ping_group_range='0 2147483647' 2>/dev/null || true${_s1_net_cmds:+${nl}${_s1_net_cmds}}"
         fi
     fi
@@ -1097,7 +1097,7 @@ Conflicts=shutdown.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=${STAGE1_RUNTIME_PATH} stage2-rootfs start %i
-ExecStop=${STAGE1_RUNTIME_PATH} stage2-rootfs stop %i
+ExecStop=-${STAGE1_RUNTIME_PATH} stage2-rootfs stop %i
 EOF
         if [ "${USER_NS_PRIV_NET:-0}" -eq 1 ]; then
             printf '%s\n' "${STAGE1_NET_SCRIPT}" > "${UNIT_DIR}/pod-net-setup.sh"
@@ -2826,7 +2826,7 @@ EOF
     fi
 
     if [ "$USER_NS_ACTIVE" -eq 1 ]; then
-        if [ "${USER_NS_PRIV_NET:-0}" -eq 1 ] && [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
+        if [ "${USER_NS_PRIV_NET:-0}" -eq 1 ] && { [ -n "${USER_NS_MOVE_IFS:-}" ] || [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; }; then
             _nspawn_pid=$$
             _outer_net="$(readlink /proc/$$/ns/net)"
             (
@@ -2852,7 +2852,14 @@ EOF
                         if [ -n "$_target_pid" ]; then break; fi
                     done
                     if [ -n "$_target_pid" ]; then
-                        spawn_publish_proxies "$_target_pid"
+                        if [ -n "${USER_NS_MOVE_IFS:-}" ]; then
+                            for _if in $USER_NS_MOVE_IFS; do
+                                ip link set dev "$_if" netns "$_target_pid"
+                            done
+                        fi
+                        if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
+                            spawn_publish_proxies "$_target_pid"
+                        fi
                         exit 0
                     fi
                     _t=$((_t + 1))
@@ -3430,6 +3437,19 @@ cmd_gc() {
 
 # ---- In-container Stage 1 helpers: exec, enter, stage2-post, os-release-sync ----
 
+nsenter_stage2_args() {
+    _ns_pid="$1"
+    _ns_args=""
+    for _ns_pair in mnt:mount uts:uts ipc:ipc net:net pid:pid; do
+        _ns_file="${_ns_pair%%:*}"
+        _ns_flag="${_ns_pair#*:}"
+        if [ -e "/proc/${_ns_pid}/ns/${_ns_file}" ] && [ ! "/proc/${_ns_pid}/ns/${_ns_file}" -ef "/proc/self/ns/${_ns_file}" ]; then
+            _ns_args="${_ns_args} --${_ns_flag}"
+        fi
+    done
+    printf '%s' "${_ns_args# }"
+}
+
 cmd_exec() {
     if [ "$#" -lt 2 ]; then
         die "Usage: pod-exec <app> <command> [args...]"
@@ -3439,7 +3459,9 @@ cmd_exec() {
     if ! pid="$(stage2_pid "$app")"; then
         die "Stage 2 application '${app}' is not running"
     fi
-    exec /usr/bin/nsenter -a -t "$pid" --root --wd -- "$@"
+    ns_flags="$(nsenter_stage2_args "$pid")"
+    # shellcheck disable=SC2086
+    exec /usr/bin/nsenter --target="$pid" $ns_flags --root --wd -- "$@"
 }
 
 cmd_enter() {
@@ -3476,7 +3498,9 @@ cmd_enter() {
                 s2_shell="/bin/bash"
             fi
             export USER=root LOGNAME=root HOME=/root SHELL="$s2_shell"
-            exec /usr/bin/nsenter -a -t "$pid" --root --wd -- "$s2_shell" -l
+            ns_flags="$(nsenter_stage2_args "$pid")"
+            # shellcheck disable=SC2086
+            exec /usr/bin/nsenter --target="$pid" $ns_flags --root --wd -- "$s2_shell" -l
         fi
         printf "Warning: Stage 2 service '%s.service' is not running; falling back to Stage 1 shell.\n" "$target_app" >&2
     fi
