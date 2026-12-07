@@ -7,7 +7,7 @@
 Download the `.deb` (Debian or Ubuntu) or `.rpm` (Fedora or RHEL-compatible) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases):
 
 ```sh
-# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.2.7)
+# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.3.0)
 curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod_<version>_all.deb"
 sudo apt-get update
 sudo apt-get install -y "./systemd-pod_<version>_all.deb"
@@ -133,7 +133,7 @@ sudo /usr/lib/systemd/pod-runtime gc
 - Networking and port publishing support host networking, private loopback namespaces with TCP `Publish=` forwarding, 802.1Q VLAN subinterfaces, and optional in-pod `systemd-networkd` configuration.
 - Isolation presets (`baseline`, `hardened`, and `strict`), read-only root filesystems with automatic OCI `VOLUME` write paths, and `UserNS=pick` unprivileged UID mapping are built into `[X-Pod]` and `pod-runtime execute`.
 - Local root filesystems can be sealed into the image store with `pod-runtime seal` without an OCI registry.
-- Multi-host failover across clusters of three or more hosts is available through the optional `pod-mesh-ctl` scheduler using BGP without an external consensus database.
+- Multi-host failover across clusters of three or more hosts is available through the optional `pod-mesh-ctl` scheduler using BGP without an external consensus database, including socket-activated lazy pods (`POD_MESH_STARTUP=sleep`).
 
 | Document | Contents |
 | --- | --- |

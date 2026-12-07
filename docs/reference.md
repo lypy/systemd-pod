@@ -158,6 +158,7 @@ In `[X-Pod]` unit sections, pod-level keys must appear before the first `App=` l
 | `Directive=` | `--directive=<[Unit.\|Service.]Key=Value>` | App | none | Append a native `[Service]` (default) or `[Unit]` (`Unit.` prefix) directive |
 | `ReadOnly=` | `--read-only` | App | off | Boolean (`yes\|true\|1\|on`) setting `ProtectSystem=strict`, `ProtectHome=read-only`, `/tmp` tmpfs, and `ReadWritePaths=` for OCI `VOLUME` targets |
 | `FailPod=` | `--fail-pod` | App | off | Boolean (`yes\|true\|1\|on`) propagating Stage 2 exit failure to the host pod unit (`Restart=no`, `FailureAction=exit`, `FailureActionExitStatus=1`) |
+| `IdleExitPod=` | `--idle-exit-pod` | App | off | Boolean (`yes\|true\|1\|on`) exiting the pod cleanly when the Stage 2 app exits with status `0` (`Restart=on-failure`, `Unit.SuccessAction=exit`, `Unit.SuccessActionExitStatus=0`) |
 | — | `---` | Delimiter | none | Close the current application block on the CLI |
 
 Return to [README.md](../README.md) or read [docs/architecture.md](architecture.md) for runtime internals.

@@ -147,6 +147,33 @@ When removing a non-tail node permanently, replace its slot with `-` (for exampl
 | Co-location bundles | Add `BindsTo=pod-mesh-<parent>.service` to a child pod unit | Groups parent and child into one atomic bundle, sums their `MemoryMax=` and `CPUQuota=`, and places them together |
 | Anti-affinity | Add `Conflicts=pod-mesh-<peer>.service` to a pod unit | Symmetrises the conflict and prevents placing both pods on the same host |
 
+## Socket-activated lazy pods
+
+Mobile pods can reserve capacity and hold cluster ownership without keeping the Stage 1/Stage 2 container running when idle. Configure the unit with `POD_MESH_STARTUP=sleep`, `POD_MESH_WAKE_VIPS`, optional `POD_MESH_WAKE_PORTS`, `IdleExitPod=yes`, and `Restart=on-failure`:
+
+```ini
+[Service]
+Restart=on-failure
+Environment=POD_MESH_V6=2001:db8::30:10
+Environment=POD_MESH_STARTUP=sleep
+Environment=POD_MESH_WAKE_VIPS=192.0.2.10/32,2001:db8::10/128
+Environment=POD_MESH_WAKE_PORTS=tcp/25565
+ExecStart=/usr/lib/systemd/pod-runtime execute
+
+[X-Pod]
+App=app=my-idle-server
+IdleExitPod=yes
+```
+
+Make-before-break wake and idle-sleep lifecycle:
+
+1. When elected, the owner advertises `OWNED_PAUSED` (`state=7`), installs blackhole routes for `POD_MESH_WAKE_VIPS` in kernel routing `table 196` (`metric 100`, matched by `ip rule pref 196`), and inserts `POD-MESH-WAKE` `NFLOG` group `133` rules while leaving the container stopped.
+2. Matching traffic hitting `POD-MESH-WAKE` triggers `mesh-bmp.service` over netlink `NFLOG` group `133` (or you can trigger a wake manually with `sudo /usr/lib/systemd/pod-runtime mesh-notify wake pod-mesh-<name>`). `pod-mesh-ctl` atomically renames the state file from `paused/` to `waking/` to deduplicate packet bursts, clears `POD-MESH-WAKE` for that pod, starts `mesh-elect@pod-mesh-<name>.target`, and advertises `OWNED_RUNNING` (`state=6`).
+3. The `table 196` blackhole routes stay installed until the pod reaches `READY` (`state=2`) and its inner service/BGP routes are live (make-before-break).
+4. When the application exits cleanly after an idle timeout, `IdleExitPod=yes` sets `Unit.SuccessAction=exit` (`status=0`) so `systemd` stops the pod cleanly rather than restarting it (`Restart=on-failure`). The `ExecStopPost` hook transitions `SERVICE_RESULT=success` back to `OWNED_PAUSED` (`state=7`) and re-arms `table 196` and `POD-MESH-WAKE`.
+
+On host `pod-bgp.service` and upstream switches, import `table 196` into FRR (`ip import-table 196` and `ipv6 import-table 196`) and rank routes with RFC 8092 large-community policy so active pod announcements always outrank standby blackholes: `LP 100 > 80 > 10 > 5` (active primary `100`, active backup `80`, paused primary `10`, paused backup `5`).
+
 ## Day-2 operations
 
 ### Inspect cluster state and configuration

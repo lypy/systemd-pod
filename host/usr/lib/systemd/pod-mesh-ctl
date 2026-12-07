@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -36,13 +37,20 @@ UNIT_DIRS = [
     Path("/usr/lib/systemd/system"),
     Path("/lib/systemd/system"),
 ]
-_STATE_SUBDIRS: Final[tuple[str, ...]] = ("stopped", "vetoed", "ready", "claiming")
+_STATE_SUBDIRS: Final[tuple[str, ...]] = ("stopped", "vetoed", "ready", "claiming", "paused", "waking", "grants")
 _EMPTY_V6: Final[frozenset[IPv6Address]] = frozenset()
 MACHINES_DIR = Path(os.environ.get("POD_MACHINES_DIR", "/var/lib/machines"))
 RUN_PODS_DIR = Path("/run/pods")
 
 AS_TRANS: Final[int] = 23456
 MESH_FW_CHAIN: Final[str] = "POD-MESH-BGP"
+WAKE_FW_CHAIN: Final[str] = "POD-MESH-WAKE"
+WAKE_ROUTE_TABLE: Final[str] = "196"
+WAKE_NFLOG_GROUP: Final[int] = 133
+DEFAULT_INTENT_MS: Final[int] = 0
+DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 24_000
+BMP_EOR_SYNC_CAP_MS: Final[int] = 2_000
+_REAL_THREADING_EVENT: Final[type[threading.Event]] = threading.Event
 STAGE0_FLOOR_MEM_16M: Final[int] = 64
 STAGE0_FLOOR_CPU_PCT: Final[int] = 50
 DEFAULT_BGP_POD: Final[str] = "pod-bgp"
@@ -53,7 +61,7 @@ DEFAULT_UNDERLAY_CHECK: Final[str] = "unicast"
 DEFAULT_FANOUT_TRIADS: Final[int] = 32
 DEFAULT_EBGP_MULTIHOP_2LEVEL: Final[int] = 4
 DEFAULT_EBGP_MULTIHOP_SPILLOVER: Final[int] = 8
-SPILLOVER_DEFAULT_INTENT_MS: Final[int] = 3_000
+SPILLOVER_DEFAULT_INTENT_MS: Final[int] = 0
 SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 32_000
 BMP_STATS_INTERVAL_MS: Final[int] = 3_000
 TOMBSTONE_TOKENS: Final[frozenset[str]] = frozenset({"-", "none", "null", "tombstone"})
@@ -79,6 +87,8 @@ class PodWireState(IntEnum):
     VETOED = 4
     CLAIM_INTENT = 5
     OWNED_RUNNING = 6
+    OWNED_PAUSED = 7
+    CLAIM_GRANT = 8
 
 
 class BmpMessageType(IntEnum):
@@ -95,12 +105,13 @@ class BmpMessageType(IntEnum):
 class TimingConfig:
     lease_ms: int = 12_000
     fence_stop_ms: int = 5_000
-    intent_ms: int = 1_500
-    takeover_hold_ms: int = 26_000
+    intent_ms: int = DEFAULT_INTENT_MS
+    takeover_hold_ms: int = DEFAULT_TAKEOVER_HOLD_MS
     gr_restart_sec: int = 15
     health_interval_ms: int = 5_000
     health_startup_grace_ms: int = 45_000
     health_fail_threshold: int = 3
+    use_anchor_grants: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +146,9 @@ class PodSpec:
     health_oci_app: str = ""
     health_oci_test: tuple[str, ...] = ()
     health_timeout_sec: float = 0.0
+    startup: str = "active"
+    wake_vips: tuple[str, ...] = ()
+    wake_ports: tuple[str, ...] = ()
 
     @property
     def dst(self) -> str:
@@ -149,6 +163,7 @@ class PodBundle:
     total_cpu_pct: int
     weight: int
     conflicts: frozenset[str]
+    startup: str = "active"
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +213,7 @@ class ReconcilerState:
     observed_owners: dict[str, IPv6Address] = field(default_factory=dict)
     ungraceful_lost_ms: dict[str, int] = field(default_factory=dict)
     claiming_since_ms: dict[str, int] = field(default_factory=dict)
+    bundle_epochs: dict[str, int] = field(default_factory=dict)
 
 
 def mono_ms() -> int:
@@ -310,12 +326,20 @@ def load_reconciler_state(now_ms: int | None = None) -> ReconcilerState:
             if isinstance(v, int) and 0 <= v <= ref_ms:
                 claiming[str(k)] = v
 
+    epochs: dict[str, int] = {}
+    raw_epochs = raw.get("bundle_epochs")
+    if isinstance(raw_epochs, dict):
+        for k, v in raw_epochs.items():
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+                epochs[str(k)] = v
+
     return ReconcilerState(
         last_confirmed_quorum_ms=last_q,
         quorum_active=q_active,
         observed_owners=observed,
         ungraceful_lost_ms=lost,
         claiming_since_ms=claiming,
+        bundle_epochs=epochs,
     )
 
 
@@ -326,6 +350,7 @@ def save_reconciler_state(state: ReconcilerState) -> None:
         "observed_owners": {k: str(v) for k, v in state.observed_owners.items()},
         "ungraceful_lost_ms": dict(state.ungraceful_lost_ms),
         "claiming_since_ms": dict(state.claiming_since_ms),
+        "bundle_epochs": dict(state.bundle_epochs),
     }
     atomic_write_text(
         STATE_DIR / "reconciler-state.json",
@@ -864,9 +889,14 @@ def load_mesh_config() -> dict[str, Any]:
             default=False,
         )
 
-        default_intent_ms = SPILLOVER_DEFAULT_INTENT_MS if spillover_active else 1_500
-        default_takeover_ms = SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS if spillover_active else 26_000
+        default_intent_ms = SPILLOVER_DEFAULT_INTENT_MS if spillover_active else DEFAULT_INTENT_MS
+        default_takeover_ms = SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS if spillover_active else DEFAULT_TAKEOVER_HOLD_MS
         default_multihop = DEFAULT_EBGP_MULTIHOP_SPILLOVER if spillover_active else DEFAULT_EBGP_MULTIHOP_2LEVEL
+        intent_ms_val = _env_int(unit_env, "POD_MESH_INTENT_MS", default_intent_ms)
+        use_anchor_grants = _parse_bool_env(
+            unit_env.get("POD_MESH_ANCHOR_GRANTS", ""),
+            default=(intent_ms_val <= 0),
+        )
 
         return {
             "self_v6": self_v6,
@@ -883,6 +913,7 @@ def load_mesh_config() -> dict[str, Any]:
             "local_speaker_v6": speaker_v6,
             "local_speaker_port": _env_int(unit_env, "POD_MESH_LOCAL_SPEAKER_PORT", 1791),
             "bmp_listen": unit_env.get("POD_MESH_BMP_LISTEN", "").strip() or "127.0.0.1:1790",
+            "health_bgp_bmp_listen": unit_env.get("POD_MESH_HEALTH_BGP_BMP_LISTEN", "").strip(),
             "bgp_pod": _unit_stem(unit_env.get("POD_MESH_BGP_POD", "").strip() or bgp_unit),
             "bgp_app": unit_env.get("POD_MESH_BGP_APP", "").strip() or DEFAULT_BGP_APP,
             "frr_base_dir": unit_env.get("POD_MESH_FRR_BASE_DIR", "").strip(),
@@ -896,12 +927,13 @@ def load_mesh_config() -> dict[str, Any]:
             "pre_withdraw_hook": unit_env.get("POD_MESH_PRE_WITHDRAW_HOOK", "").strip(),
             "lease_ms": _env_int(unit_env, "POD_MESH_LEASE_MS", 12_000),
             "fence_stop_ms": _env_int(unit_env, "POD_MESH_FENCE_STOP_MS", 5_000),
-            "intent_ms": _env_int(unit_env, "POD_MESH_INTENT_MS", default_intent_ms),
+            "intent_ms": intent_ms_val,
             "takeover_hold_ms": _env_int(unit_env, "POD_MESH_TAKEOVER_HOLD_MS", default_takeover_ms),
             "gr_restart_sec": _env_int(unit_env, "POD_MESH_GR_RESTART_SEC", 15),
             "health_interval_ms": _env_int(unit_env, "POD_MESH_HEALTH_INTERVAL_MS", 5_000),
             "health_startup_grace_ms": _env_int(unit_env, "POD_MESH_HEALTH_STARTUP_GRACE_MS", 45_000),
             "health_fail_threshold": _env_int(unit_env, "POD_MESH_HEALTH_FAIL_THRESHOLD", 3),
+            "use_anchor_grants": use_anchor_grants,
         }
 
     raise SystemExit(
@@ -910,15 +942,17 @@ def load_mesh_config() -> dict[str, Any]:
 
 
 def timing_from_config(cfg: dict[str, Any]) -> TimingConfig:
+    intent_ms = int(cfg.get("intent_ms", DEFAULT_INTENT_MS))
     return TimingConfig(
         lease_ms=int(cfg.get("lease_ms", 12_000)),
         fence_stop_ms=int(cfg.get("fence_stop_ms", 5_000)),
-        intent_ms=int(cfg.get("intent_ms", 1_500)),
-        takeover_hold_ms=int(cfg.get("takeover_hold_ms", 26_000)),
+        intent_ms=intent_ms,
+        takeover_hold_ms=int(cfg.get("takeover_hold_ms", DEFAULT_TAKEOVER_HOLD_MS)),
         gr_restart_sec=int(cfg.get("gr_restart_sec", 15)),
         health_interval_ms=int(cfg.get("health_interval_ms", 5_000)),
         health_startup_grace_ms=int(cfg.get("health_startup_grace_ms", 45_000)),
         health_fail_threshold=int(cfg.get("health_fail_threshold", 3)),
+        use_anchor_grants=bool(cfg.get("use_anchor_grants", intent_ms <= 0)),
     )
 
 
@@ -1147,6 +1181,18 @@ def parse_unit_file_metadata(
             if cand != unit_prefix and cand not in anti:
                 anti.append(cand)
 
+    raw_startup = data.env.get("POD_MESH_STARTUP", "").strip().lower()
+    if raw_startup in ("sleep", "paused", "on-demand"):
+        startup = "sleep"
+    elif raw_startup in ("", "active", "always"):
+        startup = "active"
+    else:
+        startup = "active"
+    raw_wake_vips = data.env.get("POD_MESH_WAKE_VIPS", "").strip()
+    wake_vips = tuple(t for t in re.split(r"[,\s]+", raw_wake_vips) if t) if raw_wake_vips else ()
+    raw_wake_ports = data.env.get("POD_MESH_WAKE_PORTS", "").strip()
+    wake_ports = tuple(t for t in re.split(r"[,\s]+", raw_wake_ports) if t) if raw_wake_ports else ()
+
     return PodSpec(
         name=unit_prefix,
         v6=v6,
@@ -1172,6 +1218,9 @@ def parse_unit_file_metadata(
         health_oci_app=health_oci_app,
         health_oci_test=health_oci_test,
         health_timeout_sec=health_timeout_sec,
+        startup=startup,
+        wake_vips=wake_vips,
+        wake_ports=wake_ports,
     )
 
 
@@ -1232,6 +1281,7 @@ def build_pod_bundles(pods: list[PodSpec]) -> list[PodBundle]:
             key=lambda m: (-m.weight, m.name),
         )
         ordered_members = (root_pod, *children)
+        bundle_startup = "sleep" if any(m.startup == "sleep" for m in ordered_members) else "active"
         bundles.append(
             PodBundle(
                 bundle_id=bid,
@@ -1240,6 +1290,7 @@ def build_pod_bundles(pods: list[PodSpec]) -> list[PodBundle]:
                 total_cpu_pct=sum(m.req_cpu_pct for m in ordered_members),
                 weight=max(m.weight for m in ordered_members),
                 conflicts=frozenset(raw_conflicts[bid]),
+                startup=bundle_startup,
             )
         )
     bundles.sort(key=lambda b: (-b.weight, b.bundle_id))
@@ -1423,6 +1474,10 @@ def build_notify_packet(
     cpu_pct: int,
     local_asn: int = 0,
     is_ibgp: bool = True,
+    *,
+    grant_slot: int = 0,
+    grant_epoch: int = 0,
+    prev_grant: tuple[int, int] | None = None,
 ) -> bytes | None:
     if action == "drain-node":
         return build_safi133_update(
@@ -1442,6 +1497,63 @@ def build_notify_packet(
         )
     if v6 is None:
         return None
+    if action == "announce":
+        return build_safi133_update(
+            False, ServiceKind.POD_RECORD, v6, src_v6,
+            PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+        ) + build_safi133_update(
+            True, ServiceKind.POD_RECORD, v6, src_v6,
+            PodWireState.OWNED_PAUSED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+        )
+    if action == "pause":
+        return (
+            build_safi133_update(
+                False, ServiceKind.POD_RECORD, v6, src_v6,
+                PodWireState.OWNED_PAUSED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+            )
+            + build_safi133_update(
+                True, ServiceKind.POD_RECORD, v6, src_v6,
+                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+            )
+            + build_safi133_update(
+                True, ServiceKind.POD_RECORD, v6, src_v6,
+                PodWireState.READY, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+            )
+        )
+    if action == "withdraw":
+        return (
+            build_safi133_update(
+                True, ServiceKind.POD_RECORD, v6, src_v6,
+                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+            )
+            + build_safi133_update(
+                True, ServiceKind.POD_RECORD, v6, src_v6,
+                PodWireState.OWNED_PAUSED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+            )
+            + build_safi133_update(
+                True, ServiceKind.POD_RECORD, v6, src_v6,
+                PodWireState.READY, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+            )
+        )
+    if action == "grant":
+        pkt = build_safi133_update(
+            False, ServiceKind.POD_RECORD, v6, src_v6,
+            PodWireState.CLAIM_GRANT, grant_slot, grant_epoch,
+            local_asn=local_asn, is_ibgp=is_ibgp,
+        )
+        if prev_grant is not None and prev_grant != (grant_slot, grant_epoch):
+            pkt += build_safi133_update(
+                True, ServiceKind.POD_RECORD, v6, src_v6,
+                PodWireState.CLAIM_GRANT, prev_grant[0], prev_grant[1],
+                local_asn=local_asn, is_ibgp=is_ibgp,
+            )
+        return pkt
+    if action == "ungrant":
+        return build_safi133_update(
+            True, ServiceKind.POD_RECORD, v6, src_v6,
+            PodWireState.CLAIM_GRANT, grant_slot, grant_epoch,
+            local_asn=local_asn, is_ibgp=is_ibgp,
+        )
     spec = _NOTIFY_POD_ACTIONS.get(action)
     if spec is None:
         return None
@@ -1720,6 +1832,9 @@ def compute_reconcile_plan(
     now_ms: int,
     timing: TimingConfig,
     local_drained: bool = False,
+    *,
+    node_slots: dict[IPv6Address, int] | None = None,
+    fenced_hosts: set[IPv6Address] | None = None,
 ) -> ReconcilePlan:
     (
         drained_nodes,
@@ -1731,7 +1846,19 @@ def compute_reconcile_plan(
         owned_srcs,
         ready_srcs,
         stopped_pods,
+        paused_srcs,
+        grant_votes,
     ) = _index_safi_rib(rules)
+    if node_slots is not None:
+        slot_of = dict(node_slots)
+    else:
+        slot_of = {a: i for i, a in enumerate(anchors)}
+        next_slot = len(anchors)
+        for h in sorted(live_hosts | {self_v6}, key=int):
+            if h not in slot_of:
+                slot_of[h] = next_slot
+                next_slot += 1
+
     live_anchors = sum(1 for a in anchors if a in live_hosts)
     raw_quorum = (self_v6 in live_hosts) and (2 * live_anchors > len(anchors))
 
@@ -1749,7 +1876,7 @@ def compute_reconcile_plan(
             systemd_actions=[("start", "mesh-quorum.target")],
             notify_actions=[],
             fence_units=[],
-            next_wakeup_ms=min(1000, max(50, rem_lease)),
+            next_wakeup_ms=max(50, rem_lease),
         )
     else:
         state.quorum_active = False
@@ -1771,6 +1898,27 @@ def compute_reconcile_plan(
                     if m.name not in unclaimed_names:
                         notify_actions.append(("unclaim", m.name))
                         unclaimed_names.add(m.name)
+        withdrawn_names: set[str] = set()
+        for p in pods:
+            if (
+                self_v6 in paused_srcs.get(p.v6, _EMPTY_V6)
+                or (STATE_DIR / "paused" / p.name).exists()
+                or (STATE_DIR / "waking" / p.name).exists()
+            ):
+                if p.name not in withdrawn_names:
+                    notify_actions.append(("withdraw", p.name))
+                    withdrawn_names.add(p.name)
+        ungranted_names: set[str] = set()
+        grants_dir = STATE_DIR / "grants"
+        if grants_dir.is_dir():
+            for gf in sorted(grants_dir.iterdir()):
+                if gf.is_file() and gf.name not in ungranted_names:
+                    notify_actions.append(("ungrant", gf.name))
+                    ungranted_names.add(gf.name)
+        for p in pods:
+            if self_v6 in grant_votes.get(p.v6, {}) and p.name not in ungranted_names:
+                notify_actions.append(("ungrant", p.name))
+                ungranted_names.add(p.name)
         state.claiming_since_ms.clear()
         return ReconcilePlan(
             systemd_actions=systemd_actions,
@@ -1807,6 +1955,8 @@ def compute_reconcile_plan(
     owners: dict[str, IPv6Address] = {}
     bundle_owners: dict[str, IPv6Address] = {}
     held_bundles: set[str] = set()
+    newly_paused: set[str] = set()
+    anchor_set = set(anchors)
 
     # Pass 1 & 1b: Existing active owners and ungraceful vs graceful release tracking
     for b in bundles:
@@ -1833,6 +1983,13 @@ def compute_reconcile_plan(
             if not is_stopped and not winner_vetoed:
                 for m in b.members:
                     owners[m.name] = winner
+            elif winner == self_v6:
+                for m in b.members:
+                    if (
+                        self_v6 in paused_srcs.get(m.v6, _EMPTY_V6)
+                        or (STATE_DIR / "paused" / m.name).exists()
+                    ):
+                        notify_actions.append(("withdraw", m.name))
             _cancel_claim(b)
         else:
             prev = state.observed_owners.get(b.bundle_id)
@@ -1840,6 +1997,7 @@ def compute_reconcile_plan(
                 if (
                     is_stopped
                     or prev in drained_nodes
+                    or prev in (fenced_hosts or _EMPTY_V6)
                     or any(prev in veto_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
                 ):
                     state.observed_owners.pop(b.bundle_id, None)
@@ -1853,13 +2011,13 @@ def compute_reconcile_plan(
                     if elapsed < timing.takeover_hold_ms:
                         held_bundles.add(b.bundle_id)
                         rem_hold = timing.takeover_hold_ms - elapsed
-                        next_wakeup_ms = min(next_wakeup_ms, max(100, min(1000, rem_hold)))
+                        next_wakeup_ms = min(next_wakeup_ms, max(50, rem_hold))
                         _cancel_claim(b)
                     else:
                         state.observed_owners.pop(b.bundle_id, None)
                         state.ungraceful_lost_ms.pop(b.bundle_id, None)
 
-    # Pass 2: Deterministic placement & two-phase CLAIM_INTENT barrier
+    # Pass 2: Deterministic placement & event-sourced CLAIM_GRANT / CLAIM_INTENT barrier
     for b in bundles:
         root = b.members[0]
         is_stopped = any(m.v6 in stopped_pods for m in b.members)
@@ -1887,7 +2045,68 @@ def compute_reconcile_plan(
             and nodes[h].rem_mem >= b.total_mem_16m
             and nodes[h].rem_cpu >= b.total_cpu_pct
         ]
-        if valid_claimants:
+        if timing.use_anchor_grants and timing.intent_ms <= 0:
+            epoch = max(
+                state.bundle_epochs.get(b.bundle_id, 1),
+                max((ep for _, ep in grant_votes.get(root.v6, {}).values()), default=1),
+            )
+            state.bundle_epochs[b.bundle_id] = epoch
+            if valid_claimants:
+                claim_winner = min(valid_claimants, key=int)
+                nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
+                bundle_owners[b.bundle_id] = claim_winner
+                if self_v6 in anchor_set and claim_winner in slot_of:
+                    existing = grant_votes.get(root.v6, {}).get(self_v6)
+                    if existing is None or existing[1] < epoch:
+                        notify_actions.append(
+                            ("grant", f"{root.name}:{slot_of[claim_winner]}:{epoch}")
+                        )
+                if self_v6 in valid_claimants and self_v6 in slot_of:
+                    my_slot = slot_of[self_v6]
+                    grant_count = sum(
+                        1
+                        for a in anchors
+                        if grant_votes.get(root.v6, {}).get(a) == (my_slot, epoch)
+                    )
+                    if 2 * grant_count > len(anchors):
+                        act = "pause" if b.startup == "sleep" else "announce"
+                        for m in b.members:
+                            owners[m.name] = self_v6
+                            notify_actions.append((act, m.name))
+                            notify_actions.append(("unclaim", m.name))
+                            if act == "pause":
+                                newly_paused.add(m.name)
+                        state.claiming_since_ms.pop(b.bundle_id, None)
+                        state.observed_owners[b.bundle_id] = self_v6
+                elif claim_winner != self_v6:
+                    _cancel_claim(b)
+            else:
+                _cancel_claim(b)
+                if self_v6 in anchor_set and (
+                    self_v6 in grant_votes.get(root.v6, {})
+                    or (STATE_DIR / "grants" / root.name).exists()
+                ):
+                    epoch += 1
+                    state.bundle_epochs[b.bundle_id] = epoch
+                    notify_actions.append(("ungrant", root.name))
+
+                candidates = [
+                    nodes[h]
+                    for h in allowed_hosts
+                    if nodes[h].rem_mem >= b.total_mem_16m and nodes[h].rem_cpu >= b.total_cpu_pct
+                ]
+                winner_st = min(candidates, default=None)
+                if winner_st is not None:
+                    winner_st.deduct(b.total_mem_16m, b.total_cpu_pct)
+                    bundle_owners[b.bundle_id] = winner_st.addr
+                    if winner_st.addr == self_v6:
+                        for m in b.members:
+                            notify_actions.append(("claim", m.name))
+                        if self_v6 in anchor_set and self_v6 in slot_of:
+                            notify_actions.append(
+                                ("grant", f"{root.name}:{slot_of[self_v6]}:{epoch}")
+                            )
+        elif valid_claimants:
             claim_winner = min(valid_claimants, key=int)
             nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
             bundle_owners[b.bundle_id] = claim_winner
@@ -1898,10 +2117,13 @@ def compute_reconcile_plan(
                     state.claiming_since_ms[b.bundle_id] = since
                 elapsed = now_ms - since
                 if elapsed >= timing.intent_ms:
+                    act = "pause" if b.startup == "sleep" else "announce"
                     for m in b.members:
                         owners[m.name] = self_v6
-                        notify_actions.append(("announce", m.name))
+                        notify_actions.append((act, m.name))
                         notify_actions.append(("unclaim", m.name))
+                        if act == "pause":
+                            newly_paused.add(m.name)
                     state.claiming_since_ms.pop(b.bundle_id, None)
                     state.observed_owners[b.bundle_id] = self_v6
                 else:
@@ -1923,9 +2145,12 @@ def compute_reconcile_plan(
                 bundle_owners[b.bundle_id] = winner_st.addr
                 if winner_st.addr == self_v6:
                     if timing.intent_ms <= 0:
+                        act = "pause" if b.startup == "sleep" else "announce"
                         for m in b.members:
                             owners[m.name] = self_v6
-                            notify_actions.append(("announce", m.name))
+                            notify_actions.append((act, m.name))
+                            if act == "pause":
+                                newly_paused.add(m.name)
                         state.observed_owners[b.bundle_id] = self_v6
                     else:
                         state.claiming_since_ms[b.bundle_id] = now_ms
@@ -1938,11 +2163,20 @@ def compute_reconcile_plan(
     for p in pods:
         p_stopped = p.v6 in stopped_pods
         p_ready = bool(ready_srcs.get(p.v6)) and not p_stopped
+        is_local_paused = (
+            p.name in newly_paused
+            or (STATE_DIR / "paused" / p.name).exists()
+            or (
+                self_v6 in paused_srcs.get(p.v6, _EMPTY_V6)
+                and not (STATE_DIR / "waking" / p.name).exists()
+            )
+        )
         p_elect = (
             not p_stopped
             and not p.masked
             and not p.failed
             and owners.get(p.name) == self_v6
+            and not is_local_paused
         )
         systemd_actions.append(("start" if p_ready else "stop", f"mesh-ready@{p.name}.target"))
         systemd_actions.append(("start" if p_elect else "stop", f"mesh-elect@{p.name}.target"))
@@ -1966,6 +2200,8 @@ def _index_safi_rib(
     dict[IPv6Address, set[IPv6Address]],
     dict[IPv6Address, set[IPv6Address]],
     set[IPv6Address],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, dict[IPv6Address, tuple[int, int]]],
 ]:
     drained_nodes: set[IPv6Address] = {
         r.src
@@ -1996,6 +2232,8 @@ def _index_safi_rib(
     owned_srcs: dict[IPv6Address, set[IPv6Address]] = {}
     ready_srcs: dict[IPv6Address, set[IPv6Address]] = {}
     stopped_pods: set[IPv6Address] = set()
+    paused_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    grant_votes: dict[IPv6Address, dict[IPv6Address, tuple[int, int]]] = {}
 
     for r in rules:
         if r.svc != ServiceKind.POD_RECORD or r.src not in live_hosts:
@@ -2009,11 +2247,19 @@ def _index_safi_rib(
                 intent_srcs.setdefault(r.dst, set()).add(r.src)
             case PodWireState.OWNED_RUNNING:
                 owned_srcs.setdefault(r.dst, set()).add(r.src)
+            case PodWireState.OWNED_PAUSED:
+                paused_srcs.setdefault(r.dst, set()).add(r.src)
+                owned_srcs.setdefault(r.dst, set()).add(r.src)
             case PodWireState.READY:
                 ready_srcs.setdefault(r.dst, set()).add(r.src)
                 owned_srcs.setdefault(r.dst, set()).add(r.src)
             case PodWireState.STOPPED:
                 stopped_pods.add(r.dst)
+            case PodWireState.CLAIM_GRANT:
+                by_anchor = grant_votes.setdefault(r.dst, {})
+                prev_g = by_anchor.get(r.src)
+                if prev_g is None or prev_g[1] <= r.cpu_pct:
+                    by_anchor[r.src] = (r.mem_16m, r.cpu_pct)
 
     return (
         drained_nodes,
@@ -2025,6 +2271,8 @@ def _index_safi_rib(
         owned_srcs,
         ready_srcs,
         stopped_pods,
+        paused_srcs,
+        grant_votes,
     )
 
 
@@ -2046,6 +2294,8 @@ def marshal_cluster_status(
         owned_srcs,
         ready_srcs,
         stopped_pods,
+        paused_srcs,
+        _grant_votes,
     ) = _index_safi_rib(rules)
 
     anchor_set = set(anchors)
@@ -2099,12 +2349,14 @@ def marshal_cluster_status(
         | set(intent_srcs)
         | set(owned_srcs)
         | set(ready_srcs)
+        | set(paused_srcs)
         | stopped_pods
     )
     pods_out: list[dict[str, Any]] = []
     for dst in sorted(all_pod_v6s, key=int):
         owners = sorted(owned_srcs.get(dst, set()), key=int)
         ready_on = sorted(ready_srcs.get(dst, set()), key=int)
+        paused_on = sorted(paused_srcs.get(dst, set()), key=int)
         claiming = sorted(intent_srcs.get(dst, set()), key=int)
         vetoed_set = veto_srcs.get(dst, set())
         eligible_set = eligible_srcs.get(dst, set()) - vetoed_set
@@ -2121,6 +2373,8 @@ def marshal_cluster_status(
                 phase = "draining"
             elif primary in ready_srcs.get(dst, set()):
                 phase = "ready"
+            elif primary in paused_srcs.get(dst, set()):
+                phase = "paused"
             else:
                 phase = "running"
         elif claiming:
@@ -2134,6 +2388,7 @@ def marshal_cluster_status(
             "phase": phase,
             "owners": [str(h) for h in owners],
             "ready_on": [str(h) for h in ready_on],
+            "paused_on": [str(h) for h in paused_on],
             "claiming": [str(h) for h in claiming],
             "eligible": [str(h) for h in eligible_sorted],
             "vetoed": [str(h) for h in vetoed_sorted],
@@ -2509,8 +2764,317 @@ def sync_mesh_firewall(cfg: dict[str, Any]) -> None:
         )
 
 
+def _targets_active_without_stop_job(*targets: str) -> bool:
+    if not targets:
+        return True
+    try:
+        proc = subprocess.run(
+            ["/bin/systemctl", "show", "-p", "ActiveState", "-p", "Job", "--", *targets],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False
+    records: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for raw_line in [*(getattr(proc, "stdout", "") or "").splitlines(), ""]:
+        line = raw_line.strip()
+        if not line:
+            if cur:
+                records.append(cur)
+                cur = {}
+            continue
+        k, sep, v = line.partition("=")
+        if sep:
+            cur[k.strip()] = v.strip()
+    if len(records) != len(targets):
+        return False
+    return all(
+        rec.get("ActiveState") == "active" and rec.get("Job", "") == ""
+        for rec in records
+    )
+
+
+def _ensure_wake_ip_rules() -> None:
+    ip_bin = shutil.which("ip") or "/usr/sbin/ip"
+    for fam in ("-4", "-6"):
+        chk = subprocess.run(
+            [ip_bin, fam, "rule", "list", "pref", WAKE_ROUTE_TABLE],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        out = getattr(chk, "stdout", "") or ""
+        if chk.returncode == 0 and f"lookup {WAKE_ROUTE_TABLE}" in out:
+            continue
+        subprocess.run(
+            [ip_bin, fam, "rule", "add", "pref", WAKE_ROUTE_TABLE, "lookup", WAKE_ROUTE_TABLE],
+            check=False,
+            timeout=5,
+        )
+
+
+def _normalize_wake_cidr(raw: str) -> tuple[str, str] | None:
+    s = raw.strip()
+    if not s:
+        return None
+    addr_part, sep, prefix_part = s.partition("/")
+    if ":" in addr_part:
+        fam = "-6"
+        default_pfx = "128"
+    else:
+        fam = "-4"
+        default_pfx = "32"
+    pfx = prefix_part if (sep and prefix_part) else default_pfx
+    return fam, f"{addr_part}/{pfx}"
+
+
+def _sync_pod_wake_routes(meta: PodSpec, *, install: bool) -> None:
+    if not meta.wake_vips:
+        return
+    ip_bin = shutil.which("ip") or "/usr/sbin/ip"
+    for raw_vip in meta.wake_vips:
+        norm = _normalize_wake_cidr(raw_vip)
+        if norm is None:
+            continue
+        fam, cidr = norm
+        if install:
+            cmd = [
+                ip_bin, fam, "route", "replace", "blackhole", cidr,
+                "table", WAKE_ROUTE_TABLE, "proto", WAKE_ROUTE_TABLE, "metric", "100",
+            ]
+        else:
+            cmd = [
+                ip_bin, fam, "route", "del", "blackhole", cidr,
+                "table", WAKE_ROUTE_TABLE, "proto", WAKE_ROUTE_TABLE, "metric", "100",
+            ]
+        subprocess.run(cmd, capture_output=True, check=False, timeout=5)
+
+
+def _parse_wake_port_match(raw_port: str) -> str:
+    tok = raw_port.strip().lower()
+    if not tok:
+        return ""
+    if "/" in tok:
+        proto, _, dport = tok.partition("/")
+    elif ":" in tok:
+        proto, _, dport = tok.partition(":")
+    else:
+        proto, dport = "tcp", tok
+    if proto not in ("tcp", "udp") or not re.fullmatch(r"[0-9]{1,5}(?::[0-9]{1,5})?", dport):
+        return ""
+    return f"-p {proto} -m {proto} --dport {dport}"
+
+
+def sync_wake_firewall(pods: list[PodSpec] | None = None) -> None:
+    search_path = f"{os.environ.get('PATH', '')}:/usr/sbin:/sbin"
+    paused_dir = STATE_DIR / "paused"
+    paused_names = {p.name for p in paused_dir.iterdir() if p.is_file()} if paused_dir.is_dir() else set()
+    if pods is None:
+        if paused_names:
+            pods = [m for pname in sorted(paused_names) if (m := parse_unit_file_metadata(pname, check_failed=False)) is not None]
+        else:
+            pods = []
+
+    rules_by_fam: dict[str, list[str]] = {"-4": [], "-6": []}
+    for p in pods:
+        uname = _unit_stem(p.name)
+        if uname not in paused_names or not p.wake_vips:
+            continue
+        if not re.fullmatch(r"pod-mesh-[A-Za-z0-9_.@-]{1,50}", uname):
+            continue
+        port_matches = [pm for wp in p.wake_ports if (pm := _parse_wake_port_match(wp))] or [""]
+        for raw_vip in p.wake_vips:
+            norm = _normalize_wake_cidr(raw_vip)
+            if norm is None:
+                continue
+            fam, cidr = norm
+            for pm in port_matches:
+                pm_clause = f" {pm}" if pm else ""
+                rules_by_fam[fam].append(
+                    f"-A {WAKE_FW_CHAIN} -d {cidr}{pm_clause} "
+                    f"-m limit --limit 1/sec --limit-burst 1 "
+                    f"-j NFLOG --nflog-group {WAKE_NFLOG_GROUP} "
+                    f"--nflog-size 1 --nflog-prefix \"{uname}\""
+                )
+
+    for fam, restore_name, ipt_name in (
+        ("-4", "iptables-restore", "iptables"),
+        ("-6", "ip6tables-restore", "ip6tables"),
+    ):
+        restore_bin = shutil.which(restore_name, path=search_path)
+        ipt_bin = shutil.which(ipt_name, path=search_path)
+        if not restore_bin or not ipt_bin:
+            continue
+        payload = "\n".join([
+            "*raw",
+            f":{WAKE_FW_CHAIN} - [0:0]",
+            f"-F {WAKE_FW_CHAIN}",
+            *rules_by_fam[fam],
+            "COMMIT",
+            "",
+        ])
+        subprocess.run(
+            [restore_bin, "-w", "--noflush"],
+            input=payload,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        if rules_by_fam[fam]:
+            jump_chk = subprocess.run(
+                [ipt_bin, "-t", "raw", "-w", "-C", "PREROUTING", "-j", WAKE_FW_CHAIN],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            if jump_chk.returncode != 0:
+                subprocess.run(
+                    [ipt_bin, "-t", "raw", "-w", "-I", "PREROUTING", "1", "-j", WAKE_FW_CHAIN],
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+
+
+def _nla_pack(nla_type: int, payload: bytes) -> bytes:
+    nla_len = 4 + len(payload)
+    pad = (4 - (nla_len % 4)) % 4
+    return struct.pack("=HH", nla_len, nla_type) + payload + (b"\x00" * pad)
+
+
+def _open_nflog_wake_socket(group: int = WAKE_NFLOG_GROUP) -> socket.socket:
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)  # NETLINK_NETFILTER
+    try:
+        sock.settimeout(2.0)
+        sock.bind((0, 0))
+        nfgen = struct.pack("=BBH", 0, 0, socket.htons(group))
+        attrs = (
+            _nla_pack(1, struct.pack("=B", 1))  # NFULA_CFG_CMD -> NFULNL_CFG_CMD_BIND
+            + _nla_pack(2, struct.pack("!IBB", 0, 1, 0))  # NFULA_CFG_MODE -> NFULNL_COPY_META
+        )
+        body = nfgen + attrs
+        nlhdr = struct.pack("=IHHII", 16 + len(body), (4 << 8) | 1, 0x05, 1, 0)
+        sock.sendall(nlhdr + body)
+        ack = sock.recv(4096)
+        if len(ack) < 20:
+            raise OSError("Short netlink ACK from NFLOG bind")
+        _, msg_type, _, _, _ = struct.unpack_from("=IHHII", ack, 0)
+        if msg_type == 2:  # NLMSG_ERROR
+            err = struct.unpack_from("=i", ack, 16)[0]
+            if err != 0:
+                raise OSError(-err, os.strerror(-err))
+        sock.setsockopt(270, 5, 1)  # SOL_NETLINK, NETLINK_NO_ENOBUFS
+        sock.setblocking(False)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _drain_nflog_wake_units(sock: socket.socket) -> list[str]:
+    units: list[str] = []
+    seen: set[str] = set()
+    while True:
+        try:
+            data = sock.recv(65536)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+        if not data:
+            break
+        off = 0
+        while off + 16 <= len(data):
+            nlmsg_len, nlmsg_type, _, _, _ = struct.unpack_from("=IHHII", data, off)
+            if nlmsg_len < 16 or off + nlmsg_len > len(data):
+                break
+            if nlmsg_type == ((4 << 8) | 0) and nlmsg_len >= 20:
+                aoff = off + 20
+                end = off + nlmsg_len
+                while aoff + 4 <= end:
+                    nla_len, nla_type = struct.unpack_from("=HH", data, aoff)
+                    if nla_len < 4 or aoff + nla_len > end:
+                        break
+                    if (nla_type & 0x3FFF) == 10:  # NFULA_PREFIX
+                        raw_pfx = data[aoff + 4 : aoff + nla_len].split(b"\x00", 1)[0]
+                        pfx = raw_pfx.decode("utf-8", errors="ignore").strip()
+                        if pfx.startswith("pod-mesh-"):
+                            stem = _unit_stem(pfx)
+                            if stem not in seen:
+                                seen.add(stem)
+                                units.append(stem)
+                    aoff += (nla_len + 3) & ~3
+            off += (nlmsg_len + 3) & ~3
+    return units
+
+
+def _open_inotify_watches(paths: Iterable[Path]) -> tuple[int, list[int]] | None:
+    try:
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+        except OSError:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        if hasattr(libc, "inotify_init1"):
+            fd = int(libc.inotify_init1(0o4000 | 0o2000000))  # IN_NONBLOCK | IN_CLOEXEC
+        elif hasattr(libc, "inotify_init"):
+            fd = int(libc.inotify_init())
+            if fd >= 0:
+                os.set_blocking(fd, False)
+        else:
+            return None
+        if fd < 0:
+            return None
+        # IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE | IN_ATTRIB | IN_MODIFY
+        mask = 0x000003CE
+        wds: list[int] = []
+        for p in paths:
+            if p.is_dir():
+                wd = int(libc.inotify_add_watch(fd, os.fsencode(str(p)), mask))
+                if wd >= 0:
+                    wds.append(wd)
+        if not wds:
+            os.close(fd)
+            return None
+        return fd, wds
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _drain_inotify_fd(fd: int) -> bool:
+    saw_event = False
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+        if not chunk:
+            break
+        saw_event = True
+    return saw_event
+
+
+def _resolve_bundle_members(unit_prefix: str) -> list[PodSpec]:
+    stem = _unit_stem(unit_prefix)
+    pods = discover_all_mesh_pods()
+    for b in build_pod_bundles(pods):
+        if any(m.name == stem for m in b.members):
+            return list(b.members)
+    meta = parse_unit_file_metadata(stem, check_failed=False)
+    return [meta] if meta is not None else []
+
+
 def cmd_sync_firewall() -> None:
     sync_mesh_firewall(load_mesh_config())
+    sync_wake_firewall()
 
 
 def cmd_bootstrap() -> None:
@@ -2608,6 +3172,8 @@ def cmd_bootstrap() -> None:
         timeout=5,
     )
     sync_mesh_firewall(cfg)
+    _ensure_wake_ip_rules()
+    sync_wake_firewall()
     subprocess.run(["/bin/systemctl", "daemon-reload"], check=True, timeout=15)
 
     if restart_node_socket:
@@ -2643,10 +3209,30 @@ def _resolve_unit_v6(unit_prefix: str, explicit_v6: str = "") -> str:
     return ""
 
 
+def _send_notify_dgram(msg: str) -> None:
+    if not NOTIFY_SOCK.exists():
+        return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        try:
+            s.setblocking(False)
+            s.sendto(msg.encode("utf-8"), str(NOTIFY_SOCK))
+        except OSError:
+            pass
+
+
 def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
     _ensure_state_dirs()
-    unit_prefix = _unit_stem(target)
+    grant_slot = 0
+    grant_epoch = 0
+    if action == "grant" and ":" in target:
+        raw_unit, slot_s, epoch_s = target.split(":", 2)
+        unit_prefix = _unit_stem(raw_unit)
+        grant_slot = int(slot_s)
+        grant_epoch = int(epoch_s)
+    else:
+        unit_prefix = _unit_stem(target)
     v6 = _resolve_unit_v6(unit_prefix, explicit_v6)
+    dgram_msg: str | None = None
 
     match action:
         case "stop-cluster":
@@ -2662,6 +3248,10 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
         case "ready":
             if v6:
                 atomic_write_text(STATE_DIR / "ready" / unit_prefix, v6, mode=0o600)
+            (STATE_DIR / "waking" / unit_prefix).unlink(missing_ok=True)
+            meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
+            if meta is not None:
+                _sync_pod_wake_routes(meta, install=False)
         case "unready":
             (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
         case "claim":
@@ -2669,9 +3259,147 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
                 atomic_write_text(STATE_DIR / "claiming" / unit_prefix, v6, mode=0o600)
         case "unclaim":
             (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
+        case "grant":
+            if v6:
+                grant_file = STATE_DIR / "grants" / unit_prefix
+                prev_grant: tuple[int, int] | None = None
+                if grant_file.is_file():
+                    try:
+                        gparts = grant_file.read_text(encoding="utf-8").strip().split()
+                        if len(gparts) >= 3:
+                            prev_grant = (int(gparts[1]), int(gparts[2]))
+                    except (OSError, ValueError):
+                        prev_grant = None
+                atomic_write_text(grant_file, f"{v6} {grant_slot} {grant_epoch}", mode=0o600)
+                if prev_grant is not None and prev_grant != (grant_slot, grant_epoch):
+                    dgram_msg = f"grant {unit_prefix} {v6} {grant_slot} {grant_epoch} {prev_grant[0]} {prev_grant[1]}"
+                else:
+                    dgram_msg = f"grant {unit_prefix} {v6} {grant_slot} {grant_epoch}"
+        case "ungrant":
+            grant_file = STATE_DIR / "grants" / unit_prefix
+            old_v6 = v6
+            old_slot = grant_slot
+            old_epoch = grant_epoch
+            has_old = False
+            if grant_file.is_file():
+                try:
+                    gparts = grant_file.read_text(encoding="utf-8").strip().split()
+                    if len(gparts) >= 3:
+                        old_v6 = canon_ipv6(gparts[0])
+                        old_slot = int(gparts[1])
+                        old_epoch = int(gparts[2])
+                        has_old = True
+                except (OSError, AddressValueError, ValueError):
+                    has_old = False
+                grant_file.unlink(missing_ok=True)
+            if has_old and old_v6:
+                dgram_msg = f"ungrant {unit_prefix} {old_v6} {old_slot} {old_epoch}"
+            else:
+                return
+        case "pause":
+            members = _resolve_bundle_members(unit_prefix)
+            if not members:
+                if v6:
+                    (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
+                    (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
+                    (STATE_DIR / "waking" / unit_prefix).unlink(missing_ok=True)
+                    atomic_write_text(STATE_DIR / "paused" / unit_prefix, v6, mode=0o600)
+                    subprocess.run(
+                        ["/bin/systemctl", "stop", "--no-block", f"mesh-elect@{unit_prefix}.target"],
+                        check=False,
+                        timeout=5,
+                    )
+                    sync_wake_firewall()
+                    _send_notify_dgram(f"pause {unit_prefix} {v6}")
+                return
+            for m in members:
+                (STATE_DIR / "ready" / m.name).unlink(missing_ok=True)
+                (STATE_DIR / "claiming" / m.name).unlink(missing_ok=True)
+                (STATE_DIR / "waking" / m.name).unlink(missing_ok=True)
+                atomic_write_text(STATE_DIR / "paused" / m.name, str(m.v6), mode=0o600)
+                _sync_pod_wake_routes(m, install=True)
+            subprocess.run(
+                ["/bin/systemctl", "stop", "--no-block", *(f"mesh-elect@{m.name}.target" for m in members)],
+                check=False,
+                timeout=5,
+            )
+            sync_wake_firewall()
+            for m in members:
+                _send_notify_dgram(f"pause {m.name} {m.v6}")
+            return
+        case "wake":
+            if (STATE_DIR / "drained").exists():
+                return
+            if not _targets_active_without_stop_job("mesh-quorum.target"):
+                return
+            members = _resolve_bundle_members(unit_prefix)
+            if not members:
+                if (STATE_DIR / "vetoed" / unit_prefix).exists() or (STATE_DIR / "stopped" / unit_prefix).exists():
+                    return
+                try:
+                    os.replace(STATE_DIR / "paused" / unit_prefix, STATE_DIR / "waking" / unit_prefix)
+                except FileNotFoundError:
+                    return
+                sync_wake_firewall()
+                subprocess.run(
+                    ["/bin/systemctl", "start", "--no-block", f"mesh-elect@{unit_prefix}.target"],
+                    check=False,
+                    timeout=5,
+                )
+                _send_notify_dgram(f"announce {unit_prefix} {v6}".strip() if v6 else f"announce {unit_prefix}")
+                return
+            woken: list[PodSpec] = []
+            for m in members:
+                if (STATE_DIR / "vetoed" / m.name).exists() or (STATE_DIR / "stopped" / m.name).exists():
+                    for wm in woken:
+                        try:
+                            os.replace(STATE_DIR / "waking" / wm.name, STATE_DIR / "paused" / wm.name)
+                        except OSError:
+                            pass
+                    return
+                try:
+                    os.replace(STATE_DIR / "paused" / m.name, STATE_DIR / "waking" / m.name)
+                    woken.append(m)
+                except FileNotFoundError:
+                    if m.name == unit_prefix or not woken:
+                        for wm in woken:
+                            try:
+                                os.replace(STATE_DIR / "waking" / wm.name, STATE_DIR / "paused" / wm.name)
+                            except OSError:
+                                pass
+                        return
+            if not woken:
+                return
+            sync_wake_firewall()
+            subprocess.run(
+                ["/bin/systemctl", "start", "--no-block", *(f"mesh-elect@{m.name}.target" for m in woken)],
+                check=False,
+                timeout=5,
+            )
+            for m in woken:
+                _send_notify_dgram(f"announce {m.name} {m.v6}")
+            return
         case "withdraw":
+            meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
+            if (
+                meta is not None
+                and meta.startup == "sleep"
+                and os.environ.get("SERVICE_RESULT", "") == "success"
+                and os.environ.get("EXIT_CODE", "exited") in ("", "exited")
+                and not (STATE_DIR / "vetoed" / unit_prefix).exists()
+                and not (STATE_DIR / "stopped" / unit_prefix).exists()
+                and not (STATE_DIR / "drained").exists()
+                and _targets_active_without_stop_job("mesh-quorum.target", f"mesh-elect@{unit_prefix}.target")
+            ):
+                cmd_notify("pause", unit_prefix, v6)
+                return
             (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
             (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
+            (STATE_DIR / "paused" / unit_prefix).unlink(missing_ok=True)
+            (STATE_DIR / "waking" / unit_prefix).unlink(missing_ok=True)
+            if meta is not None:
+                _sync_pod_wake_routes(meta, install=False)
+            sync_wake_firewall()
         case "drain-node":
             atomic_write_text(STATE_DIR / "drained", "1", mode=0o600)
         case "undrain-node":
@@ -2679,14 +3407,9 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
         case _:
             pass
 
-    if NOTIFY_SOCK.exists():
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
-            try:
-                s.setblocking(False)
-                msg = f"{action} {unit_prefix} {v6}".strip() if v6 else f"{action} {unit_prefix}"
-                s.sendto(msg.encode("utf-8"), str(NOTIFY_SOCK))
-            except OSError:
-                pass
+    if dgram_msg is None:
+        dgram_msg = f"{action} {unit_prefix} {v6}".strip() if v6 else f"{action} {unit_prefix}"
+    _send_notify_dgram(dgram_msg)
 
 
 def cmd_evict(target: str) -> None:
@@ -2876,6 +3599,18 @@ def run_health_probe(
     return True
 
 
+def _wait_health_event(
+    stop_event: Any,
+    wake_event: threading.Event | None,
+    timeout_sec: float,
+) -> None:
+    if wake_event is None:
+        stop_event.wait(timeout=timeout_sec)
+        return
+    wake_event.wait(timeout=timeout_sec)
+    wake_event.clear()
+
+
 def cmd_health(target: str) -> None:
     unit_prefix = _unit_stem(target)
     cfg = load_mesh_config()
@@ -2905,12 +3640,96 @@ def cmd_health(target: str) -> None:
         return
 
     stop_event = threading.Event()
+    use_event_monitors = (
+        type(stop_event) is _REAL_THREADING_EVENT
+        and bool(health_apps or health_bgp_afi)
+    )
+    wake_event = _REAL_THREADING_EVENT() if use_event_monitors else None
 
     def _handle_signal(_signum: int, _frame: Any) -> None:
         stop_event.set()
+        if wake_event is not None:
+            wake_event.set()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
+
+    dbus_proc: subprocess.Popen[str] | None = None
+    inner_bmp_sock: socket.socket | None = None
+    if use_event_monitors and wake_event is not None:
+        if health_apps:
+            try:
+                dbus_proc = subprocess.Popen(
+                    ["/usr/bin/busctl", "-M", unit_prefix, "monitor", "--json=short", "org.freedesktop.systemd1"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                def _dbus_pump(proc: subprocess.Popen[str], ev: threading.Event) -> None:
+                    try:
+                        if proc.stdout is not None:
+                            for _ln in proc.stdout:
+                                ev.set()
+                                if stop_event.is_set():
+                                    break
+                    except OSError:
+                        pass
+                threading.Thread(target=_dbus_pump, args=(dbus_proc, wake_event), daemon=True).start()
+            except OSError:
+                dbus_proc = None
+
+        inner_bmp_listen = str(cfg.get("health_bgp_bmp_listen") or "").strip()
+        if health_bgp_afi and inner_bmp_listen:
+            try:
+                inner_bmp_sock = _open_bmp_listen_socket(inner_bmp_listen)
+                def _bmp_pump(lsock: socket.socket, ev: threading.Event) -> None:
+                    try:
+                        with selectors.DefaultSelector() as bsel:
+                            bsel.register(lsock, selectors.EVENT_READ, "accept")
+                            bclients: dict[int, tuple[socket.socket, bytearray]] = {}
+                            while not stop_event.is_set():
+                                for key, _ in bsel.select(timeout=1.0):
+                                    if key.data == "accept":
+                                        try:
+                                            conn, _ = lsock.accept()
+                                            conn.setblocking(False)
+                                            bclients[conn.fileno()] = (conn, bytearray())
+                                            bsel.register(conn, selectors.EVENT_READ, "client")
+                                        except OSError:
+                                            pass
+                                    else:
+                                        conn = key.fileobj
+                                        assert isinstance(conn, socket.socket)
+                                        cfd = conn.fileno()
+                                        _, cbuf = bclients[cfd]
+                                        closed = False
+                                        try:
+                                            while True:
+                                                chunk = conn.recv(65536)
+                                                if not chunk:
+                                                    closed = True
+                                                    break
+                                                cbuf.extend(chunk)
+                                        except BlockingIOError:
+                                            pass
+                                        except OSError:
+                                            closed = True
+                                        try:
+                                            if cbuf:
+                                                need_r, _, _ = consume_bmp_events(cbuf)
+                                                if need_r:
+                                                    ev.set()
+                                        except ValueError:
+                                            closed = True
+                                        if closed:
+                                            bsel.unregister(conn)
+                                            bclients.pop(cfd, None)
+                                            conn.close()
+                    except OSError:
+                        pass
+                threading.Thread(target=_bmp_pump, args=(inner_bmp_sock, wake_event), daemon=True).start()
+            except OSError:
+                inner_bmp_sock = None
 
     started_ms = mono_ms()
     is_ready = False
@@ -2922,33 +3741,49 @@ def cmd_health(target: str) -> None:
     )
     _sd_notify(f"READY=1\nWATCHDOG_USEC={wd_usec}")
 
-    while not stop_event.is_set():
-        probe_ok = run_health_probe(unit_prefix, meta, probe_timeout_sec, run_vol=frr_run_vol)
+    try:
+        while not stop_event.is_set():
+            probe_ok = run_health_probe(unit_prefix, meta, probe_timeout_sec, run_vol=frr_run_vol)
 
-        if stop_event.is_set():
-            break
+            if stop_event.is_set():
+                break
 
-        if probe_ok:
-            consec_failures = 0
-            if not is_ready:
-                is_ready = True
-                has_ever_been_ready = True
-                cmd_notify("ready", unit_prefix)
-        else:
-            if is_ready:
-                is_ready = False
-                cmd_notify("unready", unit_prefix)
-            if has_ever_been_ready:
-                consec_failures += 1
-                if consec_failures >= fail_threshold:
+            if probe_ok:
+                consec_failures = 0
+                if not is_ready:
+                    is_ready = True
+                    has_ever_been_ready = True
+                    cmd_notify("ready", unit_prefix)
+            else:
+                if is_ready:
+                    is_ready = False
+                    cmd_notify("unready", unit_prefix)
+                if has_ever_been_ready:
+                    consec_failures += 1
+                    if consec_failures >= fail_threshold:
+                        cmd_evict(unit_prefix)
+                        return
+                elif (mono_ms() - started_ms) >= startup_grace_ms:
                     cmd_evict(unit_prefix)
                     return
-            elif (mono_ms() - started_ms) >= startup_grace_ms:
-                cmd_evict(unit_prefix)
-                return
 
-        _sd_notify("WATCHDOG=1")
-        stop_event.wait(timeout=max(0.2, interval_ms / 1000.0))
+            _sd_notify("WATCHDOG=1")
+            _wait_health_event(stop_event, wake_event, max(0.2, interval_ms / 1000.0))
+    finally:
+        if dbus_proc is not None:
+            try:
+                dbus_proc.terminate()
+                dbus_proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    dbus_proc.kill()
+                except OSError:
+                    pass
+        if inner_bmp_sock is not None:
+            try:
+                inner_bmp_sock.close()
+            except OSError:
+                pass
 
     if is_ready:
         cmd_notify("unready", unit_prefix)
@@ -3026,12 +3861,14 @@ def cmd_speak() -> None:
         check=False,
         timeout=5,
     )
+    active_running_names: set[str] = set()
     if active_proc.returncode == 0:
         for line in active_proc.stdout.splitlines():
             parts = line.split()
             if not parts:
                 continue
             p_pref = _unit_stem(parts[0])
+            active_running_names.add(p_pref)
             meta = pods_by_name.get(p_pref) or parse_unit_file_metadata(p_pref, check_failed=False)
             if meta is not None:
                 if not _send(ServiceKind.POD_RECORD, meta.v6, PodWireState.OWNED_RUNNING):
@@ -3041,12 +3878,15 @@ def cmd_speak() -> None:
                         return
 
     for sub, st_code in (
+        ("paused", PodWireState.OWNED_PAUSED),
         ("claiming", PodWireState.CLAIM_INTENT),
         ("stopped", PodWireState.STOPPED),
         ("vetoed", PodWireState.VETOED),
     ):
         for fpath in sorted((STATE_DIR / sub).glob("*")):
             if sub == "vetoed" and fpath.name in advertised_veto_names:
+                continue
+            if sub == "paused" and fpath.name in active_running_names:
                 continue
             try:
                 raw_v6 = fpath.read_text(encoding="utf-8").strip()
@@ -3057,6 +3897,19 @@ def cmd_speak() -> None:
                 continue
             if not _send(ServiceKind.POD_RECORD, pv6, st_code):
                 return
+
+    for gpath in sorted((STATE_DIR / "grants").glob("*")):
+        try:
+            gparts = gpath.read_text(encoding="utf-8").strip().split()
+            if len(gparts) < 3:
+                continue
+            gv6 = parse_v6(gparts[0])
+            gslot = int(gparts[1])
+            gepoch = int(gparts[2])
+        except (OSError, AddressValueError, ValueError):
+            continue
+        if not _send(ServiceKind.POD_RECORD, gv6, PodWireState.CLAIM_GRANT, gslot, gepoch):
+            return
 
     if not write_all(1, build_safi133_eor()):
         return
@@ -3095,6 +3948,48 @@ def cmd_speak() -> None:
                                         if pkt is not None and not write_all(1, pkt):
                                             return
                                     mem_16m, cpu_pct = new_mem, new_cpu
+                                case ["grant", p_pref, v6_s, slot_s, epoch_s, *rest]:
+                                    try:
+                                        gv6 = parse_v6(v6_s)
+                                        gslot = int(slot_s)
+                                        gepoch = int(epoch_s)
+                                        prev_g = (int(rest[0]), int(rest[1])) if len(rest) >= 2 else None
+                                    except (AddressValueError, ValueError):
+                                        continue
+                                    pkt = build_notify_packet(
+                                        "grant",
+                                        gv6,
+                                        src_v6,
+                                        mem_16m,
+                                        cpu_pct,
+                                        local_asn=local_asn,
+                                        is_ibgp=is_ibgp,
+                                        grant_slot=gslot,
+                                        grant_epoch=gepoch,
+                                        prev_grant=prev_g,
+                                    )
+                                    if pkt is not None and not write_all(1, pkt):
+                                        return
+                                case ["ungrant", p_pref, v6_s, slot_s, epoch_s, *_]:
+                                    try:
+                                        gv6 = parse_v6(v6_s)
+                                        gslot = int(slot_s)
+                                        gepoch = int(epoch_s)
+                                    except (AddressValueError, ValueError):
+                                        continue
+                                    pkt = build_notify_packet(
+                                        "ungrant",
+                                        gv6,
+                                        src_v6,
+                                        mem_16m,
+                                        cpu_pct,
+                                        local_asn=local_asn,
+                                        is_ibgp=is_ibgp,
+                                        grant_slot=gslot,
+                                        grant_epoch=gepoch,
+                                    )
+                                    if pkt is not None and not write_all(1, pkt):
+                                        return
                                 case [act, p_pref, *rest]:
                                     if act == "undrain-node":
                                         mem_16m, cpu_pct = host_allocatable_resources(load_mesh_config())
@@ -3163,8 +4058,78 @@ def _bmp_frame_should_reconcile(bmp_type_raw: int, payload: memoryview) -> bool:
             return False
 
 
-def consume_bmp_buffer(buf: bytearray) -> bool:
+def _bgp_update_is_eor(pdu: memoryview) -> bool:
+    if len(pdu) < 23 or pdu[:16] != BGP_MARKER:
+        return False
+    pdu_len, pdu_type = struct.unpack_from("!HB", pdu, 16)
+    if pdu_type != 2 or pdu_len != len(pdu):
+        return False
+    if pdu_len == 23:
+        return True
+    withdrawn_len = struct.unpack_from("!H", pdu, 19)[0]
+    attr_off = 21 + withdrawn_len
+    if withdrawn_len != 0 or attr_off + 2 > len(pdu):
+        return False
+    total_attr_len = struct.unpack_from("!H", pdu, attr_off)[0]
+    attrs_start = attr_off + 2
+    if attrs_start + total_attr_len != len(pdu) or total_attr_len == 0:
+        return False
+    pos = attrs_start
+    saw_mp_unreach_eor = False
+    while pos + 3 <= attrs_start + total_attr_len:
+        flags, code = pdu[pos], pdu[pos + 1]
+        if flags & 0x10:
+            if pos + 4 > attrs_start + total_attr_len:
+                return False
+            alen = struct.unpack_from("!H", pdu, pos + 2)[0]
+            hdr_sz = 4
+        else:
+            alen = pdu[pos + 2]
+            hdr_sz = 3
+        if pos + hdr_sz + alen > attrs_start + total_attr_len:
+            return False
+        if code == 15 and alen == 3:
+            saw_mp_unreach_eor = True
+        else:
+            return False
+        pos += hdr_sz + alen
+    return saw_mp_unreach_eor and pos == attrs_start + total_attr_len
+
+
+def _bmp_frame_events(bmp_type_raw: int, payload: memoryview) -> tuple[bool, bool, bool]:
+    try:
+        bmp_type = BmpMessageType(bmp_type_raw)
+    except ValueError:
+        return False, False, False
+    match bmp_type:
+        case BmpMessageType.PEER_UP:
+            return True, True, False
+        case BmpMessageType.PEER_DOWN:
+            return True, False, False
+        case BmpMessageType.ROUTE_MONITORING:
+            saw_eor = len(payload) >= 65 and _bgp_update_is_eor(payload[42:])
+            return True, False, saw_eor
+        case BmpMessageType.ROUTE_MIRRORING:
+            need_rec = bmp_mirror_contains_update(payload)
+            saw_eor = False
+            off = 42
+            while off + 4 <= len(payload):
+                tlv_type, tlv_len = BMP_TLV_STRUCT.unpack_from(payload, off)
+                off += 4
+                if off + tlv_len > len(payload):
+                    break
+                if tlv_type == 0 and _bgp_update_is_eor(payload[off : off + tlv_len]):
+                    saw_eor = True
+                off += tlv_len
+            return need_rec, False, saw_eor
+        case _:
+            return False, False, False
+
+
+def consume_bmp_events(buf: bytearray) -> tuple[bool, bool, bool]:
     need_reconcile = False
+    saw_peer_up = False
+    saw_eor = False
     while len(buf) >= 6:
         _, mlen, bmp_type_raw = BMP_HEADER_STRUCT.unpack_from(buf, 0)
         if mlen < 6:
@@ -3172,9 +4137,16 @@ def consume_bmp_buffer(buf: bytearray) -> bool:
         if len(buf) < mlen:
             break
         with memoryview(buf) as mv:
-            if _bmp_frame_should_reconcile(bmp_type_raw, mv[6:mlen]):
-                need_reconcile = True
+            nr, pu, eor = _bmp_frame_events(bmp_type_raw, mv[6:mlen])
+            need_reconcile = need_reconcile or nr
+            saw_peer_up = saw_peer_up or pu
+            saw_eor = saw_eor or eor
         del buf[:mlen]
+    return need_reconcile, saw_peer_up, saw_eor
+
+
+def consume_bmp_buffer(buf: bytearray) -> bool:
+    need_reconcile, _, _ = consume_bmp_events(buf)
     return need_reconcile
 
 
@@ -3186,13 +4158,16 @@ def fence_local_pods(
         return
     deadline_ms = mono_ms() + max(500, fence_stop_ms)
 
-    if fence_units is None or fence_units == ["*"]:
+    is_wildcard = fence_units is None or fence_units == ["*"]
+    stems: list[str] = []
+    if is_wildcard:
         units_to_stop = [
             "mesh-quorum.target",
             "mesh-elect@*.target",
             "pod-mesh-*.service",
         ]
         service_units = ["pod-mesh-*.service"]
+        has_units_to_stop = True
     else:
         list_timeout = min(1.0, max(0.3, (deadline_ms - mono_ms()) / 1000.0))
         stems = [_unit_stem(u) for u in fence_units]
@@ -3219,8 +4194,6 @@ def fence_local_pods(
                     if (parts := line.split())
                 }
                 target_units = [u for u in stems if u in active_prefixes]
-                if not target_units:
-                    return
         except (OSError, subprocess.TimeoutExpired):
             target_units = list(stems)
 
@@ -3228,27 +4201,54 @@ def fence_local_pods(
             u for p in target_units for u in (f"mesh-elect@{p}.target", f"{p}.service")
         ]
         service_units = [f"{p}.service" for p in target_units]
+        has_units_to_stop = bool(target_units)
 
-    kill_reserve_ms = 1_000 if fence_stop_ms >= 1_500 else max(250, fence_stop_ms // 4)
-    stop_budget_sec = max(0.25, ((deadline_ms - kill_reserve_ms) - mono_ms()) / 1000.0)
-    try:
-        subprocess.run(
-            ["/bin/systemctl", "stop", *units_to_stop],
-            check=False,
-            timeout=stop_budget_sec,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    if has_units_to_stop:
+        kill_reserve_ms = 1_000 if fence_stop_ms >= 1_500 else max(250, fence_stop_ms // 4)
+        stop_budget_sec = max(0.25, ((deadline_ms - kill_reserve_ms) - mono_ms()) / 1000.0)
+        try:
+            subprocess.run(
+                ["/bin/systemctl", "stop", *units_to_stop],
+                check=False,
+                timeout=stop_budget_sec,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
-    try:
-        subprocess.run(
-            ["/bin/systemctl", "kill", "--signal=SIGKILL", "--kill-who=all", *service_units],
-            capture_output=True,
-            check=False,
-            timeout=max(0.5, (deadline_ms - mono_ms()) / 1000.0),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+        try:
+            subprocess.run(
+                ["/bin/systemctl", "kill", "--signal=SIGKILL", "--kill-who=all", *service_units],
+                capture_output=True,
+                check=False,
+                timeout=max(0.5, (deadline_ms - mono_ms()) / 1000.0),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    if is_wildcard:
+        for sub in ("paused", "waking"):
+            sdir = STATE_DIR / sub
+            if sdir.is_dir():
+                for fp in sdir.iterdir():
+                    if fp.is_file():
+                        fp.unlink(missing_ok=True)
+        ip_bin = shutil.which("ip") or "/usr/sbin/ip"
+        for fam in ("-4", "-6"):
+            subprocess.run(
+                [ip_bin, fam, "route", "flush", "table", WAKE_ROUTE_TABLE],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        sync_wake_firewall()
+    else:
+        for st_name in stems:
+            (STATE_DIR / "paused" / st_name).unlink(missing_ok=True)
+            (STATE_DIR / "waking" / st_name).unlink(missing_ok=True)
+            meta = parse_unit_file_metadata(st_name, check_failed=False)
+            if meta is not None:
+                _sync_pod_wake_routes(meta, install=False)
+        sync_wake_firewall()
 
 
 def reconcile_once(
@@ -3284,6 +4284,17 @@ def reconcile_once(
     except (OSError, RuntimeError, ValueError):
         rules = []
 
+    raw_nodes = cfg.get("nodes")
+    node_slots: dict[IPv6Address, int] | None = None
+    if isinstance(raw_nodes, list):
+        node_slots = {}
+        for idx, slot in enumerate(raw_nodes):
+            if slot is None:
+                continue
+            try:
+                node_slots[parse_v6(str(slot))] = idx
+            except (AddressValueError, ValueError):
+                continue
     pods = discover_all_mesh_pods()
     now_ms = mono_ms()
     local_drained = (STATE_DIR / "drained").exists()
@@ -3296,6 +4307,7 @@ def reconcile_once(
         now_ms,
         timing,
         local_drained=local_drained,
+        node_slots=node_slots,
     )
     if state.quorum_active and state.last_confirmed_quorum_ms == now_ms:
         state.last_confirmed_quorum_ms = probe_start_ms
@@ -3358,10 +4370,28 @@ def cmd_bmp() -> None:
 
     next_wake_ms = reconcile_once(state)
     next_reconcile_deadline_ms = mono_ms() + next_wake_ms
-    coalesce_deadline_ms: int | None = None
+    bulk_sync_deadline_ms: int | None = None
+
+    nflog_sock: socket.socket | None = None
+    try:
+        nflog_sock = _open_nflog_wake_socket()
+    except OSError:
+        nflog_sock = None
+
+    watch_dirs = [
+        *(STATE_DIR / sub for sub in _STATE_SUBDIRS),
+        STATE_DIR,
+        *_unique_unit_dirs(),
+    ]
+    ino = _open_inotify_watches(watch_dirs)
+    ino_fd = ino[0] if ino is not None else None
 
     with _open_bmp_listen_socket(bmp_listen) as listen_sock, selectors.DefaultSelector() as sel:
         sel.register(listen_sock, selectors.EVENT_READ, "accept")
+        if nflog_sock is not None:
+            sel.register(nflog_sock, selectors.EVENT_READ, "nflog")
+        if ino_fd is not None:
+            sel.register(ino_fd, selectors.EVENT_READ, "inotify")
         clients: dict[int, tuple[socket.socket, bytearray]] = {}
 
         try:
@@ -3369,9 +4399,10 @@ def cmd_bmp() -> None:
                 wait_ms = compute_bmp_wait_ms(
                     mono_ms(),
                     next_reconcile_deadline_ms,
-                    coalesce_deadline_ms,
+                    bulk_sync_deadline_ms,
                 )
                 events = sel.select(timeout=wait_ms / 1000.0)
+                trigger_reconcile = False
 
                 for key, _ in events:
                     if key.data == "accept":
@@ -3382,6 +4413,16 @@ def cmd_bmp() -> None:
                             sel.register(conn, selectors.EVENT_READ, "client")
                         except OSError:
                             pass
+                    elif key.data == "nflog":
+                        assert nflog_sock is not None
+                        for wake_unit in _drain_nflog_wake_units(nflog_sock):
+                            cmd_notify("wake", wake_unit)
+                        if ino_fd is not None:
+                            _drain_inotify_fd(ino_fd)
+                    elif key.data == "inotify":
+                        assert ino_fd is not None
+                        if _drain_inotify_fd(ino_fd):
+                            trigger_reconcile = True
                     else:
                         conn = key.fileobj
                         assert isinstance(conn, socket.socket)
@@ -3402,9 +4443,17 @@ def cmd_bmp() -> None:
                             closed = True
 
                         try:
-                            if buf and consume_bmp_buffer(buf):
-                                if coalesce_deadline_ms is None:
-                                    coalesce_deadline_ms = mono_ms() + 350
+                            if buf:
+                                need_rec, saw_peer_up, saw_eor = consume_bmp_events(buf)
+                                if saw_peer_up and not saw_eor and bulk_sync_deadline_ms is None:
+                                    bulk_sync_deadline_ms = mono_ms() + BMP_EOR_SYNC_CAP_MS
+                                if saw_eor:
+                                    bulk_sync_deadline_ms = None
+                                    trigger_reconcile = True
+                                elif need_rec:
+                                    if bulk_sync_deadline_ms is None or mono_ms() >= bulk_sync_deadline_ms:
+                                        bulk_sync_deadline_ms = None
+                                        trigger_reconcile = True
                         except ValueError:
                             closed = True
 
@@ -3416,12 +4465,15 @@ def cmd_bmp() -> None:
                 now = mono_ms()
                 if (
                     not events
+                    or trigger_reconcile
                     or now >= next_reconcile_deadline_ms
-                    or (coalesce_deadline_ms is not None and now >= coalesce_deadline_ms)
+                    or (bulk_sync_deadline_ms is not None and now >= bulk_sync_deadline_ms)
                 ):
                     next_wake_ms = reconcile_once(state)
-                    coalesce_deadline_ms = None
+                    bulk_sync_deadline_ms = None
                     next_reconcile_deadline_ms = mono_ms() + next_wake_ms
+                    if ino_fd is not None:
+                        _drain_inotify_fd(ino_fd)
         finally:
             _ = last_bmp_rx_ms
             for conn, _ in list(clients.values()):
@@ -3430,6 +4482,21 @@ def cmd_bmp() -> None:
                 except Exception:
                     pass
                 conn.close()
+            if nflog_sock is not None:
+                try:
+                    sel.unregister(nflog_sock)
+                except Exception:
+                    pass
+                nflog_sock.close()
+            if ino_fd is not None:
+                try:
+                    sel.unregister(ino_fd)
+                except Exception:
+                    pass
+                try:
+                    os.close(ino_fd)
+                except OSError:
+                    pass
 
 
 def cmd_config() -> None:

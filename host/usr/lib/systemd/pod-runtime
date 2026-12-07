@@ -621,17 +621,28 @@ create_pod_vlan() {
     _cv_ifname="$2"
     _cv_vlan_id="$3"
     _v_err="${RUN_DIR}/.vlan-err"
-    _cv_attempt=0
-    while ! nsenter --net=/proc/1/ns/net \
-        ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; do
-        _cv_attempt=$((_cv_attempt + 1))
-        if [ "$_cv_attempt" -ge 15 ]; then
-            cat "$_v_err" >&2 || true
-            rm -f "$_v_err"
-            exit 1
+    if nsenter --net=/proc/1/ns/net \
+        ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
+        rm -f "$_v_err"
+        return 0
+    fi
+    if ! timeout 3 nsenter --net=/proc/1/ns/net ip monitor link </dev/null 2>/dev/null | {
+        while IFS= read -r _ev; do
+            if nsenter --net=/proc/1/ns/net \
+                ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
+                exit 0
+            fi
+        done
+        if nsenter --net=/proc/1/ns/net \
+            ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
+            exit 0
         fi
-        sleep 0.2
-    done
+        exit 1
+    }; then
+        cat "$_v_err" >&2 || true
+        rm -f "$_v_err"
+        exit 1
+    fi
     rm -f "$_v_err"
 }
 
@@ -680,7 +691,7 @@ setup_network() {
             fi
             if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
                 USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
-                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}_w=0${nl}while [ ! -e \"/sys/class/net/${ifname}\" ]; do${nl}    _w=\$((_w + 1))${nl}    if [ \"\$_w\" -ge 200 ]; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}    sleep 0.05${nl}done${nl}/bin/ip link set dev ${ifname} up"
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}if [ ! -e \"/sys/class/net/${ifname}\" ]; then${nl}    if ! timeout 10 /bin/ip monitor link </dev/null 2>/dev/null | {${nl}        while IFS= read -r _ev; do${nl}            if [ -e \"/sys/class/net/${ifname}\" ]; then${nl}                exit 0${nl}            fi${nl}        done${nl}        [ -e \"/sys/class/net/${ifname}\" ] && exit 0${nl}        exit 1${nl}    }; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}fi${nl}/bin/ip link set dev ${ifname} up"
                 if [ -n "$addr" ]; then
                     _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
                 fi
@@ -723,7 +734,8 @@ EOF
         if [ "$priv_net" -eq 1 ] || [ -n "$SPEC_NET_IFS" ] || [ -n "$SPEC_SYSCTL" ]; then
             USER_NS_PRIV_NET=1
             NSPAWN_NET_ARGS="--private-network"
-            STAGE1_NET_SCRIPT="#!/bin/sh${nl}set -eu${nl}/bin/ip link set dev lo up${nl}/usr/sbin/sysctl -q -w net.ipv4.ping_group_range='0 2147483647' 2>/dev/null || true${_s1_net_cmds:+${nl}${_s1_net_cmds}}"
+            _s1_sync_hdr="if [ -p /run/pod-netns-sync/ready.fifo ] && [ -p /run/pod-netns-sync/done.fifo ]; then${nl}    printf 'ready\\n' > /run/pod-netns-sync/ready.fifo${nl}    read -r _sync_ack < /run/pod-netns-sync/done.fifo || true${nl}fi"
+            STAGE1_NET_SCRIPT="#!/bin/sh${nl}set -eu${nl}${_s1_sync_hdr}${nl}/bin/ip link set dev lo up${nl}/usr/sbin/sysctl -q -w net.ipv4.ping_group_range='0 2147483647' 2>/dev/null || true${_s1_net_cmds:+${nl}${_s1_net_cmds}}"
         fi
     fi
 }
@@ -1920,6 +1932,11 @@ spec_step() {
             append_directive "Unit.FailureAction=exit"
             append_directive "Unit.FailureActionExitStatus=1"
             ;;
+        --idle-exit-pod)
+            append_directive "Restart=on-failure"
+            append_directive "Unit.SuccessAction=exit"
+            append_directive "Unit.SuccessActionExitStatus=0"
+            ;;
         --exec=*)
             _exec_esc="$(printf '%s' "${tok#*=}" | sed 's/%/%%/g')"
             append_directive "ExecStart=${_exec_esc}"
@@ -2214,9 +2231,10 @@ normalise_pod_spec_stream() {
         app_map["Env"]              = "--env="
         app_map["Directive"]        = "--directive="
 
-        bool_map["NoSwap"]   = "--no-swap"
-        bool_map["ReadOnly"] = "--read-only"
-        bool_map["FailPod"]  = "--fail-pod"
+        bool_map["NoSwap"]      = "--no-swap"
+        bool_map["ReadOnly"]    = "--read-only"
+        bool_map["FailPod"]     = "--fail-pod"
+        bool_map["IdleExitPod"] = "--idle-exit-pod"
 
         any_app_seen = 0
         in_xpod = 0
@@ -2811,6 +2829,16 @@ EOF
         $NSPAWN_APP_BINDS \
         $NSPAWN_HOST_BINDS \
         "--bind=/run/log/journal/${POD_MACHINE_ID}:/run/log/journal/${POD_MACHINE_ID}"
+    if [ "$USER_NS_ACTIVE" -eq 1 ] && [ "${USER_NS_PRIV_NET:-0}" -eq 1 ] && { [ -n "${USER_NS_MOVE_IFS:-}" ] || [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; }; then
+        mkdir -p -m 0755 "${RUN_DIR}/netns-sync"
+        chmod 0755 "${RUN_DIR}/netns-sync"
+        if [ "${POD_RUNTIME_STAGE_ONLY:-0}" != "1" ]; then
+            rm -f "${RUN_DIR}/netns-sync/ready.fifo" "${RUN_DIR}/netns-sync/done.fifo"
+            mkfifo -m 0666 "${RUN_DIR}/netns-sync/ready.fifo"
+            mkfifo -m 0666 "${RUN_DIR}/netns-sync/done.fifo"
+        fi
+        set -- "$@" "--bind=${RUN_DIR}/netns-sync:/run/pod-netns-sync"
+    fi
     [ "$_nsp_noglob" -eq 1 ] || set +f
 
     if [ "${POD_RUNTIME_STAGE_ONLY:-0}" = "1" ]; then
@@ -2829,42 +2857,51 @@ EOF
         if [ "${USER_NS_PRIV_NET:-0}" -eq 1 ] && { [ -n "${USER_NS_MOVE_IFS:-}" ] || [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; }; then
             _nspawn_pid=$$
             _outer_net="$(readlink /proc/$$/ns/net)"
+            _sync_dir="${RUN_DIR}/netns-sync"
             (
-                _t=0
-                while [ "$_t" -lt 500 ]; do
-                    [ -d "/proc/${_nspawn_pid}" ] || exit 0
-                    _target_pid=""
-                    _children="$(cat "/proc/${_nspawn_pid}/task/${_nspawn_pid}/children" 2>/dev/null || true)"
-                    for _cpid in $_children; do
-                        _cnet="$(readlink "/proc/${_cpid}/ns/net" 2>/dev/null || true)"
-                        if [ -n "$_cnet" ] && [ "$_cnet" != "$_outer_net" ]; then
-                            _target_pid="$_cpid"
+                _done_sent=0
+                _send_done() {
+                    [ "$_done_sent" -eq 1 ] && return 0
+                    _done_sent=1
+                    timeout 5 sh -c 'printf "ok\n" > "$1"' _ "${_sync_dir}/done.fifo" >/dev/null 2>&1 || true
+                }
+                trap '_send_done' EXIT
+                if ! timeout 30 sh -c 'read -r _ < "$1"' _ "${_sync_dir}/ready.fifo" </dev/null >/dev/null 2>&1; then
+                    [ -d "/proc/${_nspawn_pid}" ] || _done_sent=1
+                    exit 1
+                fi
+                [ -d "/proc/${_nspawn_pid}" ] || { _done_sent=1; exit 0; }
+                _target_pid=""
+                _children="$(cat "/proc/${_nspawn_pid}/task/${_nspawn_pid}/children" 2>/dev/null || true)"
+                for _cpid in $_children; do
+                    _cnet="$(readlink "/proc/${_cpid}/ns/net" 2>/dev/null || true)"
+                    if [ -n "$_cnet" ] && [ "$_cnet" != "$_outer_net" ]; then
+                        _target_pid="$_cpid"
+                        break
+                    fi
+                    _gchildren="$(cat "/proc/${_cpid}/task/${_cpid}/children" 2>/dev/null || true)"
+                    for _gcpid in $_gchildren; do
+                        _gcnet="$(readlink "/proc/${_gcpid}/ns/net" 2>/dev/null || true)"
+                        if [ -n "$_gcnet" ] && [ "$_gcnet" != "$_outer_net" ]; then
+                            _target_pid="$_gcpid"
                             break
                         fi
-                        _gchildren="$(cat "/proc/${_cpid}/task/${_cpid}/children" 2>/dev/null || true)"
-                        for _gcpid in $_gchildren; do
-                            _gcnet="$(readlink "/proc/${_gcpid}/ns/net" 2>/dev/null || true)"
-                            if [ -n "$_gcnet" ] && [ "$_gcnet" != "$_outer_net" ]; then
-                                _target_pid="$_gcpid"
-                                break
-                            fi
-                        done
-                        if [ -n "$_target_pid" ]; then break; fi
                     done
-                    if [ -n "$_target_pid" ]; then
-                        if [ -n "${USER_NS_MOVE_IFS:-}" ]; then
-                            for _if in $USER_NS_MOVE_IFS; do
-                                ip link set dev "$_if" netns "$_target_pid"
-                            done
-                        fi
-                        if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
-                            spawn_publish_proxies "$_target_pid"
-                        fi
-                        exit 0
-                    fi
-                    _t=$((_t + 1))
-                    sleep 0.02
+                    if [ -n "$_target_pid" ]; then break; fi
                 done
+                if [ -n "$_target_pid" ]; then
+                    if [ -n "${USER_NS_MOVE_IFS:-}" ]; then
+                        for _if in $USER_NS_MOVE_IFS; do
+                            ip link set dev "$_if" netns "$_target_pid"
+                        done
+                    fi
+                    if [ -n "${RESOLVED_PUBLISH_LIST:-}" ]; then
+                        spawn_publish_proxies "$_target_pid"
+                    fi
+                    _send_done
+                    exit 0
+                fi
+                _send_done
                 exit 1
             ) </dev/null >/dev/null 2>&1 &
         fi
