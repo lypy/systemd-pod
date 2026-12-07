@@ -91,7 +91,7 @@ flowchart TB
     SAFI133 -->|"BMP mirror + stats<br/>(incremental updates)"| Reconciler
     SAFI1 -.->|"BMP unicast monitor +<br/>direct bgpd.vty baseline"| Reconciler
     Reconciler ==>|"Starts or stops"| Targets
-    Targets ==>|"Upholds="| MobilePod
+    Targets ==>|"Wants="| MobilePod
     MobilePod -->|"Checks Stage 2 readiness"| Health
     Health -->|"Emits announce (state=6)<br/>and ready (state=2)"| Speaker
     InnerBGP -->|"Dedicated pod VLAN<br/>(SAFI 1 service VIPs)"| ToR

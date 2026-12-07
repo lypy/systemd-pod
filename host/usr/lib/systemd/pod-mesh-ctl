@@ -3114,7 +3114,7 @@ def cmd_bootstrap() -> None:
         ),
         RUN_UNITS_DIR / "mesh-elect@.target": (
             "[Unit]\nDescription=MP-BGP Mesh Election Winner for %i\n"
-            "BindsTo=mesh-quorum.target\nAfter=mesh-quorum.target\nUpholds=%i.service\n"
+            "BindsTo=mesh-quorum.target\nAfter=mesh-quorum.target\nWants=%i.service\n"
         ),
         RUN_UNITS_DIR / "mesh-ready@.target": (
             "[Unit]\nDescription=MP-BGP Cluster-Wide Readiness Indicator for %i\n"
@@ -3789,6 +3789,102 @@ def cmd_health(target: str) -> None:
         cmd_notify("unready", unit_prefix)
 
 
+def _build_initial_speak_updates(
+    src_v6: IPv6Address,
+    mem_16m: int,
+    cpu_pct: int,
+    local_asn: int,
+    is_ibgp: bool,
+) -> bytes:
+    buf = bytearray()
+
+    def _append(
+        svc: ServiceKind,
+        dst: IPv6Address,
+        st: PodWireState,
+        m: int = 0,
+        c: int = 0,
+    ) -> None:
+        buf.extend(
+            build_safi133_update(
+                False, svc, dst, src_v6, st, m, c, local_asn=local_asn, is_ibgp=is_ibgp
+            )
+        )
+
+    if (STATE_DIR / "drained").exists():
+        _append(ServiceKind.HOST_CAPACITY, src_v6, PodWireState.STOPPED)
+    else:
+        _append(ServiceKind.HOST_CAPACITY, src_v6, PodWireState.READY, mem_16m, cpu_pct)
+
+    local_pods = discover_all_mesh_pods()
+    pods_by_name = {p.name: p for p in local_pods}
+    advertised_veto_names: set[str] = set()
+    for p in local_pods:
+        if p.masked or p.failed:
+            state_code = PodWireState.VETOED
+            advertised_veto_names.add(p.name)
+        else:
+            state_code = PodWireState.ELIGIBLE
+        _append(ServiceKind.POD_RECORD, p.v6, state_code)
+
+    active_proc = subprocess.run(
+        ["/bin/systemctl", "list-units", "pod-mesh-*.service", "--state=active", "--no-legend", "--plain"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    active_running_names: set[str] = set()
+    if active_proc.returncode == 0:
+        for line in active_proc.stdout.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            p_pref = _unit_stem(parts[0])
+            active_running_names.add(p_pref)
+            meta = pods_by_name.get(p_pref) or parse_unit_file_metadata(p_pref, check_failed=False)
+            if meta is not None:
+                _append(ServiceKind.POD_RECORD, meta.v6, PodWireState.OWNED_RUNNING)
+                if (STATE_DIR / "ready" / p_pref).exists():
+                    _append(ServiceKind.POD_RECORD, meta.v6, PodWireState.READY)
+
+    for sub, st_code in (
+        ("waking", PodWireState.OWNED_RUNNING),
+        ("paused", PodWireState.OWNED_PAUSED),
+        ("claiming", PodWireState.CLAIM_INTENT),
+        ("stopped", PodWireState.STOPPED),
+        ("vetoed", PodWireState.VETOED),
+    ):
+        for fpath in sorted((STATE_DIR / sub).glob("*")):
+            if sub == "vetoed" and fpath.name in advertised_veto_names:
+                continue
+            if sub in ("waking", "paused") and fpath.name in active_running_names:
+                continue
+            try:
+                raw_v6 = fpath.read_text(encoding="utf-8").strip()
+                if not raw_v6:
+                    continue
+                pv6 = parse_v6(raw_v6)
+            except (OSError, AddressValueError, ValueError):
+                continue
+            _append(ServiceKind.POD_RECORD, pv6, st_code)
+
+    for gpath in sorted((STATE_DIR / "grants").glob("*")):
+        try:
+            gparts = gpath.read_text(encoding="utf-8").strip().split()
+            if len(gparts) < 3:
+                continue
+            gv6 = parse_v6(gparts[0])
+            gslot = int(gparts[1])
+            gepoch = int(gparts[2])
+        except (OSError, AddressValueError, ValueError):
+            continue
+        _append(ServiceKind.POD_RECORD, gv6, PodWireState.CLAIM_GRANT, gslot, gepoch)
+
+    buf.extend(build_safi133_eor())
+    return bytes(buf)
+
+
 def cmd_speak() -> None:
     cfg = load_mesh_config()
     timing = timing_from_config(cfg)
@@ -3810,19 +3906,9 @@ def cmd_speak() -> None:
         is_ibgp = local_asn == peer_asn
     speaker_rid = "127.0.0.3" if peer_rid == "127.0.0.2" else "127.0.0.2"
 
-    def _send(
-        svc: ServiceKind,
-        dst: IPv6Address,
-        st: PodWireState,
-        m: int = 0,
-        c: int = 0,
-    ) -> bool:
-        return write_all(
-            1,
-            build_safi133_update(
-                False, svc, dst, src_v6, st, m, c, local_asn=local_asn, is_ibgp=is_ibgp
-            ),
-        )
+    initial_updates = _build_initial_speak_updates(
+        src_v6, mem_16m, cpu_pct, local_asn, is_ibgp
+    )
 
     if not write_all(
         1,
@@ -3835,83 +3921,7 @@ def cmd_speak() -> None:
         return
     if not read_bgp_pdu(0):
         return
-
-    if (STATE_DIR / "drained").exists():
-        if not _send(ServiceKind.HOST_CAPACITY, src_v6, PodWireState.STOPPED):
-            return
-    elif not _send(ServiceKind.HOST_CAPACITY, src_v6, PodWireState.READY, mem_16m, cpu_pct):
-        return
-
-    local_pods = discover_all_mesh_pods()
-    pods_by_name = {p.name: p for p in local_pods}
-    advertised_veto_names: set[str] = set()
-    for p in local_pods:
-        if p.masked or p.failed:
-            state_code = PodWireState.VETOED
-            advertised_veto_names.add(p.name)
-        else:
-            state_code = PodWireState.ELIGIBLE
-        if not _send(ServiceKind.POD_RECORD, p.v6, state_code):
-            return
-
-    active_proc = subprocess.run(
-        ["/bin/systemctl", "list-units", "pod-mesh-*.service", "--state=active", "--no-legend", "--plain"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=5,
-    )
-    active_running_names: set[str] = set()
-    if active_proc.returncode == 0:
-        for line in active_proc.stdout.splitlines():
-            parts = line.split()
-            if not parts:
-                continue
-            p_pref = _unit_stem(parts[0])
-            active_running_names.add(p_pref)
-            meta = pods_by_name.get(p_pref) or parse_unit_file_metadata(p_pref, check_failed=False)
-            if meta is not None:
-                if not _send(ServiceKind.POD_RECORD, meta.v6, PodWireState.OWNED_RUNNING):
-                    return
-                if (STATE_DIR / "ready" / p_pref).exists():
-                    if not _send(ServiceKind.POD_RECORD, meta.v6, PodWireState.READY):
-                        return
-
-    for sub, st_code in (
-        ("paused", PodWireState.OWNED_PAUSED),
-        ("claiming", PodWireState.CLAIM_INTENT),
-        ("stopped", PodWireState.STOPPED),
-        ("vetoed", PodWireState.VETOED),
-    ):
-        for fpath in sorted((STATE_DIR / sub).glob("*")):
-            if sub == "vetoed" and fpath.name in advertised_veto_names:
-                continue
-            if sub == "paused" and fpath.name in active_running_names:
-                continue
-            try:
-                raw_v6 = fpath.read_text(encoding="utf-8").strip()
-                if not raw_v6:
-                    continue
-                pv6 = parse_v6(raw_v6)
-            except (OSError, AddressValueError, ValueError):
-                continue
-            if not _send(ServiceKind.POD_RECORD, pv6, st_code):
-                return
-
-    for gpath in sorted((STATE_DIR / "grants").glob("*")):
-        try:
-            gparts = gpath.read_text(encoding="utf-8").strip().split()
-            if len(gparts) < 3:
-                continue
-            gv6 = parse_v6(gparts[0])
-            gslot = int(gparts[1])
-            gepoch = int(gparts[2])
-        except (OSError, AddressValueError, ValueError):
-            continue
-        if not _send(ServiceKind.POD_RECORD, gv6, PodWireState.CLAIM_GRANT, gslot, gepoch):
-            return
-
-    if not write_all(1, build_safi133_eor()):
+    if not write_all(1, initial_updates):
         return
 
     NOTIFY_SOCK.unlink(missing_ok=True)

@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,10 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Mon Dec 07 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.1-1
+- Fix mesh-elect@.target Upholds= stop loop by using Wants=%i.service
+- Build and flush cmd_speak() initial SAFI 133 snapshot + EOR atomically before BGP OPEN
+
 * Mon Dec 07 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.0-1
 - Add socket-activated lazy pods (OWNED_PAUSED=7, POD_MESH_STARTUP=sleep, POD_MESH_WAKE_VIPS, POD_MESH_WAKE_PORTS, IdleExitPod=yes, NFLOG group 133 POD-MESH-WAKE, and make-before-break table 196 blackhole routes)
 - Replace 7 time-based heuristics with event-sourced synchronisation (CLAIM_GRANT=8 anchor-quorum promotion replacing intent_ms, EAGAIN/EOR BMP drain replacing 350 ms coalescing, inotify watches with exact deadlines, event-driven health waits, atomic wake deduplication, netlink ip monitor link VLAN creation, and UserNS dual-FIFO netns rendezvous)
