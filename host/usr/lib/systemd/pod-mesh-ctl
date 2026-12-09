@@ -22,7 +22,7 @@ import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
-from ipaddress import AddressValueError, IPv6Address
+from ipaddress import AddressValueError, IPv4Network, IPv6Address, IPv6Network
 from pathlib import Path
 from typing import Any, Final
 
@@ -47,6 +47,9 @@ MESH_FW_CHAIN: Final[str] = "POD-MESH-BGP"
 WAKE_FW_CHAIN: Final[str] = "POD-MESH-WAKE"
 WAKE_ROUTE_TABLE: Final[str] = "196"
 WAKE_NFLOG_GROUP: Final[int] = 133
+WAKE_LCOMM: Final[str] = "4294967295:196:10"
+WAKE_NEXTHOP_V6: Final[str] = "fd00::196"
+WAKE_NEXTHOP_V4: Final[str] = "192.0.2.196"
 DEFAULT_INTENT_MS: Final[int] = 0
 DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 24_000
 BMP_EOR_SYNC_CAP_MS: Final[int] = 2_000
@@ -1190,6 +1193,8 @@ def parse_unit_file_metadata(
         startup = "active"
     raw_wake_vips = data.env.get("POD_MESH_WAKE_VIPS", "").strip()
     wake_vips = tuple(t for t in re.split(r"[,\s]+", raw_wake_vips) if t) if raw_wake_vips else ()
+    if startup == "sleep" and not wake_vips:
+        wake_vips = (f"{v6}/128",)
     raw_wake_ports = data.env.get("POD_MESH_WAKE_PORTS", "").strip()
     wake_ports = tuple(t for t in re.split(r"[,\s]+", raw_wake_ports) if t) if raw_wake_ports else ()
 
@@ -1389,9 +1394,13 @@ def _pack_bgp_update(attrs: bytes) -> bytes:
     return BGP_HEADER_STRUCT.pack(BGP_MARKER, 19 + len(payload), 2) + payload
 
 
-def _pack_mp_unreach_safi133(nlri: bytes = b"") -> bytes:
-    mp_unreach = struct.pack("!HB", 2, 133) + nlri
+def _pack_mp_unreach(afi: int, safi: int, nlri: bytes = b"") -> bytes:
+    mp_unreach = struct.pack("!HB", afi, safi) + nlri
     return _pack_bgp_update(struct.pack("!BBB", 0x80, 15, len(mp_unreach)) + mp_unreach)
+
+
+def _pack_mp_unreach_safi133(nlri: bytes = b"") -> bytes:
+    return _pack_mp_unreach(2, 133, nlri)
 
 
 def build_safi133_update(
@@ -1421,25 +1430,93 @@ def build_safi133_eor() -> bytes:
     return _pack_mp_unreach_safi133()
 
 
+def build_unicast_wake_update(
+    is_withdraw: bool,
+    raw_cidr: str,
+    local_asn: int = 0,
+    is_ibgp: bool = True,
+) -> bytes:
+    norm = _normalize_wake_cidr(raw_cidr)
+    if norm is None:
+        return b""
+    fam, cidr = norm
+    origin = b"\x40\x01\x01\x00"
+    as_path = b"\x40\x02\x00" if is_ibgp else struct.pack("!BBBBBI", 0x40, 2, 6, 2, 1, local_asn)
+    lpref = struct.pack("!BBBI", 0x40, 5, 4, 10) if is_ibgp else b""
+    lcomm = struct.pack("!BBBIII", 0xC0, 32, 12, 4294967295, 196, 10)
+
+    if fam == "-6":
+        try:
+            net6 = IPv6Network(cidr, strict=False)
+        except (AddressValueError, ValueError):
+            return b""
+        plen = net6.prefixlen
+        nlri = struct.pack("!B", plen) + net6.network_address.packed[: (plen + 7) // 8]
+        if is_withdraw:
+            return _pack_mp_unreach(2, 1, nlri)
+        nh = IPv6Address(WAKE_NEXTHOP_V6).packed
+        mp_reach = struct.pack("!HBB", 2, 1, 16) + nh + b"\x00" + nlri
+        return _pack_bgp_update(
+            origin + as_path + lpref + lcomm + struct.pack("!BBB", 0x80, 14, len(mp_reach)) + mp_reach
+        )
+
+    try:
+        net4 = IPv4Network(cidr, strict=False)
+    except (AddressValueError, ValueError):
+        return b""
+    plen = net4.prefixlen
+    nlri = struct.pack("!B", plen) + net4.network_address.packed[: (plen + 7) // 8]
+    if is_withdraw:
+        payload = struct.pack("!H", len(nlri)) + nlri + struct.pack("!H", 0)
+        return BGP_HEADER_STRUCT.pack(BGP_MARKER, 19 + len(payload), 2) + payload
+    attrs = origin + as_path + struct.pack("!BBB4s", 0x40, 3, 4, socket.inet_aton(WAKE_NEXTHOP_V4)) + lpref + lcomm
+    payload = struct.pack("!HH", 0, len(attrs)) + attrs + nlri
+    return BGP_HEADER_STRUCT.pack(BGP_MARKER, 19 + len(payload), 2) + payload
+
+
+def build_unicast_eor() -> bytes:
+    return _pack_mp_unreach(2, 1) + _pack_bgp_update(b"")
+
+
+def _collect_unit_wake_vips(unit_prefix: str) -> tuple[str, ...]:
+    meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
+    return meta.wake_vips if meta is not None else ()
+
+
+def build_wake_vips_updates(
+    is_withdraw: bool,
+    wake_vips: tuple[str, ...],
+    local_asn: int = 0,
+    is_ibgp: bool = True,
+) -> bytes:
+    buf = bytearray()
+    for raw_vip in dict.fromkeys(wake_vips):
+        pdu = build_unicast_wake_update(
+            is_withdraw, raw_vip, local_asn=local_asn, is_ibgp=is_ibgp
+        )
+        if pdu:
+            buf.extend(pdu)
+    return bytes(buf)
+
+
 def build_bgp_open_and_keepalive(
     local_asn: int,
     gr_restart_sec: int = 15,
     router_id: str = "127.0.0.2",
 ) -> bytes:
     header_asn = AS_TRANS if local_asn > 65535 else local_asn
-    caps = struct.pack("!BBBBHBB", 2, 6, 1, 4, 2, 0, 133)
-    caps += struct.pack("!BBBBI", 2, 6, 65, 4, local_asn)
+    caps = (
+        struct.pack("!BBBBHBB", 2, 6, 1, 4, 2, 0, 133)
+        + struct.pack("!BBBBHBB", 2, 6, 1, 4, 2, 0, 1)
+        + struct.pack("!BBBBHBB", 2, 6, 1, 4, 1, 0, 1)
+        + struct.pack("!BBBBI", 2, 6, 65, 4, local_asn)
+    )
     if gr_restart_sec > 0:
-        caps += struct.pack(
-            "!BBBBHHBB",
-            2,
-            8,
-            64,
-            6,
-            gr_restart_sec & 0x0FFF,
-            2,
-            133,
-            0x80,
+        caps += (
+            struct.pack("!BBBBH", 2, 16, 64, 14, gr_restart_sec & 0x0FFF)
+            + struct.pack("!HBB", 2, 133, 0x80)
+            + struct.pack("!HBB", 2, 1, 0x80)
+            + struct.pack("!HBB", 1, 1, 0x80)
         )
     open_body = (
         struct.pack("!BHH4sB", 4, header_asn, 0, socket.inet_aton(router_id), len(caps))
@@ -2504,13 +2581,24 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
     pre_lines = [
         "!",
         f"ipv6 route {speaker_v6}/128 lo",
+        f"ipv6 route {WAKE_NEXTHOP_V6}/128 blackhole",
+        f"ip route {WAKE_NEXTHOP_V4}/32 blackhole",
         "!",
         f"bgp as-path access-list as-mesh-local-only permit {as_local_regex}",
         "!",
         *(f"bgp large-community-list standard lc-mesh-any permit {lcomm}" for _, lcomm in _SPILLOVER_DIRECTION_LCOMMS),
         f"bgp large-community-list standard lc-mesh-from-down permit {SPILLOVER_LCOMM_DOWN}",
+        f"bgp large-community-list standard lc-mesh-wake permit {WAKE_LCOMM}",
         "!",
         "route-map rm-mesh-fs-in permit 10",
+        "exit",
+        "!",
+        "route-map rm-mesh-wake-in permit 10",
+        " match large-community lc-mesh-wake",
+        " set local-preference 10",
+        "exit",
+        "!",
+        "route-map rm-mesh-wake-out deny 10",
         "exit",
         "!",
         *_emit_spillover_route_maps("rm-mesh", [], [" match as-path as-mesh-local-only"]),
@@ -2615,6 +2703,17 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             " address-family ipv6 unicast",
             f"  network {self_v6}/128",
         ])
+    else:
+        in_bgp_lines.extend([
+            " !",
+            " address-family ipv6 unicast",
+        ])
+    in_bgp_lines.extend([
+        "  neighbor mesh-local activate",
+        "  neighbor mesh-local route-map rm-mesh-wake-in in",
+        "  neighbor mesh-local route-map rm-mesh-wake-out out",
+    ])
+    if self_announce_unicast:
         for pg_name, peers_list, _, _, u6_in, u6_out in peer_group_specs:
             if not peers_list:
                 continue
@@ -2623,7 +2722,17 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
                 f"  neighbor {pg_name} route-map {u6_in} in",
                 f"  neighbor {pg_name} route-map {u6_out} out",
             ])
-        in_bgp_lines.append(" exit-address-family")
+    in_bgp_lines.append(" exit-address-family")
+
+    if re.search(r"^\s+address-family ipv4 unicast\s*$", base_frr_text, re.MULTILINE):
+        in_bgp_lines.extend([
+            " !",
+            " address-family ipv4 unicast",
+            "  neighbor mesh-local activate",
+            "  neighbor mesh-local route-map rm-mesh-wake-in in",
+            "  neighbor mesh-local route-map rm-mesh-wake-out out",
+            " exit-address-family",
+        ])
 
     out_lines = (
         lines[:bgp_start_idx]
@@ -3304,6 +3413,9 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
                     (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
                     (STATE_DIR / "waking" / unit_prefix).unlink(missing_ok=True)
                     atomic_write_text(STATE_DIR / "paused" / unit_prefix, v6, mode=0o600)
+                    meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
+                    if meta is not None:
+                        _sync_pod_wake_routes(meta, install=True)
                     subprocess.run(
                         ["/bin/systemctl", "stop", "--no-block", f"mesh-elect@{unit_prefix}.target"],
                         check=False,
@@ -3881,7 +3993,26 @@ def _build_initial_speak_updates(
             continue
         _append(ServiceKind.POD_RECORD, gv6, PodWireState.CLAIM_GRANT, gslot, gepoch)
 
+    wake_vips_seen: list[str] = []
+    wake_vip_set: set[str] = set()
+    for sub in ("waking", "paused"):
+        for fpath in sorted((STATE_DIR / sub).glob("*")):
+            pname = fpath.name
+            if (STATE_DIR / "ready" / pname).exists():
+                continue
+            for vip in _collect_unit_wake_vips(pname):
+                if vip not in wake_vip_set:
+                    wake_vip_set.add(vip)
+                    wake_vips_seen.append(vip)
+    if wake_vips_seen:
+        buf.extend(
+            build_wake_vips_updates(
+                False, tuple(wake_vips_seen), local_asn=local_asn, is_ibgp=is_ibgp
+            )
+        )
+
     buf.extend(build_safi133_eor())
+    buf.extend(build_unicast_eor())
     return bytes(buf)
 
 
@@ -4025,7 +4156,23 @@ def cmd_speak() -> None:
                                         local_asn=local_asn,
                                         is_ibgp=is_ibgp,
                                     )
-                                    if pkt is not None and not write_all(1, pkt):
+                                    wake_pkt = b""
+                                    if act == "pause":
+                                        wake_pkt = build_wake_vips_updates(
+                                            False,
+                                            _collect_unit_wake_vips(p_pref),
+                                            local_asn=local_asn,
+                                            is_ibgp=is_ibgp,
+                                        )
+                                    elif act in ("ready", "withdraw", "stop-cluster", "veto", "ineligible"):
+                                        wake_pkt = build_wake_vips_updates(
+                                            True,
+                                            _collect_unit_wake_vips(p_pref),
+                                            local_asn=local_asn,
+                                            is_ibgp=is_ibgp,
+                                        )
+                                    out_pkt = (pkt or b"") + wake_pkt
+                                    if out_pkt and not write_all(1, out_pkt):
                                         return
                                 case _:
                                     continue

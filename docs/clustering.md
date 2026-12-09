@@ -149,7 +149,7 @@ When removing a non-tail node permanently, replace its slot with `-` (for exampl
 
 ## Socket-activated lazy pods
 
-Mobile pods can reserve capacity and hold cluster ownership without keeping the Stage 1/Stage 2 container running when idle. Configure the unit with `POD_MESH_STARTUP=sleep`, `POD_MESH_WAKE_VIPS`, optional `POD_MESH_WAKE_PORTS`, `IdleExitPod=yes`, and `Restart=on-failure`:
+Mobile pods can reserve capacity and hold cluster ownership without keeping the Stage 1/Stage 2 container running when idle. Configure the unit with `POD_MESH_STARTUP=sleep`, optional `POD_MESH_WAKE_VIPS` (defaults to `<POD_MESH_V6>/128` when omitted), optional `POD_MESH_WAKE_PORTS`, `IdleExitPod=yes`, and `Restart=on-failure`:
 
 ```ini
 [Service]
@@ -167,12 +167,12 @@ IdleExitPod=yes
 
 Make-before-break wake and idle-sleep lifecycle:
 
-1. When elected, the owner advertises `OWNED_PAUSED` (`state=7`), installs blackhole routes for `POD_MESH_WAKE_VIPS` in kernel routing `table 196` (`metric 100`, matched by `ip rule pref 196`), and inserts `POD-MESH-WAKE` `NFLOG` group `133` rules while leaving the container stopped.
-2. Matching traffic hitting `POD-MESH-WAKE` triggers `mesh-bmp.service` over netlink `NFLOG` group `133` (or you can trigger a wake manually with `sudo /usr/lib/systemd/pod-runtime mesh-notify wake pod-mesh-<name>`). `pod-mesh-ctl` atomically renames the state file from `paused/` to `waking/` to deduplicate packet bursts, clears `POD-MESH-WAKE` for that pod, starts `mesh-elect@pod-mesh-<name>.target`, and advertises `OWNED_RUNNING` (`state=6`).
-3. The `table 196` blackhole routes stay installed until the pod reaches `READY` (`state=2`) and its inner service/BGP routes are live (make-before-break).
-4. When the application exits cleanly after an idle timeout, `IdleExitPod=yes` sets `Unit.SuccessAction=exit` (`status=0`) so `systemd` stops the pod cleanly rather than restarting it (`Restart=on-failure`). The `ExecStopPost` hook transitions `SERVICE_RESULT=success` back to `OWNED_PAUSED` (`state=7`) and re-arms `table 196` and `POD-MESH-WAKE`.
+1. When elected, the owner advertises `OWNED_PAUSED` (`state=7`), installs blackhole routes for `POD_MESH_WAKE_VIPS` in kernel routing `table 196` (`metric 100`, matched by `ip rule pref 196`), inserts `POD-MESH-WAKE` `NFLOG` group `133` rules while leaving the container stopped, and automatically advertises `POD_MESH_WAKE_VIPS` over BGP unicast (`mesh-speak` -> `mesh-local`) with synthetic discard next-hops (`fd00::196` for IPv6, `192.0.2.196` for IPv4) and RFC 8092 Large Community `4294967295:196:10`.
+2. Matching traffic hitting `POD-MESH-WAKE` triggers `mesh-bmp.service` over netlink `NFLOG` group `133` (or you can trigger a wake manually with `sudo /usr/lib/systemd/pod-runtime mesh-notify wake pod-mesh-<name>`). `pod-mesh-ctl` atomically renames the state file from `paused/` to `waking/` to deduplicate packet bursts, clears `POD-MESH-WAKE` for that pod, starts `mesh-elect@pod-mesh-<name>.target`, and advertises `OWNED_RUNNING` (`state=6`) while keeping both `table 196` blackholes and BGP unicast wake routes advertised.
+3. Only when the pod reaches `READY` (`state=2`) and its inner service/BGP routes are live does `pod-mesh-ctl` withdraw the `table 196` blackholes and BGP unicast wake routes (make-before-break).
+4. When the application exits cleanly after an idle timeout, `IdleExitPod=yes` sets `Unit.SuccessAction=exit` (`status=0`) so `systemd` stops the pod cleanly rather than restarting it (`Restart=on-failure`). The `ExecStopPost` hook transitions `SERVICE_RESULT=success` back to `OWNED_PAUSED` (`state=7`), re-arms `table 196` and `POD-MESH-WAKE`, and re-advertises the BGP unicast wake routes.
 
-On host `pod-bgp.service` and upstream switches, import `table 196` into FRR (`ip import-table 196` and `ipv6 import-table 196`) and rank routes with RFC 8092 large-community policy so active pod announcements always outrank standby blackholes: `LP 100 > 80 > 10 > 5` (active primary `100`, active backup `80`, paused primary `10`, paused backup `5`).
+`compose_frr_config` automatically injects the host-side BGP wake plumbing on `pod-bgp.service`: blackhole static routes (`ipv6 route fd00::196/128 blackhole` and `ip route 192.0.2.196/32 blackhole`), `bgp large-community-list standard lc-mesh-wake permit 4294967295:196:10`, `route-map rm-mesh-wake-in` (`set local-preference 10`), and `route-map rm-mesh-wake-out` (`deny 10`), activating `neighbor mesh-local` on `ipv6 unicast` (and `ipv4 unicast` when present in the base FRR config). On upstream switches or peers, match `4294967295:196:10` to rank active pod announcements above paused wake blackholes (`LP 100 > 80 > 10 > 5`).
 
 ## Day-2 operations
 

@@ -55,7 +55,7 @@ Each host `bgpd` process (`pod-bgp.service`) keeps packet forwarding (SAFI 1) an
 | Property | Unicast domain (AFI 1/2, SAFI 1) | FlowSpec state domain (AFI 2, SAFI 133) |
 | --- | --- | --- |
 | Primary role | Route live network traffic to host loopbacks and pod VIPs | Replicate host capacity, pod eligibility, and ownership claims across cluster nodes |
-| BGP neighbours | Top-of-rack switches over VLAN subinterfaces | Cluster peers (`mesh-hubs`/`mesh-spokes` or `mesh-lateral`/`mesh-up`/`mesh-down`) plus the local `pod-mesh-ctl` speaker on `[fd00::2]:1791` |
+| BGP neighbours | Top-of-rack switches over VLAN subinterfaces plus the local `pod-mesh-ctl` speaker (`mesh-local` on `[fd00::2]:1791`) for paused/waking lazy-pod VIPs | Cluster peers (`mesh-hubs`/`mesh-spokes` or `mesh-lateral`/`mesh-up`/`mesh-down`) plus the local `pod-mesh-ctl` speaker on `[fd00::2]:1791` |
 | Linux kernel FIB impact | Installed by `zebra` for packet forwarding | Held in `bgpd` memory; never installed into the kernel forwarding table or nftables |
 | Role during failure | Withdraws a dead host's `/128` loopback when its physical link drops | Solver cross-checks SAFI 133 records against SAFI 1 and discards claims from unreachable hosts |
 
@@ -104,8 +104,8 @@ flowchart TB
 1. Local state injection (`[fd00::2]:1791`): `bgpd` connects to `mesh-node.socket` (`pod-mesh-ctl speak`). The speaker computes free memory and CPU (after static `pod-*.service` reserves) and scans `/usr/local/lib/systemd/system/pod-mesh-*.service`. It advertises host capacity (`svc=0`) and one rule per installed mobile pod (`svc=1, state=1` for `ELIGIBLE`, or `state=4` for `VETOED` when masked or failed).
 2. Inter-host BGP replication: host `bgpd` propagates SAFI 133 rules over multihop eBGP sessions bound to host `/128` loopbacks using the 2-level or 3-level policy above.
 3. Event-driven BMP RIB cache, `inotify`, and `NFLOG` wake (`127.0.0.1:1790`): FRR streams `bmp mirror`, `bmp monitor ipv6 unicast post-policy`, and `bmp stats interval 3000` heartbeats to `mesh-bmp.service`. `mesh-bmp.service` drains the non-blocking BMP socket until `EAGAIN` and reconciles immediately on BGP End-of-RIB (`EOR`) (with a `2 s` bulk-sync cap, replacing the former `350 ms` coalescing timer). It also holds `inotify` watches on unit directories and runtime state subdirectories plus an `NFLOG` group `133` wake socket for `POD-MESH-WAKE` traffic triggers. Baseline snapshots and `30 s` anti-entropy resyncs query `/run/pods/pod-bgp/vol/run/bgpd.vty` over `AF_UNIX` (falling back to `systemd-run ... vtysh` if absent). Rules whose originating host `/128` loopback is absent from SAFI 1 unicast are discarded.
-4. Deterministic solver and anchor-quorum promotion: the solver verifies anchor quorum (`mesh-quorum.target`), deducts owned bundles (`state=6` and `state=7`), and scores remaining headroom for unowned bundles. By default (`POD_MESH_INTENT_MS=0`), the winning host advertises `CLAIM_INTENT` (`state=5`) and root anchors emit `CLAIM_GRANT` (`state=8`) votes; once a strict anchor majority grants the claimant's slot and epoch, the winner promotes immediately to `OWNED_RUNNING` (`state=6`) and starts `mesh-elect@<pod>.target` (or `OWNED_PAUSED` `state=7` for `POD_MESH_STARTUP=sleep` pods, arming `table 196` blackhole routes and `POD-MESH-WAKE` triggers while leaving the container stopped). Setting `POD_MESH_INTENT_MS > 0` restores the legacy fixed tie-break timer.
-5. Dataplane convergence and feedback: `ExecStartPost` notifies the speaker to advertise active ownership (`state=6`, `OWNED_RUNNING`). Concurrently, `mesh-health@<pod>.service` runs event-driven Stage 2 (`systemd` D-Bus/unit watches), inner BGP (`POD_MESH_HEALTH_BGP_BMP_LISTEN` or `vtysh`), command, or OCI `user.pod.healthcheck` probes. Passing probes advertise `state=2` (`READY`), activating `mesh-ready@<pod>.target` across all hosts in quorum and withdrawing any `table 196` wake blackholes.
+4. Deterministic solver and anchor-quorum promotion: the solver verifies anchor quorum (`mesh-quorum.target`), deducts owned bundles (`state=6` and `state=7`), and scores remaining headroom for unowned bundles. By default (`POD_MESH_INTENT_MS=0`), the winning host advertises `CLAIM_INTENT` (`state=5`) and root anchors emit `CLAIM_GRANT` (`state=8`) votes; once a strict anchor majority grants the claimant's slot and epoch, the winner promotes immediately to `OWNED_RUNNING` (`state=6`) and starts `mesh-elect@<pod>.target` (or `OWNED_PAUSED` `state=7` for `POD_MESH_STARTUP=sleep` pods, arming `table 196` blackhole routes, `POD-MESH-WAKE` triggers, and BGP unicast wake advertisements with discard next-hops `fd00::196` / `192.0.2.196` and Large Community `4294967295:196:10` while leaving the container stopped). Setting `POD_MESH_INTENT_MS > 0` restores the legacy fixed tie-break timer.
+5. Dataplane convergence and feedback: `ExecStartPost` notifies the speaker to advertise active ownership (`state=6`, `OWNED_RUNNING`) while keeping wake unicast routes and `table 196` blackholes active for waking lazy pods (make-before-break). Concurrently, `mesh-health@<pod>.service` runs event-driven Stage 2 (`systemd` D-Bus/unit watches), inner BGP (`POD_MESH_HEALTH_BGP_BMP_LISTEN` or `vtysh`), command, or OCI `user.pod.healthcheck` probes. Passing probes advertise `state=2` (`READY`), activating `mesh-ready@<pod>.target` across all hosts in quorum and withdrawing any `table 196` wake blackholes and BGP unicast wake routes.
 
 ## Configuration reference
 
@@ -162,7 +162,7 @@ flowchart TB
 | `Environment=POD_MESH_HEALTH_BGP_APP=<app>` | `bgpd` | Stage 2 app identifier passed to `pod-exec` for the inner BGP health check |
 | `Environment=POD_MESH_HEALTH_CMD=<cmd>` | empty | Custom shell health check run on the host; when unset, `pod-mesh-ctl` falls back to `user.pod.healthcheck` on the Stage 2 image (with its `Interval`, `StartPeriod`, `Retries`, and `Timeout` as fallback defaults) |
 | `Environment=POD_MESH_STARTUP=active\|sleep` | `active` | Startup mode; `sleep` claims ownership in `OWNED_PAUSED` (`state=7`) without starting the container until woken |
-| `Environment=POD_MESH_WAKE_VIPS=<csv>` | empty | Comma- or space-separated VIP CIDRs installed into `table 196` blackholes and `POD-MESH-WAKE` `NFLOG` triggers while paused |
+| `Environment=POD_MESH_WAKE_VIPS=<csv>` | `<POD_MESH_V6>/128` when `POD_MESH_STARTUP=sleep`, else empty | Comma- or space-separated VIP CIDRs installed into `table 196` blackholes, `POD-MESH-WAKE` `NFLOG` triggers, and automatic `mesh-speak` BGP unicast wake advertisements (`4294967295:196:10`, next-hops `fd00::196` / `192.0.2.196`) while paused or waking |
 | `Environment=POD_MESH_WAKE_PORTS=<csv>` | empty | Optional comma- or space-separated `<proto>/<port>` or `<port>` filter list (default `tcp`) narrowing `POD-MESH-WAKE` `NFLOG` triggers |
 | `Environment=POD_MESH_PRE_WITHDRAW_HOOK=<path>` | global default | Per-pod hook run as `<path> "<unit>" --on-stop` before withdrawing ownership |
 
@@ -179,7 +179,7 @@ flowchart TB
 | `mesh-stepdown@<pod>.service` | Triggered via `OnFailure=` to evict `<pod>` if it hits `StartLimitBurst` |
 | `pod-mesh-.service.d/10-mesh.conf` | Drop-in binding every `pod-mesh-*.service` unit to `mesh-elect@%N.target` and lifecycle hooks |
 | `mesh-bmp.socket` and `mesh-bmp.service` | Persistent BMP consumer (`127.0.0.1:1790`), `inotify` state watcher, and `NFLOG` group `133` wake listener driving the placement solver |
-| `mesh-node.socket` and `mesh-node@.service` | Local SAFI 133 BGP speaker on `[fd00::2]:1791` |
+| `mesh-node.socket` and `mesh-node@.service` | Local BGP speaker on `[fd00::2]:1791` negotiating `(2, 133)` FlowSpec, `(2, 1)` IPv6 unicast, and `(1, 1)` IPv4 unicast (with Graceful Restart) |
 
 Each state transition is encoded as an IPv6 FlowSpec rule (`dst = pod_v6`, `src = host_v6`):
 
@@ -193,7 +193,7 @@ Each state transition is encoded as an IPv6 FlowSpec rule (`dst = pod_v6`, `src 
 | `1` | `4` | `VETOED` | Host has evicted, masked, or failed this pod (`0 ms` handover) |
 | `1` | `5` | `CLAIM_INTENT` | Pre-start claim request promoted by `CLAIM_GRANT` quorum (or legacy `POD_MESH_INTENT_MS > 0` timer) |
 | `1` | `6` | `OWNED_RUNNING` | Active pod ownership lock; ungraceful loss triggers peer hold-down (`24 s` in 2-level; `32 s` in 3-level spillover) |
-| `1` | `7` | `OWNED_PAUSED` | Host holds exclusive ownership and reserved capacity while container is stopped, with `table 196` blackhole route and `POD-MESH-WAKE` `NFLOG` trigger armed |
+| `1` | `7` | `OWNED_PAUSED` | Host holds exclusive ownership and reserved capacity while container is stopped, with `table 196` blackhole route, `POD-MESH-WAKE` `NFLOG` trigger, and BGP unicast wake route (`4294967295:196:10`) armed |
 | `1` | `8` | `CLAIM_GRANT` | Root anchor vote encoding `granted_slot` in `srcp` and monotonic `epoch` in `pktlen` |
 
 Return to [docs/clustering.md](clustering.md) or [README.md](../README.md).
