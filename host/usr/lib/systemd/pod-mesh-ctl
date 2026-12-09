@@ -3723,6 +3723,121 @@ def _wait_health_event(
     wake_event.clear()
 
 
+def _dbus_pump(proc: Any, ev: threading.Event, stop_event: Any) -> None:
+    try:
+        stdout = getattr(proc, "stdout", None)
+        if stdout is None:
+            return
+        for ln in stdout:
+            if stop_event.is_set():
+                break
+            s = ln.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                msg = json.loads(s)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(msg, dict) and msg.get("type") == "signal":
+                ev.set()
+            if stop_event.is_set():
+                break
+    except OSError:
+        pass
+
+
+def _parse_show_props(stdout: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for raw_line in (stdout or "").splitlines():
+        k, sep, v = raw_line.partition("=")
+        if sep:
+            props[k.strip()] = v.strip()
+    return props
+
+
+def _outer_unit_active(unit_prefix: str) -> bool:
+    try:
+        proc = subprocess.run(
+            ["/bin/systemctl", "show", "-p", "ActiveState", _unit_service(unit_prefix)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False
+    props = _parse_show_props(getattr(proc, "stdout", "") or "")
+    return props.get("ActiveState") == "active"
+
+
+def _is_clean_idle_shutdown(unit_prefix: str, meta: PodSpec) -> bool:
+    svc = _unit_service(unit_prefix)
+    try:
+        outer = subprocess.run(
+            ["/bin/systemctl", "show", "-p", "ActiveState,Result", svc],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3,
+        )
+        if outer.returncode == 0:
+            props = _parse_show_props(getattr(outer, "stdout", "") or "")
+            active_state = props.get("ActiveState", "")
+            result = props.get("Result", "")
+            if active_state in ("deactivating", "inactive") or (
+                result == "success" and active_state and active_state != "active"
+            ):
+                return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    if meta.startup == "sleep":
+        try:
+            isr = subprocess.run(
+                ["/bin/systemctl", "-M", unit_prefix, "is-system-running"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=3,
+            )
+            if (getattr(isr, "stdout", "") or "").strip() == "stopping":
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+        for app in meta.health_apps:
+            try:
+                inner = subprocess.run(
+                    [
+                        "/bin/systemctl",
+                        "-M",
+                        unit_prefix,
+                        "show",
+                        "-p",
+                        "ActiveState,Result,ExecMainStatus",
+                        _unit_service(app),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=3,
+                )
+                if inner.returncode == 0:
+                    props = _parse_show_props(getattr(inner, "stdout", "") or "")
+                    if (
+                        props.get("ActiveState") == "inactive"
+                        and props.get("Result") == "success"
+                        and props.get("ExecMainStatus") == "0"
+                    ):
+                        return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    return False
+
+
 def cmd_health(target: str) -> None:
     unit_prefix = _unit_stem(target)
     cfg = load_mesh_config()
@@ -3772,21 +3887,23 @@ def cmd_health(target: str) -> None:
         if health_apps:
             try:
                 dbus_proc = subprocess.Popen(
-                    ["/usr/bin/busctl", "-M", unit_prefix, "monitor", "--json=short", "org.freedesktop.systemd1"],
+                    [
+                        "/usr/bin/busctl",
+                        "-M",
+                        unit_prefix,
+                        "monitor",
+                        "--json=short",
+                        "--match=type='signal',sender='org.freedesktop.systemd1'",
+                    ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
                 )
-                def _dbus_pump(proc: subprocess.Popen[str], ev: threading.Event) -> None:
-                    try:
-                        if proc.stdout is not None:
-                            for _ln in proc.stdout:
-                                ev.set()
-                                if stop_event.is_set():
-                                    break
-                    except OSError:
-                        pass
-                threading.Thread(target=_dbus_pump, args=(dbus_proc, wake_event), daemon=True).start()
+                threading.Thread(
+                    target=_dbus_pump,
+                    args=(dbus_proc, wake_event, stop_event),
+                    daemon=True,
+                ).start()
             except OSError:
                 dbus_proc = None
 
@@ -3853,6 +3970,7 @@ def cmd_health(target: str) -> None:
     )
     _sd_notify(f"READY=1\nWATCHDOG_USEC={wd_usec}")
 
+    interval_sec = max(0.2, interval_ms / 1000.0)
     try:
         while not stop_event.is_set():
             probe_ok = run_health_probe(unit_prefix, meta, probe_timeout_sec, run_vol=frr_run_vol)
@@ -3862,11 +3980,25 @@ def cmd_health(target: str) -> None:
 
             if probe_ok:
                 consec_failures = 0
+                was_ready = is_ready
                 if not is_ready:
                     is_ready = True
                     has_ever_been_ready = True
                     cmd_notify("ready", unit_prefix)
+                _sd_notify("WATCHDOG=1")
+                if was_ready and wake_event is not None:
+                    if stop_event.wait(timeout=0.25):
+                        break
+                    _wait_health_event(stop_event, wake_event, max(0.2, interval_sec - 0.25))
+                else:
+                    _wait_health_event(stop_event, wake_event, interval_sec)
             else:
+                if _is_clean_idle_shutdown(unit_prefix, meta):
+                    stop_event.wait(timeout=0.5)
+                    if stop_event.is_set() or not _outer_unit_active(unit_prefix):
+                        break
+                    _sd_notify("WATCHDOG=1")
+                    continue
                 if is_ready:
                     is_ready = False
                     cmd_notify("unready", unit_prefix)
@@ -3878,9 +4010,13 @@ def cmd_health(target: str) -> None:
                 elif (mono_ms() - started_ms) >= startup_grace_ms:
                     cmd_evict(unit_prefix)
                     return
-
-            _sd_notify("WATCHDOG=1")
-            _wait_health_event(stop_event, wake_event, max(0.2, interval_ms / 1000.0))
+                _sd_notify("WATCHDOG=1")
+                if has_ever_been_ready:
+                    stop_event.wait(timeout=interval_sec)
+                else:
+                    if wake_event is not None and stop_event.wait(timeout=0.1):
+                        break
+                    _wait_health_event(stop_event, wake_event, interval_sec)
     finally:
         if dbus_proc is not None:
             try:
