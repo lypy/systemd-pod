@@ -2908,11 +2908,23 @@ def _targets_active_without_stop_job(*targets: str) -> bool:
     )
 
 
+def _host_netns_cmd(cmd: list[str]) -> list[str]:
+    try:
+        self_ns = os.readlink("/proc/self/ns/net")
+        host_ns = os.readlink("/proc/1/ns/net")
+    except OSError:
+        return cmd
+    if self_ns == host_ns:
+        return cmd
+    nsenter_bin = shutil.which("nsenter") or "/usr/bin/nsenter"
+    return [nsenter_bin, "--net=/proc/1/ns/net", "--", *cmd]
+
+
 def _ensure_wake_ip_rules() -> None:
     ip_bin = shutil.which("ip") or "/usr/sbin/ip"
     for fam in ("-4", "-6"):
         chk = subprocess.run(
-            [ip_bin, fam, "rule", "list", "pref", WAKE_ROUTE_TABLE],
+            _host_netns_cmd([ip_bin, fam, "rule", "list", "pref", WAKE_ROUTE_TABLE]),
             capture_output=True,
             text=True,
             check=False,
@@ -2922,7 +2934,7 @@ def _ensure_wake_ip_rules() -> None:
         if chk.returncode == 0 and f"lookup {WAKE_ROUTE_TABLE}" in out:
             continue
         subprocess.run(
-            [ip_bin, fam, "rule", "add", "pref", WAKE_ROUTE_TABLE, "lookup", WAKE_ROUTE_TABLE],
+            _host_netns_cmd([ip_bin, fam, "rule", "add", "pref", WAKE_ROUTE_TABLE, "lookup", WAKE_ROUTE_TABLE]),
             check=False,
             timeout=5,
         )
@@ -2962,7 +2974,7 @@ def _sync_pod_wake_routes(meta: PodSpec, *, install: bool) -> None:
                 ip_bin, fam, "route", "del", "blackhole", cidr,
                 "table", WAKE_ROUTE_TABLE, "proto", WAKE_ROUTE_TABLE, "metric", "100",
             ]
-        subprocess.run(cmd, capture_output=True, check=False, timeout=5)
+        subprocess.run(_host_netns_cmd(cmd), capture_output=True, check=False, timeout=5)
 
 
 def _parse_wake_port_match(raw_port: str) -> str:
@@ -3029,7 +3041,7 @@ def sync_wake_firewall(pods: list[PodSpec] | None = None) -> None:
             "",
         ])
         subprocess.run(
-            [restore_bin, "-w", "--noflush"],
+            _host_netns_cmd([restore_bin, "-w", "--noflush"]),
             input=payload,
             text=True,
             capture_output=True,
@@ -3038,14 +3050,14 @@ def sync_wake_firewall(pods: list[PodSpec] | None = None) -> None:
         )
         if rules_by_fam[fam]:
             jump_chk = subprocess.run(
-                [ipt_bin, "-t", "raw", "-w", "-C", "PREROUTING", "-j", WAKE_FW_CHAIN],
+                _host_netns_cmd([ipt_bin, "-t", "raw", "-w", "-C", "PREROUTING", "-j", WAKE_FW_CHAIN]),
                 capture_output=True,
                 check=False,
                 timeout=5,
             )
             if jump_chk.returncode != 0:
                 subprocess.run(
-                    [ipt_bin, "-t", "raw", "-w", "-I", "PREROUTING", "1", "-j", WAKE_FW_CHAIN],
+                    _host_netns_cmd([ipt_bin, "-t", "raw", "-w", "-I", "PREROUTING", "1", "-j", WAKE_FW_CHAIN]),
                     capture_output=True,
                     check=False,
                     timeout=5,
@@ -4528,7 +4540,7 @@ def fence_local_pods(
         ip_bin = shutil.which("ip") or "/usr/sbin/ip"
         for fam in ("-4", "-6"):
             subprocess.run(
-                [ip_bin, fam, "route", "flush", "table", WAKE_ROUTE_TABLE],
+                _host_netns_cmd([ip_bin, fam, "route", "flush", "table", WAKE_ROUTE_TABLE]),
                 capture_output=True,
                 check=False,
                 timeout=5,
