@@ -2547,6 +2547,13 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             bgp_insert_idx = idx
             break
 
+    bgp_global_insert_idx = bgp_insert_idx
+    for idx in range(bgp_start_idx + 1, bgp_insert_idx):
+        stripped = lines[idx].lstrip()
+        if stripped.startswith(("neighbor ", "address-family ")):
+            bgp_global_insert_idx = idx
+            break
+
     topo = _resolve_mesh_topology(cfg)
     self_v6 = topo["self_v6"]
     spillover_active = bool(topo["spillover_active"])
@@ -2626,12 +2633,15 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             ),
         ])
 
-    in_bgp_lines = [
+    bgp_global_lines = [
         " !",
         " bgp graceful-restart",
         " bgp graceful-restart preserve-fw-state",
         f" bgp graceful-restart restart-time {gr_restart_sec}",
         f" bgp graceful-restart stalepath-time {gr_stalepath_sec}",
+    ]
+
+    in_bgp_lines = [
         " !",
         " bmp targets pod-mesh",
         "  bmp mirror",
@@ -2737,7 +2747,9 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
     out_lines = (
         lines[:bgp_start_idx]
         + pre_lines
-        + lines[bgp_start_idx:bgp_insert_idx]
+        + lines[bgp_start_idx:bgp_global_insert_idx]
+        + bgp_global_lines
+        + lines[bgp_global_insert_idx:bgp_insert_idx]
         + in_bgp_lines
         + lines[bgp_insert_idx:]
     )
