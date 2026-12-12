@@ -3530,14 +3530,87 @@ cmd_enter() {
 
     if [ -n "$target_app" ]; then
         if pid="$(stage2_pid "$target_app")"; then
-            s2_shell="/bin/sh"
-            if [ -x "/proc/${pid}/root/bin/bash" ]; then
-                s2_shell="/bin/bash"
+            s2_uid="0"
+            s2_gid="0"
+            if [ -r "/proc/${pid}/status" ]; then
+                _s2_ifs="$IFS"
+                IFS=" $(printf '\t')"
+                while read -r _st_k _st_r _st_e _st_rest || [ -n "${_st_k:-}" ]; do
+                    case "${_st_k:-}" in
+                        Uid:)
+                            case "${_st_e:-}" in
+                                ''|*[!0-9]*) s2_uid="0" ;;
+                                *) s2_uid="$_st_e" ;;
+                            esac
+                            ;;
+                        Gid:)
+                            case "${_st_e:-}" in
+                                ''|*[!0-9]*) s2_gid="0" ;;
+                                *) s2_gid="$_st_e" ;;
+                            esac
+                            ;;
+                    esac
+                done < "/proc/${pid}/status" || true
+                IFS="$_s2_ifs"
             fi
-            export USER=root LOGNAME=root HOME=/root SHELL="$s2_shell"
+
+            s2_user=""
+            s2_home=""
+            s2_pw_shell=""
+            if [ -r "/proc/${pid}/root/etc/passwd" ]; then
+                while IFS=: read -r _pw_name _pw_pw _pw_uid _pw_gid _pw_gecos _pw_home _pw_shell _pw_rest || [ -n "${_pw_name:-}" ]; do
+                    case "${_pw_name:-}" in
+                        ""|\#*) continue ;;
+                    esac
+                    if [ "${_pw_uid:-}" = "$s2_uid" ]; then
+                        s2_user="$_pw_name"
+                        s2_home="${_pw_home:-}"
+                        s2_pw_shell="${_pw_shell:-}"
+                        break
+                    fi
+                done < "/proc/${pid}/root/etc/passwd" || true
+            fi
+            if [ -z "$s2_user" ]; then
+                if [ "$s2_uid" = "0" ]; then
+                    s2_user="root"
+                else
+                    s2_user="$s2_uid"
+                fi
+            fi
+            if [ -z "$s2_home" ]; then
+                if [ "$s2_uid" = "0" ]; then
+                    s2_home="/root"
+                else
+                    s2_home="/"
+                fi
+            fi
+
+            s2_shell=""
+            case "$s2_pw_shell" in
+                ""|*/nologin|*/false) ;;
+                /*)
+                    if [ -x "/proc/${pid}/root${s2_pw_shell}" ]; then
+                        s2_shell="$s2_pw_shell"
+                    fi
+                    ;;
+            esac
+            if [ -z "$s2_shell" ]; then
+                if [ -x "/proc/${pid}/root/bin/bash" ]; then
+                    s2_shell="/bin/bash"
+                else
+                    s2_shell="/bin/sh"
+                fi
+            fi
+
+            export USER="$s2_user" LOGNAME="$s2_user" HOME="$s2_home" SHELL="$s2_shell"
             ns_flags="$(nsenter_stage2_args "$pid")"
-            # shellcheck disable=SC2086
-            exec /usr/bin/nsenter --target="$pid" $ns_flags --root --wd -- "$s2_shell" -l
+            if [ "$s2_uid" != "0" ] || [ "$s2_gid" != "0" ]; then
+                # shellcheck disable=SC2086
+                exec /usr/bin/nsenter --target="$pid" $ns_flags --root --wd --setuid="$s2_uid" --setgid="$s2_gid" -- "$s2_shell" -l
+            else
+                # shellcheck disable=SC2086
+                exec /usr/bin/nsenter --target="$pid" $ns_flags --root --wd -- "$s2_shell" -l
+            fi
         fi
         printf "Warning: Stage 2 service '%s.service' is not running; falling back to Stage 1 shell.\n" "$target_app" >&2
     fi

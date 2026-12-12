@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.3.1
+Version:        0.3.6
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,9 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Sat Dec 12 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.6-1
+- Match the running Stage 2 process effective UID/GID and /etc/passwd identity in cmd_enter() / pod-enter
+
 * Mon Dec 07 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.1-1
 - Fix mesh-elect@.target Upholds= stop loop by using Wants=%i.service
 - Build and flush cmd_speak() initial SAFI 133 snapshot + EOR atomically before BGP OPEN
