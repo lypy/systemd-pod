@@ -46,6 +46,7 @@ AS_TRANS: Final[int] = 23456
 MESH_FW_CHAIN: Final[str] = "POD-MESH-BGP"
 WAKE_FW_CHAIN: Final[str] = "POD-MESH-WAKE"
 WAKE_ROUTE_TABLE: Final[str] = "196"
+WAKE_DUMMY_DEV: Final[str] = "pod-wake0"
 WAKE_NFLOG_GROUP: Final[int] = 133
 WAKE_LCOMM: Final[str] = "4294967295:196:10"
 WAKE_NEXTHOP_V6: Final[str] = "fd00::196"
@@ -2967,23 +2968,79 @@ def _normalize_wake_cidr(raw: str) -> tuple[str, str] | None:
     return fam, f"{addr_part}/{pfx}"
 
 
+def _ensure_wake_dummy_dev() -> bool:
+    ip_bin = shutil.which("ip") or "/usr/sbin/ip"
+    chk = subprocess.run(
+        _host_netns_cmd([ip_bin, "link", "show", "dev", WAKE_DUMMY_DEV]),
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    if chk.returncode != 0:
+        add_res = subprocess.run(
+            _host_netns_cmd([ip_bin, "link", "add", WAKE_DUMMY_DEV, "type", "dummy"]),
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        if add_res.returncode != 0:
+            return False
+    subprocess.run(
+        _host_netns_cmd([ip_bin, "link", "set", "dev", WAKE_DUMMY_DEV, "addrgenmode", "none"]),
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    up_res = subprocess.run(
+        _host_netns_cmd([ip_bin, "link", "set", "dev", WAKE_DUMMY_DEV, "up"]),
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    if up_res.returncode != 0:
+        return False
+    rechk = subprocess.run(
+        _host_netns_cmd([ip_bin, "link", "show", "dev", WAKE_DUMMY_DEV]),
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    return rechk.returncode == 0
+
+
 def _sync_pod_wake_routes(meta: PodSpec, *, install: bool) -> None:
     if not meta.wake_vips:
         return
     ip_bin = shutil.which("ip") or "/usr/sbin/ip"
+    use_dummy = _ensure_wake_dummy_dev() if install else False
     for raw_vip in meta.wake_vips:
         norm = _normalize_wake_cidr(raw_vip)
         if norm is None:
             continue
         fam, cidr = norm
         if install:
-            cmd = [
-                ip_bin, fam, "route", "replace", "blackhole", cidr,
-                "table", WAKE_ROUTE_TABLE, "proto", WAKE_ROUTE_TABLE, "metric", "100",
-            ]
+            if use_dummy:
+                subprocess.run(
+                    _host_netns_cmd([
+                        ip_bin, fam, "route", "del", "blackhole", cidr,
+                        "table", WAKE_ROUTE_TABLE, "proto", WAKE_ROUTE_TABLE, "metric", "100",
+                    ]),
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+                cmd = [
+                    ip_bin, fam, "route", "replace", cidr, "dev", WAKE_DUMMY_DEV,
+                    "table", WAKE_ROUTE_TABLE, "proto", WAKE_ROUTE_TABLE, "metric", "100",
+                ]
+            else:
+                cmd = [
+                    ip_bin, fam, "route", "replace", "blackhole", cidr,
+                    "table", WAKE_ROUTE_TABLE, "proto", WAKE_ROUTE_TABLE, "metric", "100",
+                ]
         else:
             cmd = [
-                ip_bin, fam, "route", "del", "blackhole", cidr,
+                ip_bin, fam, "route", "del", cidr,
                 "table", WAKE_ROUTE_TABLE, "proto", WAKE_ROUTE_TABLE, "metric", "100",
             ]
         subprocess.run(_host_netns_cmd(cmd), capture_output=True, check=False, timeout=5)
@@ -3061,19 +3118,20 @@ def sync_wake_firewall(pods: list[PodSpec] | None = None) -> None:
             timeout=5,
         )
         if rules_by_fam[fam]:
-            jump_chk = subprocess.run(
-                _host_netns_cmd([ipt_bin, "-t", "raw", "-w", "-C", "PREROUTING", "-j", WAKE_FW_CHAIN]),
-                capture_output=True,
-                check=False,
-                timeout=5,
-            )
-            if jump_chk.returncode != 0:
-                subprocess.run(
-                    _host_netns_cmd([ipt_bin, "-t", "raw", "-w", "-I", "PREROUTING", "1", "-j", WAKE_FW_CHAIN]),
+            for hook_chain in ("PREROUTING", "OUTPUT"):
+                jump_chk = subprocess.run(
+                    _host_netns_cmd([ipt_bin, "-t", "raw", "-w", "-C", hook_chain, "-j", WAKE_FW_CHAIN]),
                     capture_output=True,
                     check=False,
                     timeout=5,
                 )
+                if jump_chk.returncode != 0:
+                    subprocess.run(
+                        _host_netns_cmd([ipt_bin, "-t", "raw", "-w", "-I", hook_chain, "1", "-j", WAKE_FW_CHAIN]),
+                        capture_output=True,
+                        check=False,
+                        timeout=5,
+                    )
 
 
 def _nla_pack(nla_type: int, payload: bytes) -> bytes:

@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.3.6
+Version:        0.3.7
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,9 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Fri Dec 18 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.7-1
+- Support same-host lazy pod wake via pod-wake0 dummy interface in table 196 and raw OUTPUT NFLOG hook
+
 * Sat Dec 12 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.6-1
 - Match the running Stage 2 process effective UID/GID and /etc/passwd identity in cmd_enter() / pod-enter
 
