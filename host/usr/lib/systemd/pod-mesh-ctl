@@ -37,7 +37,7 @@ UNIT_DIRS = [
     Path("/usr/lib/systemd/system"),
     Path("/lib/systemd/system"),
 ]
-_STATE_SUBDIRS: Final[tuple[str, ...]] = ("stopped", "vetoed", "ready", "claiming", "paused", "waking", "grants")
+_STATE_SUBDIRS: Final[tuple[str, ...]] = ("stopped", "vetoed", "ready", "claiming", "paused", "waking", "grants", "auto-unevict")
 _EMPTY_V6: Final[frozenset[IPv6Address]] = frozenset()
 MACHINES_DIR = Path(os.environ.get("POD_MACHINES_DIR", "/var/lib/machines"))
 RUN_PODS_DIR = Path("/run/pods")
@@ -52,6 +52,7 @@ WAKE_LCOMM: Final[str] = "4294967295:196:10"
 WAKE_NEXTHOP_V6: Final[str] = "fd00::196"
 WAKE_NEXTHOP_V4: Final[str] = "192.0.2.196"
 DEFAULT_INTENT_MS: Final[int] = 0
+VOLUNTARY_HANDOVER_HOLD_MS: Final[int] = 1_000
 DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 24_000
 BMP_EOR_SYNC_CAP_MS: Final[int] = 2_000
 _REAL_THREADING_EVENT: Final[type[threading.Event]] = threading.Event
@@ -176,6 +177,7 @@ class ReconcilePlan:
     notify_actions: list[tuple[str, str]]
     fence_units: list[str]
     next_wakeup_ms: int
+    auto_unevict_units: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1913,6 +1915,7 @@ def compute_reconcile_plan(
     *,
     node_slots: dict[IPv6Address, int] | None = None,
     fenced_hosts: set[IPv6Address] | None = None,
+    auto_unevict_units: set[str] | frozenset[str] = frozenset(),
 ) -> ReconcilePlan:
     (
         drained_nodes,
@@ -2034,6 +2037,8 @@ def compute_reconcile_plan(
     bundle_owners: dict[str, IPv6Address] = {}
     held_bundles: set[str] = set()
     newly_paused: set[str] = set()
+    auto_unevict_ready: list[str] = []
+    prev_owned_bundles: set[str] = set(state.observed_owners.keys())
     anchor_set = set(anchors)
 
     # Pass 1 & 1b: Existing active owners and ungraceful vs graceful release tracking
@@ -2068,27 +2073,47 @@ def compute_reconcile_plan(
                         or (STATE_DIR / "paused" / m.name).exists()
                     ):
                         notify_actions.append(("withdraw", m.name))
+            if auto_unevict_units and not is_stopped and not local_drained:
+                b_auto = [m.name for m in b.members if m.name in auto_unevict_units]
+                if b_auto and all(
+                    self_v6 not in owned_srcs.get(m.v6, _EMPTY_V6)
+                    and any(
+                        h != self_v6
+                        and (
+                            h in ready_srcs.get(m.v6, _EMPTY_V6)
+                            or h in paused_srcs.get(m.v6, _EMPTY_V6)
+                        )
+                        for h in owned_srcs.get(m.v6, _EMPTY_V6)
+                    )
+                    for m in b.members
+                ):
+                    auto_unevict_ready.extend(b_auto)
             _cancel_claim(b)
         else:
             prev = state.observed_owners.get(b.bundle_id)
             if prev is not None:
-                if (
-                    is_stopped
-                    or prev in drained_nodes
-                    or prev in (fenced_hosts or _EMPTY_V6)
-                    or any(prev in veto_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
-                ):
+                if is_stopped or prev in (fenced_hosts or _EMPTY_V6):
                     state.observed_owners.pop(b.bundle_id, None)
                     state.ungraceful_lost_ms.pop(b.bundle_id, None)
                 else:
+                    prev_voluntary = prev in live_hosts and (
+                        prev in drained_nodes
+                        or any(prev in veto_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
+                        or any(prev not in eligible_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
+                    )
+                    hold_ms = (
+                        min(timing.takeover_hold_ms, VOLUNTARY_HANDOVER_HOLD_MS)
+                        if prev_voluntary
+                        else timing.takeover_hold_ms
+                    )
                     lost_at = state.ungraceful_lost_ms.get(b.bundle_id)
                     if lost_at is None or lost_at > now_ms:
                         lost_at = now_ms
                         state.ungraceful_lost_ms[b.bundle_id] = lost_at
                     elapsed = now_ms - lost_at
-                    if elapsed < timing.takeover_hold_ms:
+                    if elapsed < hold_ms:
                         held_bundles.add(b.bundle_id)
-                        rem_hold = timing.takeover_hold_ms - elapsed
+                        rem_hold = hold_ms - elapsed
                         next_wakeup_ms = min(next_wakeup_ms, max(50, rem_hold))
                         _cancel_claim(b)
                     else:
@@ -2104,6 +2129,17 @@ def compute_reconcile_plan(
         if is_stopped or b.bundle_id in held_bundles:
             _cancel_claim(b)
             continue
+
+        is_paused_anywhere = any(paused_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
+        if b.bundle_id not in prev_owned_bundles and not is_paused_anywhere:
+            quorum_needed = min(len(live_hosts), (len(anchors) // 2) + 1)
+            known_hosts: set[IPv6Address] | None = None
+            for m in b.members:
+                seen_m = (eligible_srcs.get(m.v6, _EMPTY_V6) | veto_srcs.get(m.v6, _EMPTY_V6)) & live_hosts
+                known_hosts = seen_m if known_hosts is None else (known_hosts & seen_m)
+            if len(known_hosts or _EMPTY_V6) < quorum_needed:
+                _cancel_claim(b)
+                continue
 
         eligible_hosts = set(nodes.keys())
         if local_drained:
@@ -2264,6 +2300,7 @@ def compute_reconcile_plan(
         notify_actions=notify_actions,
         fence_units=[],
         next_wakeup_ms=next_wakeup_ms,
+        auto_unevict_units=auto_unevict_ready,
     )
 
 def _index_safi_rib(
@@ -2354,6 +2391,34 @@ def _index_safi_rib(
     )
 
 
+def _read_local_waking_v6s() -> set[IPv6Address]:
+    waking_dir = STATE_DIR / "waking"
+    out: set[IPv6Address] = set()
+    if not waking_dir.is_dir():
+        return out
+    try:
+        entries = list(waking_dir.iterdir())
+    except OSError:
+        return out
+    for fpath in entries:
+        if not fpath.is_file():
+            continue
+        raw = ""
+        try:
+            raw = fpath.read_text(encoding="utf-8").strip()
+        except OSError:
+            raw = ""
+        if not raw:
+            raw = _resolve_unit_v6(fpath.name)
+        if not raw:
+            continue
+        try:
+            out.add(parse_v6(raw))
+        except (AddressValueError, ValueError):
+            continue
+    return out
+
+
 def marshal_cluster_status(
     self_v6: IPv6Address,
     anchors: list[IPv6Address],
@@ -2361,6 +2426,7 @@ def marshal_cluster_status(
     spokes: tuple[IPv6Address, ...] | list[IPv6Address] = (),
     nodes_slots: list[str | None] | None = None,
     fanout_triads: int = DEFAULT_FANOUT_TRIADS,
+    local_waking_v6s: set[IPv6Address] | frozenset[IPv6Address] = _EMPTY_V6,
 ) -> dict[str, Any]:
     (
         drained_nodes,
@@ -2451,6 +2517,8 @@ def marshal_cluster_status(
                 phase = "draining"
             elif primary in ready_srcs.get(dst, set()):
                 phase = "ready"
+            elif self_v6 in owners and self_v6 not in ready_srcs.get(dst, set()) and dst in local_waking_v6s:
+                phase = "waking"
             elif primary in paused_srcs.get(dst, set()):
                 phase = "paused"
             else:
@@ -3436,6 +3504,7 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
                 atomic_write_text(STATE_DIR / "vetoed" / unit_prefix, v6, mode=0o600)
         case "unveto":
             (STATE_DIR / "vetoed" / unit_prefix).unlink(missing_ok=True)
+            (STATE_DIR / "auto-unevict" / unit_prefix).unlink(missing_ok=True)
         case "ready":
             if v6:
                 atomic_write_text(STATE_DIR / "ready" / unit_prefix, v6, mode=0o600)
@@ -3606,9 +3675,14 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
     _send_notify_dgram(dgram_msg)
 
 
-def cmd_evict(target: str) -> None:
+def cmd_evict(target: str, sticky: bool = False) -> None:
     unit_prefix = _unit_stem(target)
     v6 = _resolve_unit_v6(unit_prefix)
+    auto_unevict_path = STATE_DIR / "auto-unevict" / unit_prefix
+    if sticky:
+        auto_unevict_path.unlink(missing_ok=True)
+    elif v6:
+        atomic_write_text(auto_unevict_path, v6, mode=0o600)
     cmd_notify("veto", unit_prefix, v6)
     subprocess.run(
         ["/bin/systemctl", "mask", "--runtime", _unit_service(unit_prefix)],
@@ -3648,6 +3722,7 @@ def cmd_unevict(target: str) -> None:
     unit_prefix = _unit_stem(target)
     svc = _unit_service(unit_prefix)
     v6 = _resolve_unit_v6(unit_prefix)
+    (STATE_DIR / "auto-unevict" / unit_prefix).unlink(missing_ok=True)
     subprocess.run(["/bin/systemctl", "unmask", "--runtime", svc], check=False, timeout=10)
     subprocess.run(["/bin/systemctl", "reset-failed", svc], check=False, timeout=10)
     cmd_notify("unveto", unit_prefix, v6)
@@ -4673,6 +4748,13 @@ def reconcile_once(
     pods = discover_all_mesh_pods()
     now_ms = mono_ms()
     local_drained = (STATE_DIR / "drained").exists()
+    auto_unevict_names: set[str] = set()
+    auto_unevict_dir = STATE_DIR / "auto-unevict"
+    if auto_unevict_dir.is_dir():
+        try:
+            auto_unevict_names = {f.name for f in auto_unevict_dir.iterdir() if f.is_file()}
+        except OSError:
+            auto_unevict_names = set()
     plan = compute_reconcile_plan(
         self_v6,
         anchors,
@@ -4683,6 +4765,7 @@ def reconcile_once(
         timing,
         local_drained=local_drained,
         node_slots=node_slots,
+        auto_unevict_units=auto_unevict_names,
     )
     if state.quorum_active and state.last_confirmed_quorum_ms == now_ms:
         state.last_confirmed_quorum_ms = probe_start_ms
@@ -4690,6 +4773,23 @@ def reconcile_once(
 
     for act, unit_pref in plan.notify_actions:
         cmd_notify(act, unit_pref)
+    next_wake_ms = plan.next_wakeup_ms
+    if plan.auto_unevict_units:
+        for unit_pref in plan.auto_unevict_units:
+            svc = _unit_service(unit_pref)
+            try:
+                subprocess.run(["/bin/systemctl", "unmask", "--runtime", svc], check=False, timeout=10)
+                subprocess.run(["/bin/systemctl", "reset-failed", svc], check=False, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            (STATE_DIR / "auto-unevict" / unit_pref).unlink(missing_ok=True)
+        try:
+            subprocess.run(["/bin/systemctl", "daemon-reload"], check=False, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for unit_pref in plan.auto_unevict_units:
+            cmd_notify("unveto", unit_pref)
+        next_wake_ms = min(next_wake_ms, 500)
     starts = list(dict.fromkeys(u for act, u in plan.systemd_actions if act == "start"))
     stops = list(dict.fromkeys(u for act, u in plan.systemd_actions if act == "stop"))
     for act, units in (("start", starts), ("stop", stops)):
@@ -4705,7 +4805,7 @@ def reconcile_once(
             overrun_ms = max(0, (mono_ms() - prev_last_quorum_ms) - timing.lease_ms)
             fence_budget_ms = max(500, timing.fence_stop_ms - overrun_ms)
         fence_local_pods(plan.fence_units, fence_budget_ms)
-    return plan.next_wakeup_ms
+    return next_wake_ms
 
 
 def _open_bmp_listen_socket(bmp_listen: str) -> socket.socket:
@@ -4903,6 +5003,7 @@ def cmd_status(as_json: bool = False) -> None:
         spokes=spokes,
         nodes_slots=cfg.get("nodes"),
         fanout_triads=int(cfg.get("fanout_triads") or DEFAULT_FANOUT_TRIADS),
+        local_waking_v6s=_read_local_waking_v6s(),
     )
     if as_json:
         print(json.dumps(report, indent=2))
@@ -4947,8 +5048,19 @@ def main() -> None:
             cmd_notify(act, target, "")
         case ["notify", act, target, explicit_v6]:
             cmd_notify(act, target, explicit_v6)
-        case ["evict", target]:
-            cmd_evict(target)
+        case ["evict", *rest]:
+            sticky = False
+            targets: list[str] = []
+            for arg in rest:
+                if arg == "--sticky":
+                    sticky = True
+                elif arg.startswith("-"):
+                    sys.exit(f"Unknown evict option: {arg}")
+                else:
+                    targets.append(arg)
+            if len(targets) != 1:
+                sys.exit("Usage: pod-mesh-ctl evict [--sticky] <unit>")
+            cmd_evict(targets[0], sticky=sticky)
         case ["unevict", target]:
             cmd_unevict(target)
         case ["health", target]:
