@@ -7,7 +7,7 @@
 Download the `.deb` (Debian or Ubuntu) or `.rpm` (Fedora or RHEL-compatible) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases):
 
 ```sh
-# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.3.1)
+# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.4.0)
 curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod_<version>_all.deb"
 sudo apt-get update
 sudo apt-get install -y "./systemd-pod_<version>_all.deb"
@@ -133,11 +133,11 @@ sudo /usr/lib/systemd/pod-runtime gc
 - Networking and port publishing support host networking, private loopback namespaces with TCP `Publish=` forwarding, 802.1Q VLAN subinterfaces, and optional in-pod `systemd-networkd` configuration.
 - Isolation presets (`baseline`, `hardened`, and `strict`), read-only root filesystems with automatic OCI `VOLUME` write paths, and `UserNS=pick` unprivileged UID mapping are built into `[X-Pod]` and `pod-runtime execute`.
 - Local root filesystems can be sealed into the image store with `pod-runtime seal` without an OCI registry.
-- Multi-host failover across clusters of three or more hosts is available through the optional `pod-mesh-ctl` scheduler using BGP without an external consensus database, including socket-activated lazy pods (`POD_MESH_STARTUP=sleep`).
+- Multi-host failover across clusters of three or more hosts is available through the optional `pod-mesh-ctl` stateless causal BGP scheduler without an external consensus database, including 0 ms voluntary `RELEASED(e)` handover, per-boot anchor cooldown safety, and socket-activated lazy pods (`POD_MESH_STARTUP=sleep`).
 
 | Document | Contents |
 | --- | --- |
 | [docs/reference.md](docs/reference.md) | Unified `[X-Pod]` and `pod-runtime execute` option reference, `init-stage1`/`import`/`seal`/`gc` commands, manual installation, and manual Stage 1 builds |
 | [docs/architecture.md](docs/architecture.md) | Three-stage lifecycle diagram, image store and `user.pod.*` metadata layout, `10-defaults.conf`, security and filesystem isolation, port publishing, and logging mechanics |
-| [docs/clustering.md](docs/clustering.md) | Optional multi-host clustering quickstart, FRR `pod-bgp.service` setup, adding or draining nodes, affinity rules, and day-2 operations |
-| [docs/clustering-protocol.md](docs/clustering-protocol.md) | Triad spillover topology, BGP SAFI 1 versus SAFI 133 routing domains, BMP control loop, all `POD_MESH_*` environment variables, generated units, and wire states |
+| [docs/clustering.md](docs/clustering.md) | Optional multi-host clustering quickstart, FRR `pod-bgp.service` setup, adding or draining nodes, `pod-bgp.service` restarts, anchor reboot cooldown, and day-2 operations |
+| [docs/clustering-protocol.md](docs/clustering-protocol.md) | Triad spillover topology, BGP SAFI 1 versus SAFI 133 routing domains, BMP trigger loop, 31-bit bit-packed NLRI layout, fencing inequality, all `POD_MESH_*` environment variables, persistence paths, generated units, and wire states (`1..11`) |

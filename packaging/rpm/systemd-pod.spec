@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.3.9
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,13 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Tue Dec 22 2026 Elijah Charles <elijah.charles@gmail.com> - 0.4.0-1
+- Implement stateless causal BGP leaderless protocol with per-boot anchor cooldown
+- Pack 31-bit monotonic epoch and 16-bit slot inside existing 54 B SAFI 133 FlowSpec NLRI (WAKING=9, RELEASED=10, SPLIT_VOID=11) and fix parse_frr_vtysh_stream key collision with order-independent max-epoch reduction
+- Disable BGP Graceful Restart on SAFI 133 mesh sessions (neighbor graceful-restart-disable + omit (2,133) from BGP OPEN GR capability) and set default timers (lease=4s, fence_stop=5s, takeover_hold=18s/26s, grant_pin_grace=0s) with fencing-inequality validation
+- Enforce stateless one-time per-boot anchor cooldown (takeover_hold_ms via /run/systemd-pod-mesh/anchor-boot-ready) plus peer-anchor BMP EOR wait before voting, keeping grants, split-voids, and owned-epoch strictly under /run/systemd-pod-mesh
+- Enforce grant-backed 2-of-3 owner liveness, withdrawal-anchored TAKEOVER_HOLD, strict 3-way SPLIT_VOID(e), 0 ms RELEASED(e) handover (removing VOLUNTARY_HANDOVER_HOLD_MS), BindsTo all-members-stopped release, stale RELEASED GC, causal auto-unevict (READY(e' > e_evict) only), and remove new-pod quorum gate
+
 * Tue Dec 22 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.9-1
 - Stop mesh-elect@.target before runtime-masking in cmd_evict() with dynamic TimeoutStopSec stop timeout
 - Add mesh-pre-withdraw helper with env, unmasked unit-file, and global config fallback plus duration logging

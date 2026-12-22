@@ -19,7 +19,7 @@ sudo install -m 0644 host/etc/systemd/system/pod-.service.d/10-defaults.conf \
 sudo systemctl daemon-reload
 ```
 
-Packaged installations place `10-defaults.conf` in `/usr/lib/systemd/system/pod-.service.d/10-defaults.conf`. Reserve the `pod-*.service` prefix on the host for pods so unrelated units do not inherit `10-defaults.conf`.
+Packaged installations place `10-defaults.conf` in `/usr/lib/systemd/system/pod-.service.d/10-defaults.conf`. Reserve the `pod-*.service` prefix on the host for pods so unrelated units do not inherit `10-defaults.conf`. When clustering is enabled, all scheduler state is kept ephemerally under `/run/systemd-pod-mesh/`; see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md) for all `mesh-*` subcommands and `POD_MESH_*` variables.
 
 ## Image commands
 
