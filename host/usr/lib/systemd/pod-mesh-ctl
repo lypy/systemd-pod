@@ -28,6 +28,7 @@ from typing import Any, Final
 
 RUN_UNITS_DIR = Path("/run/systemd/system")
 STATE_DIR = Path("/run/systemd-pod-mesh")
+PERSIST_DIR = Path("/var/lib/systemd-pod-mesh")
 COMPOSED_FRR_DIR = Path("/run/systemd-pod-mesh-frr")
 NOTIFY_SOCK = STATE_DIR / "notify.sock"
 UNIT_DIRS = [
@@ -37,7 +38,20 @@ UNIT_DIRS = [
     Path("/usr/lib/systemd/system"),
     Path("/lib/systemd/system"),
 ]
-_STATE_SUBDIRS: Final[tuple[str, ...]] = ("stopped", "vetoed", "ready", "claiming", "paused", "waking", "grants", "auto-unevict")
+_STATE_SUBDIRS: Final[tuple[str, ...]] = (
+    "stopped",
+    "vetoed",
+    "ready",
+    "claiming",
+    "paused",
+    "waking",
+    "grants",
+    "auto-unevict",
+    "owned-epoch",
+    "released",
+    "released-epoch",
+    "split-voids",
+)
 _EMPTY_V6: Final[frozenset[IPv6Address]] = frozenset()
 MACHINES_DIR = Path(os.environ.get("POD_MACHINES_DIR", "/var/lib/machines"))
 RUN_PODS_DIR = Path("/run/pods")
@@ -52,8 +66,14 @@ WAKE_LCOMM: Final[str] = "4294967295:196:10"
 WAKE_NEXTHOP_V6: Final[str] = "fd00::196"
 WAKE_NEXTHOP_V4: Final[str] = "192.0.2.196"
 DEFAULT_INTENT_MS: Final[int] = 0
-VOLUNTARY_HANDOVER_HOLD_MS: Final[int] = 1_000
-DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 24_000
+DEFAULT_LEASE_MS: Final[int] = 4_000
+DEFAULT_FENCE_STOP_MS: Final[int] = 5_000
+DEFAULT_GRANT_PIN_GRACE_MS: Final[int] = 0
+DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 18_000
+DEFAULT_RECONCILE_LAG_MS: Final[int] = 1_000
+DEFAULT_CLOCK_SKEW_PPM: Final[int] = 500
+MAX_WIRE_EPOCH: Final[int] = (1 << 31) - 1
+MAX_WIRE_SLOT: Final[int] = 0xFFFF
 BMP_EOR_SYNC_CAP_MS: Final[int] = 2_000
 _REAL_THREADING_EVENT: Final[type[threading.Event]] = threading.Event
 STAGE0_FLOOR_MEM_16M: Final[int] = 64
@@ -67,7 +87,7 @@ DEFAULT_FANOUT_TRIADS: Final[int] = 32
 DEFAULT_EBGP_MULTIHOP_2LEVEL: Final[int] = 4
 DEFAULT_EBGP_MULTIHOP_SPILLOVER: Final[int] = 8
 SPILLOVER_DEFAULT_INTENT_MS: Final[int] = 0
-SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 32_000
+SPILLOVER_DEFAULT_TAKEOVER_HOLD_MS: Final[int] = 26_000
 BMP_STATS_INTERVAL_MS: Final[int] = 3_000
 TOMBSTONE_TOKENS: Final[frozenset[str]] = frozenset({"-", "none", "null", "tombstone"})
 SPILLOVER_LCOMM_DOWN: Final[str] = "4294967295:133:1"
@@ -94,6 +114,9 @@ class PodWireState(IntEnum):
     OWNED_RUNNING = 6
     OWNED_PAUSED = 7
     CLAIM_GRANT = 8
+    WAKING = 9
+    RELEASED = 10
+    SPLIT_VOID = 11
 
 
 class BmpMessageType(IntEnum):
@@ -108,11 +131,15 @@ class BmpMessageType(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class TimingConfig:
-    lease_ms: int = 12_000
-    fence_stop_ms: int = 5_000
+    lease_ms: int = DEFAULT_LEASE_MS
+    fence_stop_ms: int = DEFAULT_FENCE_STOP_MS
     intent_ms: int = DEFAULT_INTENT_MS
     takeover_hold_ms: int = DEFAULT_TAKEOVER_HOLD_MS
+    grant_pin_grace_ms: int = DEFAULT_GRANT_PIN_GRACE_MS
     gr_restart_sec: int = 15
+    bgp_hold_sec: int = 6
+    reconcile_lag_ms: int = DEFAULT_RECONCILE_LAG_MS
+    clock_skew_ppm: int = DEFAULT_CLOCK_SKEW_PPM
     health_interval_ms: int = 5_000
     health_startup_grace_ms: int = 45_000
     health_fail_threshold: int = 3
@@ -127,6 +154,15 @@ class FlowSpecRule:
     svc: ServiceKind
     mem_16m: int = 0
     cpu_pct: int = 0
+    slot: int = 0
+    epoch: int = 0
+
+    def __post_init__(self) -> None:
+        if self.svc == ServiceKind.POD_RECORD:
+            if self.slot == 0 and self.mem_16m != 0:
+                object.__setattr__(self, "slot", int(self.mem_16m))
+            if self.epoch == 0 and self.cpu_pct != 0:
+                object.__setattr__(self, "epoch", int(self.cpu_pct))
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +256,49 @@ class ReconcilerState:
     ungraceful_lost_ms: dict[str, int] = field(default_factory=dict)
     claiming_since_ms: dict[str, int] = field(default_factory=dict)
     bundle_epochs: dict[str, int] = field(default_factory=dict)
+    owned_epochs: dict[str, int] = field(default_factory=dict)
+    released_epochs: dict[str, int] = field(default_factory=dict)
+    claiming_epochs: dict[str, int] = field(default_factory=dict)
+    evict_epochs: dict[str, int] = field(default_factory=dict)
+    bundle_lease_lost_ms: dict[str, int] = field(default_factory=dict)
+    persisted_grants: dict[str, tuple[int, int]] = field(default_factory=dict)
+    persisted_split_voids: dict[str, int] = field(default_factory=dict)
+    advertised_grants: dict[str, tuple[int, int]] = field(default_factory=dict)
+    grant_pin_ms: dict[str, int] = field(default_factory=dict)
+    grant_hold_ms: dict[str, int] = field(default_factory=dict)
+    eor_synced: bool = True
+
+
+@dataclass(slots=True)
+class AnchorVoteStore:
+    grants: dict[str, tuple[int, int]] = field(default_factory=dict)
+    split_voids: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class RibIndex:
+    drained_nodes: set[IPv6Address]
+    nodes: dict[IPv6Address, HostState]
+    live_hosts: set[IPv6Address]
+    eligible_srcs: dict[IPv6Address, set[IPv6Address]]
+    veto_srcs: dict[IPv6Address, set[IPv6Address]]
+    intent_srcs: dict[IPv6Address, set[IPv6Address]]
+    owned_srcs: dict[IPv6Address, set[IPv6Address]]
+    ready_srcs: dict[IPv6Address, set[IPv6Address]]
+    stopped_pods: set[IPv6Address]
+    paused_srcs: dict[IPv6Address, set[IPv6Address]]
+    grant_votes: dict[IPv6Address, dict[IPv6Address, tuple[int, int]]]
+    waking_srcs: dict[IPv6Address, set[IPv6Address]] = field(default_factory=dict)
+    released_epochs: dict[IPv6Address, dict[IPv6Address, int]] = field(default_factory=dict)
+    split_voids: dict[IPv6Address, dict[IPv6Address, int]] = field(default_factory=dict)
+    owned_epochs: dict[IPv6Address, dict[IPv6Address, int]] = field(default_factory=dict)
+    ready_epochs: dict[IPv6Address, dict[IPv6Address, int]] = field(default_factory=dict)
+    paused_epochs: dict[IPv6Address, dict[IPv6Address, int]] = field(default_factory=dict)
+    waking_epochs: dict[IPv6Address, dict[IPv6Address, int]] = field(default_factory=dict)
+    intent_epochs: dict[IPv6Address, dict[IPv6Address, int]] = field(default_factory=dict)
+    veto_epochs: dict[IPv6Address, dict[IPv6Address, int]] = field(default_factory=dict)
+    raw_owned_srcs: dict[IPv6Address, set[IPv6Address]] = field(default_factory=dict)
+
 
 
 def mono_ms() -> int:
@@ -291,16 +370,377 @@ def atomic_write_text(target: Path, content: str, mode: int = 0o644) -> None:
         raise
 
 
-def load_reconciler_state(now_ms: int | None = None) -> ReconcilerState:
-    path = STATE_DIR / "reconciler-state.json"
+def atomic_write_durable(target: Path, content: str, mode: int = 0o600) -> None:
+    """Persist content durably: write -> flush -> fsync(file) -> replace -> fsync(dir)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(str(target.parent), dir_flags)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def get_persist_dir(cfg: dict[str, Any] | None = None) -> Path:
+    env_raw = os.environ.get("POD_MESH_PERSIST_DIR", "").strip()
+    if env_raw:
+        return Path(env_raw)
+    if cfg is not None:
+        cfg_raw = str(cfg.get("persist_dir") or "").strip()
+        if cfg_raw:
+            return Path(cfg_raw)
+    return PERSIST_DIR
+
+
+def _ensure_persist_dir(persist_dir: Path | None = None) -> Path:
+    pdir = get_persist_dir() if persist_dir is None else persist_dir
+    pdir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(pdir, 0o700)
+    except OSError:
+        pass
+    return pdir
+
+
+def load_anchor_vote_store(persist_dir: Path | None = None) -> AnchorVoteStore:
+    pdir = get_persist_dir() if persist_dir is None else persist_dir
+    path = pdir / "anchor-votes.json"
     if not path.is_file():
-        return ReconcilerState()
+        return AnchorVoteStore()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return ReconcilerState()
+        return AnchorVoteStore()
     if not isinstance(raw, dict):
-        return ReconcilerState()
+        return AnchorVoteStore()
+
+    grants: dict[str, tuple[int, int]] = {}
+    raw_grants = raw.get("grants")
+    if isinstance(raw_grants, dict):
+        for k, v in raw_grants.items():
+            if not isinstance(v, dict):
+                continue
+            slot = v.get("slot")
+            epoch = v.get("epoch")
+            if (
+                isinstance(slot, int)
+                and not isinstance(slot, bool)
+                and isinstance(epoch, int)
+                and not isinstance(epoch, bool)
+                and slot >= 0
+                and epoch >= 1
+            ):
+                grants[str(k)] = (slot, epoch)
+
+    split_voids: dict[str, int] = {}
+    raw_sv = raw.get("split_voids")
+    if isinstance(raw_sv, dict):
+        for k, v in raw_sv.items():
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+                split_voids[str(k)] = v
+
+    return AnchorVoteStore(grants=grants, split_voids=split_voids)
+
+
+def save_anchor_vote_store(store: AnchorVoteStore, persist_dir: Path | None = None) -> None:
+    pdir = _ensure_persist_dir(persist_dir)
+    payload = {
+        "version": 1,
+        "grants": {
+            k: {"slot": int(s), "epoch": int(e)}
+            for k, (s, e) in sorted(store.grants.items())
+        },
+        "split_voids": {k: int(e) for k, e in sorted(store.split_voids.items())},
+    }
+    atomic_write_durable(
+        pdir / "anchor-votes.json",
+        json.dumps(payload, sort_keys=True),
+        mode=0o600,
+    )
+
+
+def persist_anchor_grant(
+    bundle_root: str,
+    slot: int,
+    epoch: int,
+    persist_dir: Path | None = None,
+) -> AnchorVoteStore:
+    """Persist (slot, epoch) durably BEFORE advertising CLAIM_GRANT over BGP."""
+    if epoch < 1 or epoch > MAX_WIRE_EPOCH:
+        raise ValueError(f"Grant epoch out of valid range: {epoch}")
+    if slot < 0 or slot > MAX_WIRE_SLOT:
+        raise ValueError(f"Grant slot out of valid range: {slot}")
+    stem = _unit_stem(bundle_root)
+    store = load_anchor_vote_store(persist_dir)
+    prev = store.grants.get(stem)
+    if prev is not None:
+        prev_slot, prev_epoch = prev
+        if epoch < prev_epoch:
+            raise ValueError(
+                f"Refusing to regress persisted anchor grant for {stem}: "
+                f"new epoch {epoch} < persisted {prev_epoch}"
+            )
+        if epoch == prev_epoch:
+            if slot != prev_slot:
+                raise ValueError(
+                    f"Refusing to double-vote anchor grant for {stem} in epoch {epoch}: "
+                    f"persisted slot {prev_slot} != requested slot {slot}"
+                )
+            return store
+    store.grants[stem] = (slot, epoch)
+    save_anchor_vote_store(store, persist_dir)
+    return store
+
+
+def persist_anchor_split_void(
+    bundle_root: str,
+    epoch: int,
+    persist_dir: Path | None = None,
+) -> AnchorVoteStore:
+    """Persist SPLIT_VOID(epoch) durably BEFORE advertising over BGP."""
+    if epoch < 1 or epoch > MAX_WIRE_EPOCH:
+        raise ValueError(f"SPLIT_VOID epoch out of valid range: {epoch}")
+    stem = _unit_stem(bundle_root)
+    store = load_anchor_vote_store(persist_dir)
+    if epoch <= store.split_voids.get(stem, 0):
+        return store
+    store.split_voids[stem] = epoch
+    save_anchor_vote_store(store, persist_dir)
+    return store
+
+
+def _read_int_file(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    try:
+        raw = path.read_text(encoding="utf-8").strip().split()
+        if not raw:
+            return 0
+        val = int(raw[0])
+        return val if val >= 0 else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def save_local_owned_epoch(bundle_root: str, epoch: int, slot: int = 0) -> None:
+    stem = _unit_stem(bundle_root)
+    if epoch <= 0:
+        clear_local_owned_epoch(stem)
+        return
+    atomic_write_durable(
+        STATE_DIR / "owned-epoch" / stem,
+        f"{int(epoch)} {int(slot)}",
+        mode=0o600,
+    )
+
+
+def load_local_owned_epoch(bundle_root: str) -> int:
+    return _read_int_file(STATE_DIR / "owned-epoch" / _unit_stem(bundle_root))
+
+
+def load_local_owned_epoch_and_slot(bundle_root: str) -> tuple[int, int]:
+    path = STATE_DIR / "owned-epoch" / _unit_stem(bundle_root)
+    if not path.is_file():
+        return 0, 0
+    try:
+        parts = path.read_text(encoding="utf-8").strip().split()
+        if not parts:
+            return 0, 0
+        ep = int(parts[0])
+        sl = int(parts[1]) if len(parts) >= 2 else 0
+        return (max(0, ep), max(0, sl))
+    except (OSError, ValueError):
+        return 0, 0
+
+
+def clear_local_owned_epoch(bundle_root: str) -> None:
+    (STATE_DIR / "owned-epoch" / _unit_stem(bundle_root)).unlink(missing_ok=True)
+
+
+def load_all_local_owned_epochs() -> dict[str, int]:
+    out: dict[str, int] = {}
+    d = STATE_DIR / "owned-epoch"
+    if not d.is_dir():
+        return out
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return out
+    for fp in entries:
+        if not fp.is_file():
+            continue
+        ep = _read_int_file(fp)
+        if ep > 0:
+            out[fp.name] = ep
+    return out
+
+
+def save_local_released_epoch(bundle_root: str, epoch: int) -> None:
+    stem = _unit_stem(bundle_root)
+    prev = load_local_released_epoch(stem)
+    if epoch <= prev:
+        return
+    atomic_write_durable(STATE_DIR / "released-epoch" / stem, str(int(epoch)), mode=0o600)
+
+
+def load_local_released_epoch(bundle_root: str) -> int:
+    return _read_int_file(STATE_DIR / "released-epoch" / _unit_stem(bundle_root))
+
+
+def load_all_local_released_epochs() -> dict[str, int]:
+    out: dict[str, int] = {}
+    d = STATE_DIR / "released-epoch"
+    if not d.is_dir():
+        return out
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return out
+    for fp in entries:
+        if not fp.is_file():
+            continue
+        ep = _read_int_file(fp)
+        if ep > 0:
+            out[fp.name] = ep
+    return out
+
+
+def _read_v6_and_epoch(path: Path) -> tuple[str, int]:
+    if not path.is_file():
+        return "", 0
+    try:
+        parts = path.read_text(encoding="utf-8").strip().split()
+        if not parts:
+            return "", 0
+        v6 = canon_ipv6(parts[0])
+        if len(parts) >= 3:
+            ep = int(parts[2])
+        elif len(parts) == 2:
+            ep = int(parts[1])
+        else:
+            ep = 0
+        return v6, max(0, ep)
+    except (OSError, AddressValueError, ValueError):
+        return "", 0
+
+
+def load_local_evict_epochs() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for sub in ("auto-unevict", "vetoed"):
+        d = STATE_DIR / sub
+        if not d.is_dir():
+            continue
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for fp in entries:
+            if not fp.is_file():
+                continue
+            _, ep = _read_v6_and_epoch(fp)
+            if ep > out.get(fp.name, 0):
+                out[fp.name] = ep
+    return out
+
+
+def check_fencing_inequality(
+    timing: TimingConfig,
+    *,
+    bgp_hold_sec: int | None = None,
+    spillover_active: bool = False,
+    transit_delay_ms: int | None = None,
+    reconcile_lag_ms: int | None = None,
+    clock_skew_ppm: int | None = None,
+) -> tuple[bool, float, float, str]:
+    """Validate the full MeshProtocol.lean fencing inequality with clock skew.
+
+    (BGP_HOLD + TRANSIT_DELAY + RECONCILE_LAG) * dMin * dMax
+      + (LEASE + FENCE_STOP) * D * dMax
+      < TAKEOVER_HOLD * D * dMin
+    """
+    hold_s = timing.bgp_hold_sec if bgp_hold_sec is None else bgp_hold_sec
+    rec_lag = timing.reconcile_lag_ms if reconcile_lag_ms is None else reconcile_lag_ms
+    skew_ppm = timing.clock_skew_ppm if clock_skew_ppm is None else clock_skew_ppm
+    transit_ms = (
+        (hold_s * 1_000 if spillover_active else 0)
+        if transit_delay_ms is None
+        else transit_delay_ms
+    )
+    d_base = 1_000_000
+    d_min = max(1, d_base - skew_ppm)
+    d_max = d_base + skew_ppm
+    detect_ms = max(0, hold_s * 1_000) + max(0, transit_ms) + max(0, rec_lag)
+    lhs = detect_ms * d_min * d_max + (timing.lease_ms + timing.fence_stop_ms) * d_base * d_max
+    rhs = timing.takeover_hold_ms * d_base * d_min
+    min_required_ms = lhs / (d_base * d_min)
+    is_safe = lhs < rhs
+    detail = (
+        f"(bgp_hold={hold_s*1000}ms + transit={transit_ms}ms + reconcile_lag={rec_lag}ms) "
+        f"+ lease={timing.lease_ms}ms + fence_stop={timing.fence_stop_ms}ms "
+        f"[skew=±{skew_ppm}ppm] => min_takeover_hold>{min_required_ms:.1f}ms "
+        f"(configured={timing.takeover_hold_ms}ms)"
+    )
+    return is_safe, min_required_ms, float(timing.takeover_hold_ms), detail
+
+
+def _parse_int_dict(raw_obj: Any, *, min_val: int = 1, max_val: int | None = None) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if isinstance(raw_obj, dict):
+        for k, v in raw_obj.items():
+            if isinstance(v, int) and not isinstance(v, bool) and v >= min_val:
+                if max_val is None or v <= max_val:
+                    out[str(k)] = v
+    return out
+
+
+def _parse_grant_dict(raw_obj: Any) -> dict[str, tuple[int, int]]:
+    out: dict[str, tuple[int, int]] = {}
+    if isinstance(raw_obj, dict):
+        for k, v in raw_obj.items():
+            if (
+                isinstance(v, (list, tuple))
+                and len(v) >= 2
+                and isinstance(v[0], int)
+                and not isinstance(v[0], bool)
+                and isinstance(v[1], int)
+                and not isinstance(v[1], bool)
+                and v[0] >= 0
+                and v[1] >= 1
+            ):
+                out[str(k)] = (v[0], v[1])
+    return out
+
+
+def load_reconciler_state(
+    now_ms: int | None = None,
+    *,
+    persist_dir: Path | None = None,
+) -> ReconcilerState:
+    path = STATE_DIR / "reconciler-state.json"
+    raw: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        except (OSError, json.JSONDecodeError):
+            raw = {}
 
     ref_ms = mono_ms() if now_ms is None else now_ms
     last_q = raw.get("last_confirmed_quorum_ms")
@@ -318,26 +758,28 @@ def load_reconciler_state(now_ms: int | None = None) -> ReconcilerState:
             except (AddressValueError, ValueError):
                 continue
 
-    lost: dict[str, int] = {}
-    raw_lost = raw.get("ungraceful_lost_ms")
-    if isinstance(raw_lost, dict):
-        for k, v in raw_lost.items():
-            if isinstance(v, int) and 0 <= v <= ref_ms:
-                lost[str(k)] = v
+    lost = _parse_int_dict(raw.get("ungraceful_lost_ms"), min_val=0, max_val=ref_ms)
+    claiming = _parse_int_dict(raw.get("claiming_since_ms"), min_val=0, max_val=ref_ms)
+    epochs = _parse_int_dict(raw.get("bundle_epochs"), min_val=1)
+    owned_epochs = _parse_int_dict(raw.get("owned_epochs"), min_val=1)
+    for k, ep in load_all_local_owned_epochs().items():
+        if ep > owned_epochs.get(k, 0):
+            owned_epochs[k] = ep
+    released_epochs = _parse_int_dict(raw.get("released_epochs"), min_val=1)
+    for k, ep in load_all_local_released_epochs().items():
+        if ep > released_epochs.get(k, 0):
+            released_epochs[k] = ep
+    claiming_epochs = _parse_int_dict(raw.get("claiming_epochs"), min_val=1)
+    evict_epochs = _parse_int_dict(raw.get("evict_epochs"), min_val=1)
+    for k, ep in load_local_evict_epochs().items():
+        if ep > evict_epochs.get(k, 0):
+            evict_epochs[k] = ep
+    bundle_lease_lost_ms = _parse_int_dict(raw.get("bundle_lease_lost_ms"), min_val=0, max_val=ref_ms)
+    grant_pin_ms = _parse_int_dict(raw.get("grant_pin_ms"), min_val=0, max_val=ref_ms)
+    grant_hold_ms = _parse_int_dict(raw.get("grant_hold_ms"), min_val=0, max_val=ref_ms)
+    advertised_grants = _parse_grant_dict(raw.get("advertised_grants"))
 
-    claiming: dict[str, int] = {}
-    raw_claiming = raw.get("claiming_since_ms")
-    if isinstance(raw_claiming, dict):
-        for k, v in raw_claiming.items():
-            if isinstance(v, int) and 0 <= v <= ref_ms:
-                claiming[str(k)] = v
-
-    epochs: dict[str, int] = {}
-    raw_epochs = raw.get("bundle_epochs")
-    if isinstance(raw_epochs, dict):
-        for k, v in raw_epochs.items():
-            if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
-                epochs[str(k)] = v
+    store = load_anchor_vote_store(persist_dir)
 
     return ReconcilerState(
         last_confirmed_quorum_ms=last_q,
@@ -346,6 +788,17 @@ def load_reconciler_state(now_ms: int | None = None) -> ReconcilerState:
         ungraceful_lost_ms=lost,
         claiming_since_ms=claiming,
         bundle_epochs=epochs,
+        owned_epochs=owned_epochs,
+        released_epochs=released_epochs,
+        claiming_epochs=claiming_epochs,
+        evict_epochs=evict_epochs,
+        bundle_lease_lost_ms=bundle_lease_lost_ms,
+        persisted_grants=dict(store.grants),
+        persisted_split_voids=dict(store.split_voids),
+        advertised_grants=advertised_grants,
+        grant_pin_ms=grant_pin_ms,
+        grant_hold_ms=grant_hold_ms,
+        eor_synced=True,
     )
 
 
@@ -357,6 +810,16 @@ def save_reconciler_state(state: ReconcilerState) -> None:
         "ungraceful_lost_ms": dict(state.ungraceful_lost_ms),
         "claiming_since_ms": dict(state.claiming_since_ms),
         "bundle_epochs": dict(state.bundle_epochs),
+        "owned_epochs": dict(state.owned_epochs),
+        "released_epochs": dict(state.released_epochs),
+        "claiming_epochs": dict(state.claiming_epochs),
+        "evict_epochs": dict(state.evict_epochs),
+        "bundle_lease_lost_ms": dict(state.bundle_lease_lost_ms),
+        "grant_pin_ms": dict(state.grant_pin_ms),
+        "grant_hold_ms": dict(state.grant_hold_ms),
+        "advertised_grants": {
+            k: [int(s), int(e)] for k, (s, e) in state.advertised_grants.items()
+        },
     }
     atomic_write_text(
         STATE_DIR / "reconciler-state.json",
@@ -974,6 +1437,38 @@ def load_mesh_config() -> dict[str, Any]:
             unit_env.get("POD_MESH_ANCHOR_GRANTS", ""),
             default=(intent_ms_val <= 0),
         )
+        bgp_hold_sec = _env_int(unit_env, "POD_MESH_BGP_HOLD_SEC", 6)
+        lease_ms = _env_int(unit_env, "POD_MESH_LEASE_MS", DEFAULT_LEASE_MS)
+        fence_stop_ms = _env_int(unit_env, "POD_MESH_FENCE_STOP_MS", DEFAULT_FENCE_STOP_MS)
+        takeover_hold_ms = _env_int(unit_env, "POD_MESH_TAKEOVER_HOLD_MS", default_takeover_ms)
+        grant_pin_grace_ms = _env_int(unit_env, "POD_MESH_GRANT_PIN_GRACE_MS", DEFAULT_GRANT_PIN_GRACE_MS)
+        reconcile_lag_ms = _env_int(unit_env, "POD_MESH_RECONCILE_LAG_MS", DEFAULT_RECONCILE_LAG_MS)
+        clock_skew_ppm = _env_int(unit_env, "POD_MESH_CLOCK_SKEW_PPM", DEFAULT_CLOCK_SKEW_PPM)
+        persist_dir_raw = (
+            unit_env.get("POD_MESH_PERSIST_DIR", "").strip()
+            or os.environ.get("POD_MESH_PERSIST_DIR", "").strip()
+            or str(PERSIST_DIR)
+        )
+        timing_check = TimingConfig(
+            lease_ms=lease_ms,
+            fence_stop_ms=fence_stop_ms,
+            intent_ms=intent_ms_val,
+            takeover_hold_ms=takeover_hold_ms,
+            grant_pin_grace_ms=grant_pin_grace_ms,
+            bgp_hold_sec=bgp_hold_sec,
+            reconcile_lag_ms=reconcile_lag_ms,
+            clock_skew_ppm=clock_skew_ppm,
+            use_anchor_grants=use_anchor_grants,
+        )
+        fencing_safe, fencing_min_hold_ms, _, fencing_detail = check_fencing_inequality(
+            timing_check,
+            bgp_hold_sec=bgp_hold_sec,
+            spillover_active=spillover_active,
+        )
+        if not fencing_safe:
+            sys.stderr.write(
+                f"pod-mesh-ctl: WARNING: fencing inequality violated: {fencing_detail}\n"
+            )
 
         return {
             "self_v6": self_v6,
@@ -996,16 +1491,22 @@ def load_mesh_config() -> dict[str, Any]:
             "frr_base_dir": unit_env.get("POD_MESH_FRR_BASE_DIR", "").strip(),
             "frr_conf_vol": unit_env.get("POD_MESH_FRR_CONF_VOL", "").strip() or DEFAULT_FRR_CONF_VOL,
             "frr_run_vol": unit_env.get("POD_MESH_FRR_RUN_VOL", "").strip() or DEFAULT_FRR_RUN_VOL,
+            "persist_dir": persist_dir_raw,
             "self_announce_unicast": self_announce_unicast,
             "underlay_check": underlay_check,
             "bgp_keepalive_sec": _env_int(unit_env, "POD_MESH_BGP_KEEPALIVE_SEC", 2),
-            "bgp_hold_sec": _env_int(unit_env, "POD_MESH_BGP_HOLD_SEC", 6),
+            "bgp_hold_sec": bgp_hold_sec,
             "gr_stalepath_sec": _env_int(unit_env, "POD_MESH_GR_STALEPATH_SEC", 20),
             "pre_withdraw_hook": unit_env.get("POD_MESH_PRE_WITHDRAW_HOOK", "").strip(),
-            "lease_ms": _env_int(unit_env, "POD_MESH_LEASE_MS", 12_000),
-            "fence_stop_ms": _env_int(unit_env, "POD_MESH_FENCE_STOP_MS", 5_000),
+            "lease_ms": lease_ms,
+            "fence_stop_ms": fence_stop_ms,
             "intent_ms": intent_ms_val,
-            "takeover_hold_ms": _env_int(unit_env, "POD_MESH_TAKEOVER_HOLD_MS", default_takeover_ms),
+            "takeover_hold_ms": takeover_hold_ms,
+            "grant_pin_grace_ms": grant_pin_grace_ms,
+            "reconcile_lag_ms": reconcile_lag_ms,
+            "clock_skew_ppm": clock_skew_ppm,
+            "fencing_safe": fencing_safe,
+            "fencing_min_takeover_hold_ms": round(fencing_min_hold_ms, 1),
             "gr_restart_sec": _env_int(unit_env, "POD_MESH_GR_RESTART_SEC", 15),
             "health_interval_ms": _env_int(unit_env, "POD_MESH_HEALTH_INTERVAL_MS", 5_000),
             "health_startup_grace_ms": _env_int(unit_env, "POD_MESH_HEALTH_STARTUP_GRACE_MS", 45_000),
@@ -1021,11 +1522,15 @@ def load_mesh_config() -> dict[str, Any]:
 def timing_from_config(cfg: dict[str, Any]) -> TimingConfig:
     intent_ms = int(cfg.get("intent_ms", DEFAULT_INTENT_MS))
     return TimingConfig(
-        lease_ms=int(cfg.get("lease_ms", 12_000)),
-        fence_stop_ms=int(cfg.get("fence_stop_ms", 5_000)),
+        lease_ms=int(cfg.get("lease_ms", DEFAULT_LEASE_MS)),
+        fence_stop_ms=int(cfg.get("fence_stop_ms", DEFAULT_FENCE_STOP_MS)),
         intent_ms=intent_ms,
         takeover_hold_ms=int(cfg.get("takeover_hold_ms", DEFAULT_TAKEOVER_HOLD_MS)),
+        grant_pin_grace_ms=int(cfg.get("grant_pin_grace_ms", DEFAULT_GRANT_PIN_GRACE_MS)),
         gr_restart_sec=int(cfg.get("gr_restart_sec", 15)),
+        bgp_hold_sec=int(cfg.get("bgp_hold_sec", 6)),
+        reconcile_lag_ms=int(cfg.get("reconcile_lag_ms", DEFAULT_RECONCILE_LAG_MS)),
+        clock_skew_ppm=int(cfg.get("clock_skew_ppm", DEFAULT_CLOCK_SKEW_PPM)),
         health_interval_ms=int(cfg.get("health_interval_ms", 5_000)),
         health_startup_grace_ms=int(cfg.get("health_startup_grace_ms", 45_000)),
         health_fail_threshold=int(cfg.get("health_fail_threshold", 3)),
@@ -1111,9 +1616,12 @@ def _batch_failed_mesh_units() -> set[str]:
         return set()
     if proc.returncode != 0:
         return set()
+    stdout = getattr(proc, "stdout", None)
+    if not isinstance(stdout, str):
+        return set()
     failed: set[str] = set()
     cur: dict[str, str] = {}
-    for raw_line in [*proc.stdout.splitlines(), ""]:
+    for raw_line in [*stdout.splitlines(), ""]:
         line = raw_line.strip()
         if not line:
             uid = cur.get("Id", "")
@@ -1376,6 +1884,33 @@ def build_pod_bundles(pods: list[PodSpec]) -> list[PodBundle]:
     return bundles
 
 
+def pack_pod_nlri_fields(slot: int, epoch: int) -> tuple[int, int, int]:
+    """Pack POD_RECORD (slot, epoch) into 54 B FlowSpec (dstp, srcp, pktlen).
+
+    dstp   = ((epoch >> 16) << 1) | 1   (bit 0 = 1, bits 15:1 = epoch_hi)
+    srcp   = slot                       (0..65535; cluster slots 0..3170)
+    pktlen = epoch & 0xFFFF             (low 16 bits of 31-bit epoch)
+    """
+    ep = int(epoch)
+    sl = int(slot)
+    if ep < 0 or ep > MAX_WIRE_EPOCH:
+        raise ValueError(f"Wire epoch out of 31-bit range (0..{MAX_WIRE_EPOCH}): {ep}")
+    if sl < 0 or sl > MAX_WIRE_SLOT:
+        raise ValueError(f"Wire slot out of 16-bit range (0..{MAX_WIRE_SLOT}): {sl}")
+    return ((ep >> 16) << 1) | 1, sl, ep & 0xFFFF
+
+
+def unpack_safi133_fields(dstp: int, srcp: int, pktlen: int) -> tuple[ServiceKind, int, int, int]:
+    """Unpack FlowSpec (dstp, srcp, pktlen) -> (svc, epoch_hi, slot, epoch)."""
+    svc = ServiceKind(int(dstp) & 1)
+    if svc == ServiceKind.POD_RECORD:
+        epoch_hi = int(dstp) >> 1
+        slot = int(srcp)
+        epoch = (epoch_hi << 16) | (int(pktlen) & 0xFFFF)
+        return svc, epoch_hi, slot, epoch
+    return svc, 0, int(srcp), int(pktlen)
+
+
 def encode_safi133_nlri(
     dst_v6: str | IPv6Address,
     src_v6: str | IPv6Address,
@@ -1383,9 +1918,20 @@ def encode_safi133_nlri(
     svc_flag: int,
     mem_16m: int,
     cpu_pct: int,
+    *,
+    epoch: int | None = None,
+    slot: int | None = None,
 ) -> bytes:
     dst_bytes = (dst_v6 if isinstance(dst_v6, IPv6Address) else parse_v6(dst_v6)).packed
     src_bytes = (src_v6 if isinstance(src_v6, IPv6Address) else parse_v6(src_v6)).packed
+    if int(svc_flag) == ServiceKind.POD_RECORD:
+        eff_slot = int(mem_16m if slot is None else slot)
+        eff_epoch = int(cpu_pct if epoch is None else epoch)
+        dstp, srcp, pktlen = pack_pod_nlri_fields(eff_slot, eff_epoch)
+    else:
+        dstp = 0
+        srcp = int(mem_16m)
+        pktlen = int(cpu_pct)
     body = (
         b"\x01\x80\x00"
         + dst_bytes
@@ -1393,9 +1939,9 @@ def encode_safi133_nlri(
         + src_bytes
         + FLOWSPEC_NUMERIC_COMPONENTS.pack(
             3, 0x81, int(state_code),
-            5, 0x91, int(svc_flag),
-            6, 0x91, int(mem_16m),
-            10, 0x91, int(cpu_pct),
+            5, 0x91, dstp,
+            6, 0x91, srcp,
+            10, 0x91, pktlen,
         )
     )
     return struct.pack("!B", len(body)) + body
@@ -1487,8 +2033,13 @@ def build_safi133_update(
     cpu_pct: int,
     local_asn: int = 0,
     is_ibgp: bool = True,
+    *,
+    epoch: int | None = None,
+    slot: int | None = None,
 ) -> bytes:
-    nlri = encode_safi133_nlri(dst_v6, src_v6, state_code, svc_flag, mem_16m, cpu_pct)
+    nlri = encode_safi133_nlri(
+        dst_v6, src_v6, state_code, svc_flag, mem_16m, cpu_pct, epoch=epoch, slot=slot
+    )
     if is_withdraw:
         return _pack_mp_unreach_safi133(nlri)
     origin = b"\x40\x01\x01\x00"
@@ -1586,9 +2137,10 @@ def build_bgp_open_and_keepalive(
         + struct.pack("!BBBBI", 2, 6, 65, 4, local_asn)
     )
     if gr_restart_sec > 0:
+        # v0.4 Bug #5 fix: omit (AFI=2, SAFI=133) from GR capability tuple while
+        # keeping unicast IPv6 (2, 1) and IPv4 (1, 1) GR intact.
         caps += (
-            struct.pack("!BBBBH", 2, 16, 64, 14, gr_restart_sec & 0x0FFF)
-            + struct.pack("!HBB", 2, 133, 0x80)
+            struct.pack("!BBBBH", 2, 12, 64, 10, gr_restart_sec & 0x0FFF)
             + struct.pack("!HBB", 2, 1, 0x80)
             + struct.pack("!HBB", 1, 1, 0x80)
         )
@@ -1608,13 +2160,37 @@ _NOTIFY_POD_ACTIONS: Final[dict[str, tuple[bool, PodWireState]]] = {
     "unclaim": (True, PodWireState.CLAIM_INTENT),
     "announce": (False, PodWireState.OWNED_RUNNING),
     "withdraw": (True, PodWireState.OWNED_RUNNING),
+    "wake": (False, PodWireState.WAKING),
     "ready": (False, PodWireState.READY),
     "unready": (True, PodWireState.READY),
     "stop-cluster": (False, PodWireState.STOPPED),
     "start-cluster": (True, PodWireState.STOPPED),
     "veto": (False, PodWireState.VETOED),
     "unveto": (True, PodWireState.VETOED),
+    "release": (False, PodWireState.RELEASED),
+    "unrelease": (True, PodWireState.RELEASED),
+    "split-void": (False, PodWireState.SPLIT_VOID),
+    "unsplit-void": (True, PodWireState.SPLIT_VOID),
 }
+
+_EPOCH_BEARING_ACTIONS: Final[frozenset[str]] = frozenset({
+    "claim",
+    "unclaim",
+    "announce",
+    "withdraw",
+    "wake",
+    "pause",
+    "ready",
+    "unready",
+    "veto",
+    "unveto",
+    "release",
+    "unrelease",
+    "grant",
+    "ungrant",
+    "split-void",
+    "unsplit-void",
+})
 
 
 def build_notify_packet(
@@ -1629,6 +2205,8 @@ def build_notify_packet(
     grant_slot: int = 0,
     grant_epoch: int = 0,
     prev_grant: tuple[int, int] | None = None,
+    slot: int | None = None,
+    epoch: int | None = None,
 ) -> bytes | None:
     if action == "drain-node":
         return build_safi133_update(
@@ -1648,71 +2226,75 @@ def build_notify_packet(
         )
     if v6 is None:
         return None
-    if action == "announce":
+    eff_slot = int(grant_slot if slot is None else slot)
+    eff_epoch = int(grant_epoch if epoch is None else epoch)
+
+    def _pod_upd(is_w: bool, st: PodWireState, s: int = eff_slot, e: int = eff_epoch) -> bytes:
         return build_safi133_update(
-            False, ServiceKind.POD_RECORD, v6, src_v6,
-            PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-        ) + build_safi133_update(
-            True, ServiceKind.POD_RECORD, v6, src_v6,
-            PodWireState.OWNED_PAUSED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
+            is_w, ServiceKind.POD_RECORD, v6, src_v6,
+            st, s, e, local_asn=local_asn, is_ibgp=is_ibgp,
+        )
+
+    if action == "announce":
+        return (
+            _pod_upd(False, PodWireState.OWNED_RUNNING)
+            + _pod_upd(True, PodWireState.OWNED_PAUSED)
+            + _pod_upd(True, PodWireState.WAKING)
+        )
+    if action == "wake":
+        return (
+            _pod_upd(False, PodWireState.WAKING)
+            + _pod_upd(True, PodWireState.OWNED_PAUSED)
+            + _pod_upd(True, PodWireState.OWNED_RUNNING)
         )
     if action == "pause":
         return (
-            build_safi133_update(
-                False, ServiceKind.POD_RECORD, v6, src_v6,
-                PodWireState.OWNED_PAUSED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-            + build_safi133_update(
-                True, ServiceKind.POD_RECORD, v6, src_v6,
-                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-            + build_safi133_update(
-                True, ServiceKind.POD_RECORD, v6, src_v6,
-                PodWireState.READY, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
+            _pod_upd(False, PodWireState.OWNED_PAUSED)
+            + _pod_upd(True, PodWireState.OWNED_RUNNING)
+            + _pod_upd(True, PodWireState.WAKING)
+            + _pod_upd(True, PodWireState.READY)
         )
     if action == "withdraw":
         return (
-            build_safi133_update(
-                True, ServiceKind.POD_RECORD, v6, src_v6,
-                PodWireState.OWNED_RUNNING, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-            + build_safi133_update(
-                True, ServiceKind.POD_RECORD, v6, src_v6,
-                PodWireState.OWNED_PAUSED, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
-            + build_safi133_update(
-                True, ServiceKind.POD_RECORD, v6, src_v6,
-                PodWireState.READY, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-            )
+            _pod_upd(True, PodWireState.OWNED_RUNNING)
+            + _pod_upd(True, PodWireState.OWNED_PAUSED)
+            + _pod_upd(True, PodWireState.WAKING)
+            + _pod_upd(True, PodWireState.READY)
         )
+    if action == "release":
+        pkt = (
+            _pod_upd(False, PodWireState.RELEASED)
+            + _pod_upd(True, PodWireState.OWNED_RUNNING)
+            + _pod_upd(True, PodWireState.OWNED_PAUSED)
+            + _pod_upd(True, PodWireState.WAKING)
+            + _pod_upd(True, PodWireState.READY)
+        )
+        if prev_grant is not None and prev_grant != (eff_slot, eff_epoch):
+            pkt += _pod_upd(True, PodWireState.RELEASED, prev_grant[0], prev_grant[1])
+        return pkt
+    if action == "unrelease":
+        return _pod_upd(True, PodWireState.RELEASED)
     if action == "grant":
-        pkt = build_safi133_update(
-            False, ServiceKind.POD_RECORD, v6, src_v6,
-            PodWireState.CLAIM_GRANT, grant_slot, grant_epoch,
-            local_asn=local_asn, is_ibgp=is_ibgp,
-        )
-        if prev_grant is not None and prev_grant != (grant_slot, grant_epoch):
-            pkt += build_safi133_update(
-                True, ServiceKind.POD_RECORD, v6, src_v6,
-                PodWireState.CLAIM_GRANT, prev_grant[0], prev_grant[1],
-                local_asn=local_asn, is_ibgp=is_ibgp,
-            )
+        pkt = _pod_upd(False, PodWireState.CLAIM_GRANT)
+        if prev_grant is not None and prev_grant != (eff_slot, eff_epoch):
+            pkt += _pod_upd(True, PodWireState.CLAIM_GRANT, prev_grant[0], prev_grant[1])
         return pkt
     if action == "ungrant":
-        return build_safi133_update(
-            True, ServiceKind.POD_RECORD, v6, src_v6,
-            PodWireState.CLAIM_GRANT, grant_slot, grant_epoch,
-            local_asn=local_asn, is_ibgp=is_ibgp,
-        )
+        return _pod_upd(True, PodWireState.CLAIM_GRANT)
+    if action == "split-void":
+        pkt = _pod_upd(False, PodWireState.SPLIT_VOID, 0, eff_epoch)
+        if prev_grant is not None and prev_grant[1] != eff_epoch:
+            pkt += _pod_upd(True, PodWireState.SPLIT_VOID, 0, prev_grant[1])
+        return pkt
+    if action == "unsplit-void":
+        return _pod_upd(True, PodWireState.SPLIT_VOID, 0, eff_epoch)
     spec = _NOTIFY_POD_ACTIONS.get(action)
     if spec is None:
         return None
     is_withdraw, wire_state = spec
-    return build_safi133_update(
-        is_withdraw, ServiceKind.POD_RECORD, v6, src_v6,
-        wire_state, 0, 0, local_asn=local_asn, is_ibgp=is_ibgp,
-    )
+    if action in _EPOCH_BEARING_ACTIONS:
+        return _pod_upd(is_withdraw, wire_state)
+    return _pod_upd(is_withdraw, wire_state, 0, 0)
 
 
 def build_refresh_capacity_packet(
@@ -1936,9 +2518,12 @@ def parse_frr_vtysh_stream(
         flowspec_docs = docs
     unicast_v6s = _parse_unicast_keys(unicast_routes)
 
-    rules_by_key: dict[tuple[IPv6Address, IPv6Address, ServiceKind, PodWireState], FlowSpecRule] = {}
+    rules_by_key: dict[
+        tuple[IPv6Address, IPv6Address, ServiceKind, PodWireState, int, int, int],
+        FlowSpecRule,
+    ] = {}
 
-    def clean_int(val: str, default: int = 0) -> int:
+    def clean_int(val: Any, default: int = 0) -> int:
         s = str(val).replace("=", "").strip()
         return int(s) if s.isdigit() else default
 
@@ -1955,21 +2540,24 @@ def parse_frr_vtysh_stream(
                 continue
             if require_unicast and src not in unicast_v6s:
                 continue
+            dstp = clean_int(obj.get("dstp", "= 0"), 0)
+            srcp = clean_int(obj.get("srcp", "= 0"), 0)
+            pktlen = clean_int(obj.get("pktlen", "= 0"), 0)
             try:
                 state = PodWireState(clean_int(obj.get("proto", "= 2"), 2))
-                svc = ServiceKind(clean_int(obj.get("dstp", "= 0"), 0))
+                svc, epoch_hi, slot, epoch = unpack_safi133_fields(dstp, srcp, pktlen)
             except ValueError:
                 continue
-            mem16 = clean_int(obj.get("srcp", "= 0"), 0)
-            cpu = clean_int(obj.get("pktlen", "= 0"), 0)
-            key = (dst, src, svc, state)
+            key = (dst, src, svc, state, epoch_hi, srcp, pktlen)
             rules_by_key[key] = FlowSpecRule(
                 dst=dst,
                 src=src,
                 state=state,
                 svc=svc,
-                mem_16m=mem16,
-                cpu_pct=cpu,
+                mem_16m=srcp,
+                cpu_pct=pktlen,
+                slot=slot if svc == ServiceKind.POD_RECORD else 0,
+                epoch=epoch if svc == ServiceKind.POD_RECORD else 0,
             )
     return unicast_routes, list(rules_by_key.values())
 
@@ -1987,20 +2575,22 @@ def compute_reconcile_plan(
     node_slots: dict[IPv6Address, int] | None = None,
     fenced_hosts: set[IPv6Address] | None = None,
     auto_unevict_units: set[str] | frozenset[str] = frozenset(),
+    evict_epochs: dict[str, int] | None = None,
+    active_units: set[str] | frozenset[str] | None = None,
 ) -> ReconcilePlan:
-    (
-        drained_nodes,
-        nodes,
-        live_hosts,
-        eligible_srcs,
-        veto_srcs,
-        intent_srcs,
-        owned_srcs,
-        ready_srcs,
-        stopped_pods,
-        paused_srcs,
-        grant_votes,
-    ) = _index_safi_rib(rules)
+    rib = _index_safi_rib_v04(rules)
+    drained_nodes = rib.drained_nodes
+    nodes = rib.nodes
+    live_hosts = rib.live_hosts
+    eligible_srcs = rib.eligible_srcs
+    veto_srcs = rib.veto_srcs
+    intent_srcs = rib.intent_srcs
+    owned_srcs = rib.owned_srcs
+    ready_srcs = rib.ready_srcs
+    stopped_pods = rib.stopped_pods
+    paused_srcs = rib.paused_srcs
+    grant_votes = rib.grant_votes
+
     if node_slots is not None:
         slot_of = dict(node_slots)
     else:
@@ -2010,9 +2600,12 @@ def compute_reconcile_plan(
             if h not in slot_of:
                 slot_of[h] = next_slot
                 next_slot += 1
+    slot_to_v6: dict[int, IPv6Address] = {sl: h for h, sl in slot_of.items()}
+    my_slot = slot_of.get(self_v6)
 
     live_anchors = sum(1 for a in anchors if a in live_hosts)
     raw_quorum = (self_v6 in live_hosts) and (2 * live_anchors > len(anchors))
+    is_v04_grant_mode = bool(timing.use_anchor_grants and timing.intent_ms <= 0)
 
     if raw_quorum:
         state.last_confirmed_quorum_ms = now_ms
@@ -2045,7 +2638,11 @@ def compute_reconcile_plan(
         notify_actions: list[tuple[str, str]] = []
         unclaimed_names: set[str] = set()
         for b in bundles:
-            if b.bundle_id in state.claiming_since_ms or any(m.v6 in intent_set for m in b.members):
+            if (
+                b.bundle_id in state.claiming_since_ms
+                or b.bundle_id in state.claiming_epochs
+                or any(m.v6 in intent_set for m in b.members)
+            ):
                 for m in b.members:
                     if m.name not in unclaimed_names:
                         notify_actions.append(("unclaim", m.name))
@@ -2054,6 +2651,7 @@ def compute_reconcile_plan(
         for p in pods:
             if (
                 self_v6 in paused_srcs.get(p.v6, _EMPTY_V6)
+                or self_v6 in rib.waking_srcs.get(p.v6, _EMPTY_V6)
                 or (STATE_DIR / "paused" / p.name).exists()
                 or (STATE_DIR / "waking" / p.name).exists()
             ):
@@ -2067,11 +2665,20 @@ def compute_reconcile_plan(
                 if gf.is_file() and gf.name not in ungranted_names:
                     notify_actions.append(("ungrant", gf.name))
                     ungranted_names.add(gf.name)
+        for bid in sorted(state.advertised_grants):
+            if bid not in ungranted_names:
+                notify_actions.append(("ungrant", bid))
+                ungranted_names.add(bid)
         for p in pods:
             if self_v6 in grant_votes.get(p.v6, {}) and p.name not in ungranted_names:
                 notify_actions.append(("ungrant", p.name))
                 ungranted_names.add(p.name)
         state.claiming_since_ms.clear()
+        state.claiming_epochs.clear()
+        state.bundle_lease_lost_ms.clear()
+        state.grant_pin_ms.clear()
+        state.grant_hold_ms.clear()
+        state.advertised_grants.clear()
         return ReconcilePlan(
             systemd_actions=systemd_actions,
             notify_actions=notify_actions,
@@ -2083,12 +2690,85 @@ def compute_reconcile_plan(
     next_wakeup_ms = min(3_000, max(500, timing.lease_ms // 4))
 
     def _cancel_claim(b: PodBundle) -> None:
-        if b.bundle_id in state.claiming_since_ms or any(
-            self_v6 in intent_srcs.get(m.v6, _EMPTY_V6) for m in b.members
+        if (
+            b.bundle_id in state.claiming_since_ms
+            or b.bundle_id in state.claiming_epochs
+            or any(self_v6 in intent_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
         ):
             state.claiming_since_ms.pop(b.bundle_id, None)
+            state.claiming_epochs.pop(b.bundle_id, None)
             for m in b.members:
                 notify_actions.append(("unclaim", m.name))
+
+    def _max_split_void_seen(b: PodBundle) -> int:
+        root_v6 = b.members[0].v6
+        return max(
+            state.persisted_split_voids.get(b.bundle_id, 0),
+            max(rib.split_voids.get(root_v6, {}).values(), default=0),
+        )
+
+    def _max_epoch_seen(b: PodBundle) -> int:
+        root_v6 = b.members[0].v6
+        best = max(
+            state.owned_epochs.get(b.bundle_id, 0),
+            state.released_epochs.get(b.bundle_id, 0),
+            state.claiming_epochs.get(b.bundle_id, 0),
+            state.persisted_grants.get(b.bundle_id, (-1, 0))[1],
+            state.persisted_split_voids.get(b.bundle_id, 0),
+            state.bundle_epochs.get(b.bundle_id, 0),
+            max((ep for _, ep in grant_votes.get(root_v6, {}).values()), default=0),
+            max(rib.split_voids.get(root_v6, {}).values(), default=0),
+        )
+        for m in b.members:
+            for ep_map in (
+                rib.owned_epochs,
+                rib.ready_epochs,
+                rib.paused_epochs,
+                rib.waking_epochs,
+                rib.released_epochs,
+                rib.intent_epochs,
+                rib.veto_epochs,
+            ):
+                m_map = ep_map.get(m.v6)
+                if m_map:
+                    best = max(best, max(m_map.values()))
+        return best
+
+    def _has_grant_majority(
+        root_v6: IPv6Address,
+        target_slot: int,
+        *,
+        exact_epoch: int | None = None,
+        min_epoch: int | None = None,
+    ) -> bool:
+        gv_r = grant_votes.get(root_v6, {})
+        cnt = 0
+        for a in anchors:
+            if a not in live_hosts:
+                continue
+            gv = gv_r.get(a)
+            if gv is None or gv[0] != target_slot:
+                continue
+            if exact_epoch is not None and gv[1] != exact_epoch:
+                continue
+            if min_epoch is not None and gv[1] < min_epoch:
+                continue
+            cnt += 1
+        return 2 * cnt > len(anchors)
+
+    def _slot_released(root_v6: IPv6Address, target_slot: int, epoch: int) -> bool:
+        host = slot_to_v6.get(target_slot)
+        if host is None:
+            return False
+        return rib.released_epochs.get(root_v6, {}).get(host, 0) >= epoch
+
+    def _bundle_local_owned_epoch(b: PodBundle) -> int:
+        best = state.owned_epochs.get(b.bundle_id, 0)
+        for m in b.members:
+            ep = rib.owned_epochs.get(m.v6, {}).get(self_v6, 0)
+            if ep > best:
+                best = ep
+        return best
 
     # Reconcile local ELIGIBLE / VETOED drift for every local pod
     for p in pods:
@@ -2107,13 +2787,85 @@ def compute_reconcile_plan(
     owners: dict[str, IPv6Address] = {}
     bundle_owners: dict[str, IPv6Address] = {}
     held_bundles: set[str] = set()
+    fenced_bundle_ids: set[str] = set()
+    bundle_fence_units: list[str] = []
     newly_paused: set[str] = set()
     auto_unevict_ready: list[str] = []
-    prev_owned_bundles: set[str] = set(state.observed_owners.keys())
     anchor_set = set(anchors)
 
-    # Pass 1 & 1b: Existing active owners and ungraceful vs graceful release tracking
+    def _is_locally_stopped(b: PodBundle, my_rel_ep: int) -> bool:
+        if active_units is not None and any(m.name in active_units for m in b.members):
+            return False
+        for m in b.members:
+            if (
+                (STATE_DIR / "paused" / m.name).exists()
+                or (STATE_DIR / "waking" / m.name).exists()
+                or (STATE_DIR / "ready" / m.name).exists()
+                or self_v6 in rib.raw_owned_srcs.get(m.v6, _EMPTY_V6)
+            ):
+                return False
+        return state.owned_epochs.get(b.bundle_id, 0) <= my_rel_ep
+
+    # Pass 0: Grant-backed 2-of-3 owner lease check (v0.4 closes Bug #6 & non-transitive ISL #33)
+    if is_v04_grant_mode and my_slot is not None:
+        for b in bundles:
+            root = b.members[0]
+            local_own_ep = _bundle_local_owned_epoch(b)
+            is_local_owner = local_own_ep > 0 and (
+                any(self_v6 in owned_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
+                or (active_units is not None and any(m.name in active_units for m in b.members))
+                or any(
+                    (STATE_DIR / "paused" / m.name).exists()
+                    or (STATE_DIR / "waking" / m.name).exists()
+                    for m in b.members
+                )
+            )
+            if not is_local_owner:
+                state.bundle_lease_lost_ms.pop(b.bundle_id, None)
+                continue
+            if _has_grant_majority(root.v6, my_slot, min_epoch=local_own_ep):
+                state.bundle_lease_lost_ms.pop(b.bundle_id, None)
+                continue
+            lost_at = state.bundle_lease_lost_ms.get(b.bundle_id)
+            if lost_at is None or lost_at > now_ms:
+                lost_at = now_ms
+                state.bundle_lease_lost_ms[b.bundle_id] = lost_at
+            elapsed = now_ms - lost_at
+            if local_drained or elapsed >= timing.lease_ms:
+                fenced_bundle_ids.add(b.bundle_id)
+                for m in b.members:
+                    bundle_fence_units.append(m.name)
+                    if active_units is None or m.name not in active_units:
+                        notify_actions.append(("withdraw", m.name))
+                all_stopped = (
+                    (active_units is None)
+                    and not any(
+                        self_v6 in owned_srcs.get(m.v6, _EMPTY_V6)
+                        and self_v6 not in paused_srcs.get(m.v6, _EMPTY_V6)
+                        for m in b.members
+                    )
+                ) or (
+                    active_units is not None
+                    and all(m.name not in active_units for m in b.members)
+                )
+                if all_stopped and rib.released_epochs.get(root.v6, {}).get(self_v6, 0) < local_own_ep:
+                    notify_actions.append(("release", f"{root.name}:{my_slot}:{local_own_ep}"))
+                    state.released_epochs[b.bundle_id] = max(
+                        state.released_epochs.get(b.bundle_id, 0), local_own_ep
+                    )
+                    state.owned_epochs.pop(b.bundle_id, None)
+                state.bundle_lease_lost_ms.pop(b.bundle_id, None)
+                state.observed_owners.pop(b.bundle_id, None)
+                _cancel_claim(b)
+            else:
+                rem_lease = timing.lease_ms - elapsed
+                next_wakeup_ms = min(next_wakeup_ms, max(50, rem_lease))
+
+    # Pass 1 & 1b: Existing active owners, voluntary withdraw/RELEASED, and causal auto-unevict
     for b in bundles:
+        if b.bundle_id in fenced_bundle_ids:
+            continue
+        root = b.members[0]
         is_stopped = any(m.v6 in stopped_pods for m in b.members)
         active_owners = sorted(
             {h for m in b.members for h in owned_srcs.get(m.v6, _EMPTY_V6)},
@@ -2138,32 +2890,119 @@ def compute_reconcile_plan(
                 for m in b.members:
                     owners[m.name] = winner
             elif winner == self_v6:
+                # v0.4 Bug #7 fix: withdraw from ALL non-STOPPED phases (PAUSED, WAKING, RUNNING, READY).
+                # Skip units still active/activating/deactivating in systemd so ExecStopPost runs
+                # unready -> mesh-pre-withdraw -> withdraw after the container actually stops.
                 for m in b.members:
+                    if active_units is not None and m.name in active_units:
+                        continue
                     if (
-                        self_v6 in paused_srcs.get(m.v6, _EMPTY_V6)
+                        self_v6 in rib.raw_owned_srcs.get(m.v6, _EMPTY_V6)
+                        or self_v6 in paused_srcs.get(m.v6, _EMPTY_V6)
+                        or self_v6 in rib.waking_srcs.get(m.v6, _EMPTY_V6)
                         or (STATE_DIR / "paused" / m.name).exists()
+                        or (STATE_DIR / "waking" / m.name).exists()
+                        or (STATE_DIR / "ready" / m.name).exists()
                     ):
                         notify_actions.append(("withdraw", m.name))
+                if is_v04_grant_mode and my_slot is not None:
+                    own_ep = _bundle_local_owned_epoch(b)
+                    all_stopped = (active_units is None) or all(
+                        m.name not in active_units for m in b.members
+                    )
+                    if (
+                        own_ep > 0
+                        and all_stopped
+                        and rib.released_epochs.get(root.v6, {}).get(self_v6, 0) < own_ep
+                    ):
+                        notify_actions.append(("release", f"{root.name}:{my_slot}:{own_ep}"))
+                        state.released_epochs[b.bundle_id] = max(
+                            state.released_epochs.get(b.bundle_id, 0), own_ep
+                        )
+                        state.owned_epochs.pop(b.bundle_id, None)
+                        state.bundle_lease_lost_ms.pop(b.bundle_id, None)
             if auto_unevict_units and not is_stopped and not local_drained:
                 b_auto = [m.name for m in b.members if m.name in auto_unevict_units]
-                if b_auto and all(
-                    self_v6 not in owned_srcs.get(m.v6, _EMPTY_V6)
-                    and any(
-                        h != self_v6
-                        and (
-                            h in ready_srcs.get(m.v6, _EMPTY_V6)
-                            or h in paused_srcs.get(m.v6, _EMPTY_V6)
-                        )
-                        for h in owned_srcs.get(m.v6, _EMPTY_V6)
+                if b_auto:
+                    ev_ep = max(
+                        max((evict_epochs or {}).get(name, 0) for name in b_auto),
+                        max(state.evict_epochs.get(name, 0) for name in b_auto),
+                        max(
+                            (rib.veto_epochs.get(m.v6, {}).get(self_v6, 0) for m in b.members),
+                            default=0,
+                        ),
                     )
-                    for m in b.members
-                ):
-                    auto_unevict_ready.extend(b_auto)
+                    # v0.4 Bug #8 fix: causal auto-unevict ONLY on peer READY(e') with e' > evict_epoch
+                    # (never on OWNED_PAUSED).
+                    if all(
+                        self_v6 not in owned_srcs.get(m.v6, _EMPTY_V6)
+                        and any(
+                            h != self_v6
+                            and h in live_hosts
+                            and h in ready_srcs.get(m.v6, _EMPTY_V6)
+                            and (
+                                rib.ready_epochs.get(m.v6, {}).get(h, 0) > ev_ep
+                                if is_v04_grant_mode
+                                else (
+                                    rib.ready_epochs.get(m.v6, {}).get(h, 0) > ev_ep
+                                    or (ev_ep == 0 and rib.ready_epochs.get(m.v6, {}).get(h, 0) == 0)
+                                )
+                            )
+                            for h in owned_srcs.get(m.v6, _EMPTY_V6)
+                        )
+                        for m in b.members
+                    ):
+                        auto_unevict_ready.extend(b_auto)
             _cancel_claim(b)
         else:
+            if is_v04_grant_mode and my_slot is not None:
+                # Reconciler safety net for simultaneous sibling ExecStopPost:
+                # if all bundle members finished stopping and owned_epoch is still set, emit RELEASED.
+                leftover_ep = state.owned_epochs.get(b.bundle_id, 0)
+                if leftover_ep > 0 and active_units is not None and all(
+                    m.name not in active_units for m in b.members
+                ) and all(
+                    not (STATE_DIR / "paused" / m.name).exists()
+                    and not (STATE_DIR / "waking" / m.name).exists()
+                    and not (STATE_DIR / "ready" / m.name).exists()
+                    for m in b.members
+                ):
+                    if (
+                        local_drained
+                        or is_stopped
+                        or any(m.masked or m.failed for m in b.members)
+                    ):
+                        if rib.released_epochs.get(root.v6, {}).get(self_v6, 0) < leftover_ep:
+                            notify_actions.append(("release", f"{root.name}:{my_slot}:{leftover_ep}"))
+                            state.released_epochs[b.bundle_id] = max(
+                                state.released_epochs.get(b.bundle_id, 0), leftover_ep
+                            )
+                        state.owned_epochs.pop(b.bundle_id, None)
+                        state.bundle_lease_lost_ms.pop(b.bundle_id, None)
+                elif not is_stopped and not local_drained and not any(m.masked or m.failed for m in b.members):
+                    my_rel_ep_echo = max(
+                        state.released_epochs.get(b.bundle_id, 0),
+                        rib.released_epochs.get(root.v6, {}).get(self_v6, 0),
+                    )
+                    if (
+                        leftover_ep > my_rel_ep_echo
+                        and not _is_locally_stopped(b, my_rel_ep_echo)
+                        and (
+                            _has_grant_majority(root.v6, my_slot, min_epoch=leftover_ep)
+                            or b.bundle_id in state.bundle_lease_lost_ms
+                        )
+                    ):
+                        bundle_owners[b.bundle_id] = self_v6
+                        if self_v6 in nodes:
+                            nodes[self_v6].deduct(b.total_mem_16m, b.total_cpu_pct)
+                        for m in b.members:
+                            owners[m.name] = self_v6
+                        state.observed_owners[b.bundle_id] = self_v6
+                        _cancel_claim(b)
+                        continue
             prev = state.observed_owners.get(b.bundle_id)
             if prev is not None:
-                if is_stopped or prev in (fenced_hosts or _EMPTY_V6):
+                if is_v04_grant_mode or is_stopped or prev in (fenced_hosts or _EMPTY_V6):
                     state.observed_owners.pop(b.bundle_id, None)
                     state.ungraceful_lost_ms.pop(b.bundle_id, None)
                 else:
@@ -2172,46 +3011,136 @@ def compute_reconcile_plan(
                         or any(prev in veto_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
                         or any(prev not in eligible_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
                     )
-                    hold_ms = (
-                        min(timing.takeover_hold_ms, VOLUNTARY_HANDOVER_HOLD_MS)
-                        if prev_voluntary
-                        else timing.takeover_hold_ms
-                    )
-                    lost_at = state.ungraceful_lost_ms.get(b.bundle_id)
-                    if lost_at is None or lost_at > now_ms:
-                        lost_at = now_ms
-                        state.ungraceful_lost_ms[b.bundle_id] = lost_at
-                    elapsed = now_ms - lost_at
-                    if elapsed < hold_ms:
-                        held_bundles.add(b.bundle_id)
-                        rem_hold = hold_ms - elapsed
-                        next_wakeup_ms = min(next_wakeup_ms, max(50, rem_hold))
-                        _cancel_claim(b)
-                    else:
+                    if prev_voluntary:
+                        # v0.4: 0 ms voluntary handover (VOLUNTARY_HANDOVER_HOLD_MS removed)
                         state.observed_owners.pop(b.bundle_id, None)
                         state.ungraceful_lost_ms.pop(b.bundle_id, None)
+                    else:
+                        hold_ms = timing.takeover_hold_ms
+                        lost_at = state.ungraceful_lost_ms.get(b.bundle_id)
+                        if lost_at is None or lost_at > now_ms:
+                            lost_at = now_ms
+                            state.ungraceful_lost_ms[b.bundle_id] = lost_at
+                        elapsed = now_ms - lost_at
+                        if elapsed < hold_ms:
+                            held_bundles.add(b.bundle_id)
+                            rem_hold = hold_ms - elapsed
+                            next_wakeup_ms = min(next_wakeup_ms, max(50, rem_hold))
+                            _cancel_claim(b)
+                        else:
+                            state.observed_owners.pop(b.bundle_id, None)
+                            state.ungraceful_lost_ms.pop(b.bundle_id, None)
 
-    # Pass 2: Deterministic placement & event-sourced CLAIM_GRANT / CLAIM_INTENT barrier
+    # Pass 1.5 (v0.4): AnchorDoRestore, AnchorDoClear, and stale RELEASED(e_old) GC
+    # MUST run even when bundle_owners is populated (active owner present!).
+    if is_v04_grant_mode:
+        for b in bundles:
+            if b.bundle_id in fenced_bundle_ids:
+                continue
+            root = b.members[0]
+            gv_r = grant_votes.get(root.v6, {})
+            my_rel_ep = max(
+                state.released_epochs.get(b.bundle_id, 0),
+                rib.released_epochs.get(root.v6, {}).get(self_v6, 0),
+            )
+            my_wire_rel_ep = rib.released_epochs.get(root.v6, {}).get(self_v6, 0)
+            my_claim_ep = max(
+                state.claiming_epochs.get(b.bundle_id, 0),
+                rib.intent_epochs.get(root.v6, {}).get(self_v6, 0),
+            )
+            max_spl = _max_split_void_seen(b)
+
+            # Stale RELEASED(e_old) GC once all live anchors have moved past e_old
+            if (
+                my_claim_ep == 0
+                and my_wire_rel_ep > 0
+                and my_slot is not None
+                and _is_locally_stopped(b, my_rel_ep)
+                and all(a in live_hosts for a in anchors)
+                and all(gv_r.get(a, (-1, 0))[1] > my_wire_rel_ep for a in anchors)
+            ):
+                notify_actions.append(("unrelease", f"{root.name}:{my_slot}:{my_wire_rel_ep}"))
+
+            if self_v6 in anchor_set and state.eor_synced and b.bundle_id in bundle_owners:
+                pg = state.persisted_grants.get(b.bundle_id)
+                g_slot = pg[0] if (pg is not None and pg[1] > 0) else -1
+                g_epoch = pg[1] if (pg is not None and pg[1] > 0) else 0
+                has_grant = g_epoch > 0
+                adv_g_active = (self_v6 in gv_r) or (b.bundle_id in state.advertised_grants)
+                g_host = slot_to_v6.get(g_slot) if has_grant else None
+                g_down = has_grant and (g_host is None or g_host not in live_hosts)
+                act_own = has_grant and any(
+                    h in live_hosts
+                    and rib.owned_epochs.get(root.v6, {}).get(h, 0) >= g_epoch
+                    and rib.released_epochs.get(root.v6, {}).get(h, 0)
+                    < rib.owned_epochs.get(root.v6, {}).get(h, 0)
+                    for h in rib.raw_owned_srcs.get(root.v6, _EMPTY_V6)
+                )
+                spl3 = (
+                    has_grant
+                    and len(anchors) == 3
+                    and all(a in gv_r and gv_r[a][1] == g_epoch for a in anchors)
+                    and len({gv_r[a][0] for a in anchors}) == 3
+                )
+                spl2 = (
+                    has_grant
+                    and not spl3
+                    and any(
+                        a != self_v6
+                        and a in gv_r
+                        and gv_r[a][1] == g_epoch
+                        and gv_r[a][0] != g_slot
+                        for a in anchors
+                    )
+                )
+                g_released = has_grant and _slot_released(root.v6, g_slot, g_epoch)
+                all_split_released = g_released and all(
+                    _slot_released(root.v6, gv_r[a][0], g_epoch)
+                    for a in anchors
+                    if a != self_v6 and a in gv_r and gv_r[a][1] == g_epoch
+                )
+                in_hold = b.bundle_id in state.grant_hold_ms
+                hold_elapsed = (now_ms - state.grant_hold_ms[b.bundle_id]) if in_hold else 0
+                can_adv = (
+                    not has_grant
+                    or spl3
+                    or (g_epoch > 0 and max_spl >= g_epoch)
+                    or (has_grant and g_released and not spl2)
+                    or (spl2 and all_split_released)
+                    or (not adv_g_active and in_hold and hold_elapsed >= timing.takeover_hold_ms)
+                )
+                if b.bundle_id in state.grant_pin_ms and (not g_down or act_own or can_adv):
+                    state.grant_pin_ms.pop(b.bundle_id, None)
+                if in_hold and (
+                    act_own
+                    or not has_grant
+                    or (has_grant and g_released and not spl2)
+                    or (g_epoch > 0 and max_spl >= g_epoch)
+                ):
+                    state.grant_hold_ms.pop(b.bundle_id, None)
+                if (
+                    has_grant
+                    and not adv_g_active
+                    and not can_adv
+                    and not g_down
+                    and not spl2
+                    and b.bundle_id not in state.grant_hold_ms
+                ):
+                    notify_actions.append(("grant", f"{root.name}:{g_slot}:{g_epoch}"))
+                    state.advertised_grants[b.bundle_id] = (g_slot, g_epoch)
+                    state.grant_pin_ms.pop(b.bundle_id, None)
+
+    # Pass 2: Deterministic placement, anchor causal state machine, & ballot election
     for b in bundles:
+        if b.bundle_id in fenced_bundle_ids or b.bundle_id in bundle_owners:
+            continue
         root = b.members[0]
         is_stopped = any(m.v6 in stopped_pods for m in b.members)
-        if b.bundle_id in bundle_owners:
-            continue
         if is_stopped or b.bundle_id in held_bundles:
             _cancel_claim(b)
             continue
 
-        is_paused_anywhere = any(paused_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
-        if b.bundle_id not in prev_owned_bundles and not is_paused_anywhere:
-            quorum_needed = min(len(live_hosts), (len(anchors) // 2) + 1)
-            known_hosts: set[IPv6Address] | None = None
-            for m in b.members:
-                seen_m = (eligible_srcs.get(m.v6, _EMPTY_V6) | veto_srcs.get(m.v6, _EMPTY_V6)) & live_hosts
-                known_hosts = seen_m if known_hosts is None else (known_hosts & seen_m)
-            if len(known_hosts or _EMPTY_V6) < quorum_needed:
-                _cancel_claim(b)
-                continue
-
+        # v0.4 Bug #4 fix: broken v0.3.8 new-pod quorum gate removed completely.
         eligible_hosts = set(nodes.keys())
         if local_drained:
             eligible_hosts.discard(self_v6)
@@ -2229,68 +3158,426 @@ def compute_reconcile_plan(
             if h in allowed_hosts
             and nodes[h].rem_mem >= b.total_mem_16m
             and nodes[h].rem_cpu >= b.total_cpu_pct
-        ]
-        if timing.use_anchor_grants and timing.intent_ms <= 0:
-            epoch = max(
-                state.bundle_epochs.get(b.bundle_id, 1),
-                max((ep for _, ep in grant_votes.get(root.v6, {}).values()), default=1),
+            and (
+                not is_v04_grant_mode
+                or rib.intent_epochs.get(root.v6, {}).get(h, 0) == 0
+                or rib.released_epochs.get(root.v6, {}).get(h, 0)
+                < rib.intent_epochs.get(root.v6, {}).get(h, 0)
             )
-            state.bundle_epochs[b.bundle_id] = epoch
-            if valid_claimants:
-                claim_winner = min(valid_claimants, key=int)
-                nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
-                bundle_owners[b.bundle_id] = claim_winner
-                if self_v6 in anchor_set and claim_winner in slot_of:
-                    existing = grant_votes.get(root.v6, {}).get(self_v6)
-                    if existing is None or existing[1] < epoch:
-                        notify_actions.append(
-                            ("grant", f"{root.name}:{slot_of[claim_winner]}:{epoch}")
-                        )
-                if self_v6 in valid_claimants and self_v6 in slot_of:
-                    my_slot = slot_of[self_v6]
-                    grant_count = sum(
-                        1
-                        for a in anchors
-                        if grant_votes.get(root.v6, {}).get(a) == (my_slot, epoch)
-                    )
-                    if 2 * grant_count > len(anchors):
-                        act = "pause" if b.startup == "sleep" else "announce"
-                        for m in b.members:
-                            owners[m.name] = self_v6
-                            notify_actions.append((act, m.name))
-                            notify_actions.append(("unclaim", m.name))
-                            if act == "pause":
-                                newly_paused.add(m.name)
-                        state.claiming_since_ms.pop(b.bundle_id, None)
-                        state.observed_owners[b.bundle_id] = self_v6
-                elif claim_winner != self_v6:
-                    _cancel_claim(b)
-            else:
-                _cancel_claim(b)
-                if self_v6 in anchor_set and (
-                    self_v6 in grant_votes.get(root.v6, {})
-                    or (STATE_DIR / "grants" / root.name).exists()
-                ):
-                    epoch += 1
-                    state.bundle_epochs[b.bundle_id] = epoch
-                    notify_actions.append(("ungrant", root.name))
+        ]
 
-                candidates = [
-                    nodes[h]
-                    for h in allowed_hosts
-                    if nodes[h].rem_mem >= b.total_mem_16m and nodes[h].rem_cpu >= b.total_cpu_pct
+        if is_v04_grant_mode:
+            gv_r = grant_votes.get(root.v6, {})
+            my_rel_ep = max(
+                state.released_epochs.get(b.bundle_id, 0),
+                rib.released_epochs.get(root.v6, {}).get(self_v6, 0),
+            )
+            my_claim_ep = max(
+                state.claiming_epochs.get(b.bundle_id, 0),
+                rib.intent_epochs.get(root.v6, {}).get(self_v6, 0),
+            )
+            max_spl = _max_split_void_seen(b)
+            max_ep_seen = _max_epoch_seen(b)
+            locally_stopped = _is_locally_stopped(b, my_rel_ep)
+
+            other_live_grant = my_slot is not None and any(
+                a in gv_r
+                and gv_r[a][0] != my_slot
+                and (h := slot_to_v6.get(gv_r[a][0])) is not None
+                and h in live_hosts
+                and not _slot_released(root.v6, gv_r[a][0], gv_r[a][1])
+                and max_spl < gv_r[a][1]
+                for a in anchors
+            )
+            has_stale_self_grant = my_slot is not None and any(
+                a in gv_r and gv_r[a][0] == my_slot and gv_r[a][1] > my_rel_ep
+                for a in anchors
+            )
+
+            anchor_claimed_self = False
+            anchor_can_adv = True
+            anchor_act_own = False
+
+            # Anchor reconciliation (PodMeshV04Hybrid.tla AnchorReconcile)
+            if self_v6 in anchor_set and state.eor_synced:
+                pg = state.persisted_grants.get(b.bundle_id)
+                g_slot = pg[0] if (pg is not None and pg[1] > 0) else -1
+                g_epoch = pg[1] if (pg is not None and pg[1] > 0) else 0
+                has_grant = g_epoch > 0
+                p_split = state.persisted_split_voids.get(b.bundle_id, 0)
+                rib_adv_g = gv_r.get(self_v6)
+                adv_g_active = (rib_adv_g is not None) or (b.bundle_id in state.advertised_grants)
+                g_host = slot_to_v6.get(g_slot) if has_grant else None
+                g_down = has_grant and (g_host is None or g_host not in live_hosts)
+                act_own = has_grant and any(
+                    h in live_hosts
+                    and rib.owned_epochs.get(root.v6, {}).get(h, 0) >= g_epoch
+                    and rib.released_epochs.get(root.v6, {}).get(h, 0)
+                    < rib.owned_epochs.get(root.v6, {}).get(h, 0)
+                    for h in rib.raw_owned_srcs.get(root.v6, _EMPTY_V6)
+                )
+                anchor_act_own = act_own
+
+                # Strict 3-way split witness: ALL 3 anchors voted in g_epoch for 3 DISTINCT slots
+                spl3 = (
+                    has_grant
+                    and len(anchors) == 3
+                    and all(a in gv_r and gv_r[a][1] == g_epoch for a in anchors)
+                    and len({gv_r[a][0] for a in anchors}) == 3
+                )
+                # 2-anchor split (3rd anchor offline/unseen -> NOT eligible for 0 ms SPLIT_VOID)
+                spl2 = (
+                    has_grant
+                    and not spl3
+                    and any(
+                        a != self_v6
+                        and a in gv_r
+                        and gv_r[a][1] == g_epoch
+                        and gv_r[a][0] != g_slot
+                        for a in anchors
+                    )
+                )
+                g_released = has_grant and _slot_released(root.v6, g_slot, g_epoch)
+                all_split_released = g_released and all(
+                    _slot_released(root.v6, gv_r[a][0], g_epoch)
+                    for a in anchors
+                    if a != self_v6 and a in gv_r and gv_r[a][1] == g_epoch
+                )
+                in_hold = b.bundle_id in state.grant_hold_ms
+                hold_elapsed = (now_ms - state.grant_hold_ms[b.bundle_id]) if in_hold else 0
+                can_adv = (
+                    not has_grant
+                    or spl3
+                    or (g_epoch > 0 and max_spl >= g_epoch)
+                    or (has_grant and g_released and not spl2)
+                    or (spl2 and all_split_released)
+                    or (not adv_g_active and in_hold and hold_elapsed >= timing.takeover_hold_ms)
+                )
+                anchor_can_adv = can_adv
+
+                if has_grant and not adv_g_active and not can_adv and not g_down and not spl2 and not in_hold:
+                    # AnchorDoRestore: re-advertise persisted grant without double-voting
+                    notify_actions.append(("grant", f"{root.name}:{g_slot}:{g_epoch}"))
+                    state.advertised_grants[b.bundle_id] = (g_slot, g_epoch)
+                    state.grant_pin_ms.pop(b.bundle_id, None)
+                elif not act_own and spl3 and p_split < g_epoch:
+                    # AnchorDoSplit3: 0 ms SPLIT_VOID(g_epoch) strictly on 3-way distinct split
+                    new_sv = max(p_split, g_epoch)
+                    new_ep = max(g_epoch + 1, max_spl + 1)
+                    spl_slots = {gv_r[a][0] for a in anchors}
+                    elig_spl_slots = [
+                        sl
+                        for sl in spl_slots
+                        if (h := slot_to_v6.get(sl)) is not None
+                        and h in allowed_hosts
+                        and nodes[h].rem_mem >= b.total_mem_16m
+                        and nodes[h].rem_cpu >= b.total_cpu_pct
+                    ]
+                    pool = (
+                        elig_spl_slots
+                        if elig_spl_slots
+                        else [slot_of[h] for h in valid_claimants if h in slot_of]
+                    )
+                    state.persisted_split_voids[b.bundle_id] = new_sv
+                    notify_actions.append(("split-void", f"{root.name}:{new_sv}"))
+                    if pool and new_ep <= MAX_WIRE_EPOCH:
+                        new_slot = min(pool)
+                        state.persisted_grants[b.bundle_id] = (new_slot, new_ep)
+                        state.advertised_grants[b.bundle_id] = (new_slot, new_ep)
+                        state.bundle_epochs[b.bundle_id] = max(
+                            state.bundle_epochs.get(b.bundle_id, 0), new_ep
+                        )
+                        notify_actions.append(("grant", f"{root.name}:{new_slot}:{new_ep}"))
+                    state.grant_pin_ms.pop(b.bundle_id, None)
+                    state.grant_hold_ms.pop(b.bundle_id, None)
+                elif not act_own and has_grant and not can_adv:
+                    # AnchorDoSameSlotUpgrade
+                    same_slot_eps = [
+                        gv_r[a][1]
+                        for a in anchors
+                        if a in gv_r and gv_r[a][0] == g_slot and gv_r[a][1] > g_epoch
+                    ]
+                    if same_slot_eps:
+                        up_ep = max(same_slot_eps)
+                        state.persisted_grants[b.bundle_id] = (g_slot, up_ep)
+                        state.advertised_grants[b.bundle_id] = (g_slot, up_ep)
+                        state.bundle_epochs[b.bundle_id] = max(
+                            state.bundle_epochs.get(b.bundle_id, 0), up_ep
+                        )
+                        notify_actions.append(("grant", f"{root.name}:{g_slot}:{up_ep}"))
+                        state.grant_pin_ms.pop(b.bundle_id, None)
+                        state.grant_hold_ms.pop(b.bundle_id, None)
+                    elif not in_hold:
+                        # AnchorDoWithdraw: Option 3b (grace=0) immediate revoke, Option 3a brief pin grace
+                        if spl2:
+                            if adv_g_active:
+                                notify_actions.append(("ungrant", root.name))
+                                state.advertised_grants.pop(b.bundle_id, None)
+                            state.grant_pin_ms.pop(b.bundle_id, None)
+                            state.grant_hold_ms[b.bundle_id] = now_ms
+                            next_wakeup_ms = min(next_wakeup_ms, max(50, timing.takeover_hold_ms))
+                        elif g_down:
+                            if not adv_g_active:
+                                # Post-reboot un-released grant: run fresh full TAKEOVER_HOLD
+                                state.grant_pin_ms.pop(b.bundle_id, None)
+                                state.grant_hold_ms[b.bundle_id] = now_ms
+                                next_wakeup_ms = min(next_wakeup_ms, max(50, timing.takeover_hold_ms))
+                            elif timing.grant_pin_grace_ms <= 0:
+                                # Option 3b default: immediate revoke + start TAKEOVER_HOLD
+                                notify_actions.append(("ungrant", root.name))
+                                state.advertised_grants.pop(b.bundle_id, None)
+                                state.grant_pin_ms.pop(b.bundle_id, None)
+                                state.grant_hold_ms[b.bundle_id] = now_ms
+                                next_wakeup_ms = min(next_wakeup_ms, max(50, timing.takeover_hold_ms))
+                            else:
+                                # Option 3a: brief pin grace before revoking + starting TAKEOVER_HOLD
+                                pin_at = state.grant_pin_ms.get(b.bundle_id)
+                                if pin_at is None or pin_at > now_ms:
+                                    pin_at = now_ms
+                                    state.grant_pin_ms[b.bundle_id] = pin_at
+                                pin_elapsed = now_ms - pin_at
+                                if pin_elapsed >= timing.grant_pin_grace_ms:
+                                    notify_actions.append(("ungrant", root.name))
+                                    state.advertised_grants.pop(b.bundle_id, None)
+                                    state.grant_pin_ms.pop(b.bundle_id, None)
+                                    state.grant_hold_ms[b.bundle_id] = now_ms
+                                    next_wakeup_ms = min(
+                                        next_wakeup_ms, max(50, timing.takeover_hold_ms)
+                                    )
+                                else:
+                                    next_wakeup_ms = min(
+                                        next_wakeup_ms,
+                                        max(50, timing.grant_pin_grace_ms - pin_elapsed),
+                                    )
+                        else:
+                            state.grant_pin_ms.pop(b.bundle_id, None)
+                    else:
+                        # Currently in withdrawal-anchored TAKEOVER_HOLD
+                        rem_hold = timing.takeover_hold_ms - hold_elapsed
+                        if rem_hold > 0:
+                            next_wakeup_ms = min(next_wakeup_ms, max(50, rem_hold))
+                else:
+                    # AnchorDoClear
+                    if b.bundle_id in state.grant_pin_ms and (not g_down or act_own or can_adv):
+                        state.grant_pin_ms.pop(b.bundle_id, None)
+                    if in_hold and (
+                        act_own
+                        or not has_grant
+                        or (has_grant and g_released and not spl2)
+                        or (g_epoch > 0 and max_spl >= g_epoch)
+                    ):
+                        state.grant_hold_ms.pop(b.bundle_id, None)
+
+                    # AnchorDoGrant
+                    if not act_own and can_adv and not (spl3 and p_split < g_epoch):
+                        if valid_claimants:
+                            cand_slots = {slot_of[h] for h in valid_claimants if h in slot_of}
+                            peers_ahead = [
+                                a
+                                for a in anchors
+                                if a in gv_r
+                                and gv_r[a][1] > g_epoch
+                                and gv_r[a][0] in cand_slots
+                            ]
+                            if peers_ahead:
+                                hi_ep = max(gv_r[a][1] for a in peers_ahead)
+                                t_slot = min(
+                                    gv_r[a][0] for a in peers_ahead if gv_r[a][1] == hi_ep
+                                )
+                                new_ep = hi_ep
+                            else:
+                                claim_winner = min(
+                                    valid_claimants,
+                                    key=lambda h: (slot_of.get(h, 1 << 30), int(h)),
+                                )
+                                t_slot = slot_of.get(claim_winner, -1)
+                                cand_ep = rib.intent_epochs.get(root.v6, {}).get(claim_winner, 0)
+                                new_ep = max(g_epoch + 1, max_spl + 1, cand_ep)
+                            if t_slot >= 0 and new_ep > g_epoch and new_ep <= MAX_WIRE_EPOCH:
+                                t_host = slot_to_v6.get(t_slot)
+                                if t_host is not None and t_host in nodes:
+                                    nodes[t_host].deduct(b.total_mem_16m, b.total_cpu_pct)
+                                    bundle_owners[b.bundle_id] = t_host
+                                if max_spl > p_split:
+                                    state.persisted_split_voids[b.bundle_id] = max_spl
+                                    notify_actions.append(("split-void", f"{root.name}:{max_spl}"))
+                                state.persisted_grants[b.bundle_id] = (t_slot, new_ep)
+                                state.advertised_grants[b.bundle_id] = (t_slot, new_ep)
+                                state.bundle_epochs[b.bundle_id] = max(
+                                    state.bundle_epochs.get(b.bundle_id, 0), new_ep
+                                )
+                                notify_actions.append(("grant", f"{root.name}:{t_slot}:{new_ep}"))
+                                state.grant_pin_ms.pop(b.bundle_id, None)
+                                state.grant_hold_ms.pop(b.bundle_id, None)
+                        elif locally_stopped and not other_live_grant and not has_stale_self_grant:
+                            # No valid claimants yet: run deterministic placement & claim+grant if self
+                            candidates = [
+                                nodes[h]
+                                for h in allowed_hosts
+                                if nodes[h].rem_mem >= b.total_mem_16m
+                                and nodes[h].rem_cpu >= b.total_cpu_pct
+                            ]
+                            winner_st = min(candidates, default=None)
+                            if winner_st is not None:
+                                winner_st.deduct(b.total_mem_16m, b.total_cpu_pct)
+                                bundle_owners[b.bundle_id] = winner_st.addr
+                                if winner_st.addr == self_v6 and my_slot is not None and my_claim_ep == 0:
+                                    new_ep = max(max_ep_seen + 1, g_epoch + 1, max_spl + 1)
+                                    if new_ep <= MAX_WIRE_EPOCH:
+                                        state.claiming_epochs[b.bundle_id] = new_ep
+                                        for m in b.members:
+                                            notify_actions.append(
+                                                ("claim", f"{m.name}:{my_slot}:{new_ep}")
+                                            )
+                                        if max_spl > p_split:
+                                            state.persisted_split_voids[b.bundle_id] = max_spl
+                                            notify_actions.append(
+                                                ("split-void", f"{root.name}:{max_spl}")
+                                            )
+                                        state.persisted_grants[b.bundle_id] = (my_slot, new_ep)
+                                        state.advertised_grants[b.bundle_id] = (my_slot, new_ep)
+                                        state.bundle_epochs[b.bundle_id] = max(
+                                            state.bundle_epochs.get(b.bundle_id, 0), new_ep
+                                        )
+                                        notify_actions.append(
+                                            ("grant", f"{root.name}:{my_slot}:{new_ep}")
+                                        )
+                                        state.grant_pin_ms.pop(b.bundle_id, None)
+                                        state.grant_hold_ms.pop(b.bundle_id, None)
+                                        anchor_claimed_self = True
+
+            # PromotePod / YieldSplitOrReleaseStale / ClaimPod (all hosts)
+            if my_slot is not None and my_claim_ep > 0:
+                promo_eps = [
+                    gv_r[a][1]
+                    for a in anchors
+                    if a in live_hosts
+                    and a in gv_r
+                    and gv_r[a][0] == my_slot
+                    and gv_r[a][1] >= my_claim_ep
+                    and gv_r[a][1] > my_rel_ep
+                    and _has_grant_majority(root.v6, my_slot, exact_epoch=gv_r[a][1])
                 ]
-                winner_st = min(candidates, default=None)
-                if winner_st is not None:
-                    winner_st.deduct(b.total_mem_16m, b.total_cpu_pct)
-                    bundle_owners[b.bundle_id] = winner_st.addr
-                    if winner_st.addr == self_v6:
-                        for m in b.members:
-                            notify_actions.append(("claim", m.name))
-                        if self_v6 in anchor_set and self_v6 in slot_of:
-                            notify_actions.append(
-                                ("grant", f"{root.name}:{slot_of[self_v6]}:{epoch}")
-                            )
+                if (
+                    promo_eps
+                    and not local_drained
+                    and self_v6 in allowed_hosts
+                ):
+                    win_ep = max(promo_eps)
+                    act = "pause" if b.startup == "sleep" else "announce"
+                    for m in b.members:
+                        owners[m.name] = self_v6
+                        notify_actions.append((act, f"{m.name}:{my_slot}:{win_ep}"))
+                        notify_actions.append(("unclaim", m.name))
+                        if act == "pause":
+                            newly_paused.add(m.name)
+                    state.claiming_since_ms.pop(b.bundle_id, None)
+                    state.claiming_epochs.pop(b.bundle_id, None)
+                    state.owned_epochs[b.bundle_id] = win_ep
+                    state.bundle_epochs[b.bundle_id] = max(
+                        state.bundle_epochs.get(b.bundle_id, 0), win_ep
+                    )
+                    state.bundle_lease_lost_ms.pop(b.bundle_id, None)
+                    state.observed_owners[b.bundle_id] = self_v6
+                    if self_v6 in nodes and b.bundle_id not in bundle_owners:
+                        nodes[self_v6].deduct(b.total_mem_16m, b.total_cpu_pct)
+                        bundle_owners[b.bundle_id] = self_v6
+                elif locally_stopped:
+                    # Release any stale self-grants below my_claim_ep (Bug #3)
+                    stale_self = [
+                        gv_r[a][1]
+                        for a in anchors
+                        if a in gv_r
+                        and gv_r[a][0] == my_slot
+                        and my_rel_ep < gv_r[a][1] < my_claim_ep
+                    ]
+                    if stale_self:
+                        rel_ep = max(stale_self)
+                        notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
+                        state.released_epochs[b.bundle_id] = max(
+                            state.released_epochs.get(b.bundle_id, 0), rel_ep
+                        )
+                    # Losing claimant yields to lower slot with live unreleased non-split-voided grant
+                    lower_won = any(
+                        a in gv_r
+                        and gv_r[a][0] < my_slot
+                        and gv_r[a][1] >= my_claim_ep
+                        and (h := slot_to_v6.get(gv_r[a][0])) is not None
+                        and h in live_hosts
+                        and not _slot_released(root.v6, gv_r[a][0], gv_r[a][1])
+                        and max_spl < gv_r[a][1]
+                        for a in anchors
+                    )
+                    if lower_won:
+                        g_self_eps = [
+                            gv_r[a][1] for a in anchors if a in gv_r and gv_r[a][0] == my_slot
+                        ]
+                        rel_ep = max(my_rel_ep, my_claim_ep, max(g_self_eps, default=0))
+                        _cancel_claim(b)
+                        notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
+                        state.released_epochs[b.bundle_id] = max(
+                            state.released_epochs.get(b.bundle_id, 0), rel_ep
+                        )
+            elif my_slot is not None and my_claim_ep == 0 and not anchor_claimed_self and locally_stopped:
+                # Release any stale self-grant observed while stopped & not claiming (Bug #3)
+                stale_self = [
+                    gv_r[a][1]
+                    for a in anchors
+                    if a in gv_r and gv_r[a][0] == my_slot and gv_r[a][1] > my_rel_ep
+                ]
+                if stale_self:
+                    rel_ep = max(stale_self)
+                    notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
+                    state.released_epochs[b.bundle_id] = max(
+                        state.released_epochs.get(b.bundle_id, 0), rel_ep
+                    )
+                elif (
+                    not valid_claimants
+                    and b.bundle_id not in bundle_owners
+                    and (self_v6 not in anchor_set or state.eor_synced)
+                    and not local_drained
+                    and self_v6 in allowed_hosts
+                ):
+                    anchor_pg_ok = True
+                    if self_v6 in anchor_set:
+                        pg = state.persisted_grants.get(b.bundle_id)
+                        if pg is not None and pg[1] > 0 and pg[0] != my_slot:
+                            anchor_pg_ok = anchor_can_adv
+                    if not other_live_grant and anchor_pg_ok:
+                        candidates = [
+                            nodes[h]
+                            for h in allowed_hosts
+                            if nodes[h].rem_mem >= b.total_mem_16m
+                            and nodes[h].rem_cpu >= b.total_cpu_pct
+                        ]
+                        winner_st = min(candidates, default=None)
+                        if winner_st is not None:
+                            winner_st.deduct(b.total_mem_16m, b.total_cpu_pct)
+                            bundle_owners[b.bundle_id] = winner_st.addr
+                            if winner_st.addr == self_v6:
+                                new_claim_ep = max_ep_seen + 1
+                                if new_claim_ep <= MAX_WIRE_EPOCH:
+                                    state.claiming_epochs[b.bundle_id] = new_claim_ep
+                                    for m in b.members:
+                                        notify_actions.append(
+                                            ("claim", f"{m.name}:{my_slot}:{new_claim_ep}")
+                                        )
+                                    # Match PodMeshV04Hybrid.tla: ONLY grant if anchor_can_adv & ~act_own!
+                                    if self_v6 in anchor_set and anchor_can_adv and not anchor_act_own:
+                                        state.persisted_grants[b.bundle_id] = (
+                                            my_slot,
+                                            new_claim_ep,
+                                        )
+                                        state.advertised_grants[b.bundle_id] = (
+                                            my_slot,
+                                            new_claim_ep,
+                                        )
+                                        state.bundle_epochs[b.bundle_id] = max(
+                                            state.bundle_epochs.get(b.bundle_id, 0), new_claim_ep
+                                        )
+                                        notify_actions.append(
+                                            ("grant", f"{root.name}:{my_slot}:{new_claim_ep}")
+                                        )
         elif valid_claimants:
             claim_winner = min(valid_claimants, key=int)
             nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
@@ -2353,6 +3640,7 @@ def compute_reconcile_plan(
             or (STATE_DIR / "paused" / p.name).exists()
             or (
                 self_v6 in paused_srcs.get(p.v6, _EMPTY_V6)
+                and self_v6 not in rib.waking_srcs.get(p.v6, _EMPTY_V6)
                 and not (STATE_DIR / "waking" / p.name).exists()
             )
         )
@@ -2369,26 +3657,13 @@ def compute_reconcile_plan(
     return ReconcilePlan(
         systemd_actions=systemd_actions,
         notify_actions=notify_actions,
-        fence_units=[],
+        fence_units=list(dict.fromkeys(bundle_fence_units)),
         next_wakeup_ms=next_wakeup_ms,
         auto_unevict_units=auto_unevict_ready,
     )
 
-def _index_safi_rib(
-    rules: list[FlowSpecRule],
-) -> tuple[
-    set[IPv6Address],
-    dict[IPv6Address, HostState],
-    set[IPv6Address],
-    dict[IPv6Address, set[IPv6Address]],
-    dict[IPv6Address, set[IPv6Address]],
-    dict[IPv6Address, set[IPv6Address]],
-    dict[IPv6Address, set[IPv6Address]],
-    dict[IPv6Address, set[IPv6Address]],
-    set[IPv6Address],
-    dict[IPv6Address, set[IPv6Address]],
-    dict[IPv6Address, dict[IPv6Address, tuple[int, int]]],
-]:
+
+def _index_safi_rib_v04(rules: list[FlowSpecRule]) -> RibIndex:
     drained_nodes: set[IPv6Address] = {
         r.src
         for r in rules
@@ -2415,50 +3690,151 @@ def _index_safi_rib(
     eligible_srcs: dict[IPv6Address, set[IPv6Address]] = {}
     veto_srcs: dict[IPv6Address, set[IPv6Address]] = {}
     intent_srcs: dict[IPv6Address, set[IPv6Address]] = {}
-    owned_srcs: dict[IPv6Address, set[IPv6Address]] = {}
-    ready_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    raw_owned_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    raw_ready_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    raw_paused_srcs: dict[IPv6Address, set[IPv6Address]] = {}
+    raw_waking_srcs: dict[IPv6Address, set[IPv6Address]] = {}
     stopped_pods: set[IPv6Address] = set()
-    paused_srcs: dict[IPv6Address, set[IPv6Address]] = {}
     grant_votes: dict[IPv6Address, dict[IPv6Address, tuple[int, int]]] = {}
+    split_voids: dict[IPv6Address, dict[IPv6Address, int]] = {}
+    released_epochs: dict[IPv6Address, dict[IPv6Address, int]] = {}
+    owned_epochs: dict[IPv6Address, dict[IPv6Address, int]] = {}
+    ready_epochs: dict[IPv6Address, dict[IPv6Address, int]] = {}
+    paused_epochs: dict[IPv6Address, dict[IPv6Address, int]] = {}
+    waking_epochs: dict[IPv6Address, dict[IPv6Address, int]] = {}
+    intent_epochs: dict[IPv6Address, dict[IPv6Address, int]] = {}
+    veto_epochs: dict[IPv6Address, dict[IPv6Address, int]] = {}
+
+    def _bump(tbl: dict[IPv6Address, dict[IPv6Address, int]], dst: IPv6Address, src: IPv6Address, ep: int) -> None:
+        by_src = tbl.setdefault(dst, {})
+        prev = by_src.get(src)
+        if prev is None or ep > prev:
+            by_src[src] = ep
 
     for r in rules:
         if r.svc != ServiceKind.POD_RECORD or r.src not in live_hosts:
             continue
+        r_ep = r.epoch
+        r_sl = r.slot
         match r.state:
             case PodWireState.ELIGIBLE:
                 eligible_srcs.setdefault(r.dst, set()).add(r.src)
             case PodWireState.VETOED:
                 veto_srcs.setdefault(r.dst, set()).add(r.src)
+                _bump(veto_epochs, r.dst, r.src, r_ep)
             case PodWireState.CLAIM_INTENT:
                 intent_srcs.setdefault(r.dst, set()).add(r.src)
+                _bump(intent_epochs, r.dst, r.src, r_ep)
             case PodWireState.OWNED_RUNNING:
-                owned_srcs.setdefault(r.dst, set()).add(r.src)
+                raw_owned_srcs.setdefault(r.dst, set()).add(r.src)
+                _bump(owned_epochs, r.dst, r.src, r_ep)
             case PodWireState.OWNED_PAUSED:
-                paused_srcs.setdefault(r.dst, set()).add(r.src)
-                owned_srcs.setdefault(r.dst, set()).add(r.src)
+                raw_paused_srcs.setdefault(r.dst, set()).add(r.src)
+                raw_owned_srcs.setdefault(r.dst, set()).add(r.src)
+                _bump(paused_epochs, r.dst, r.src, r_ep)
+                _bump(owned_epochs, r.dst, r.src, r_ep)
+            case PodWireState.WAKING:
+                raw_waking_srcs.setdefault(r.dst, set()).add(r.src)
+                raw_owned_srcs.setdefault(r.dst, set()).add(r.src)
+                _bump(waking_epochs, r.dst, r.src, r_ep)
+                _bump(owned_epochs, r.dst, r.src, r_ep)
             case PodWireState.READY:
-                ready_srcs.setdefault(r.dst, set()).add(r.src)
-                owned_srcs.setdefault(r.dst, set()).add(r.src)
+                raw_ready_srcs.setdefault(r.dst, set()).add(r.src)
+                raw_owned_srcs.setdefault(r.dst, set()).add(r.src)
+                _bump(ready_epochs, r.dst, r.src, r_ep)
+                _bump(owned_epochs, r.dst, r.src, r_ep)
             case PodWireState.STOPPED:
                 stopped_pods.add(r.dst)
+            case PodWireState.RELEASED:
+                _bump(released_epochs, r.dst, r.src, r_ep)
+            case PodWireState.SPLIT_VOID:
+                _bump(split_voids, r.dst, r.src, r_ep)
             case PodWireState.CLAIM_GRANT:
                 by_anchor = grant_votes.setdefault(r.dst, {})
                 prev_g = by_anchor.get(r.src)
-                if prev_g is None or prev_g[1] <= r.cpu_pct:
-                    by_anchor[r.src] = (r.mem_16m, r.cpu_pct)
+                # Order-independent monotonic max-epoch reduction (tie-break: lower slot)
+                if (
+                    prev_g is None
+                    or r_ep > prev_g[1]
+                    or (r_ep == prev_g[1] and r_sl < prev_g[0])
+                ):
+                    by_anchor[r.src] = (r_sl, r_ep)
 
+    def _filter_unreleased(
+        raw_map: dict[IPv6Address, set[IPv6Address]],
+        ep_map: dict[IPv6Address, dict[IPv6Address, int]],
+    ) -> dict[IPv6Address, set[IPv6Address]]:
+        out: dict[IPv6Address, set[IPv6Address]] = {}
+        for dst, srcs in raw_map.items():
+            rel_d = released_epochs.get(dst, {})
+            ep_d = ep_map.get(dst, {})
+            kept = {
+                src
+                for src in srcs
+                if ep_d.get(src, 0) == 0 or rel_d.get(src, 0) < ep_d.get(src, 0)
+            }
+            if kept:
+                out[dst] = kept
+        return out
+
+    owned_srcs = _filter_unreleased(raw_owned_srcs, owned_epochs)
+    ready_srcs = _filter_unreleased(raw_ready_srcs, ready_epochs)
+    paused_srcs = _filter_unreleased(raw_paused_srcs, paused_epochs)
+    waking_srcs = _filter_unreleased(raw_waking_srcs, waking_epochs)
+
+    return RibIndex(
+        drained_nodes=drained_nodes,
+        nodes=nodes,
+        live_hosts=live_hosts,
+        eligible_srcs=eligible_srcs,
+        veto_srcs=veto_srcs,
+        intent_srcs=intent_srcs,
+        owned_srcs=owned_srcs,
+        ready_srcs=ready_srcs,
+        stopped_pods=stopped_pods,
+        paused_srcs=paused_srcs,
+        grant_votes=grant_votes,
+        waking_srcs=waking_srcs,
+        released_epochs=released_epochs,
+        split_voids=split_voids,
+        owned_epochs=owned_epochs,
+        ready_epochs=ready_epochs,
+        paused_epochs=paused_epochs,
+        waking_epochs=waking_epochs,
+        intent_epochs=intent_epochs,
+        veto_epochs=veto_epochs,
+        raw_owned_srcs=raw_owned_srcs,
+    )
+
+
+def _index_safi_rib(
+    rules: list[FlowSpecRule],
+) -> tuple[
+    set[IPv6Address],
+    dict[IPv6Address, HostState],
+    set[IPv6Address],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, set[IPv6Address]],
+    set[IPv6Address],
+    dict[IPv6Address, set[IPv6Address]],
+    dict[IPv6Address, dict[IPv6Address, tuple[int, int]]],
+]:
+    rib = _index_safi_rib_v04(rules)
     return (
-        drained_nodes,
-        nodes,
-        live_hosts,
-        eligible_srcs,
-        veto_srcs,
-        intent_srcs,
-        owned_srcs,
-        ready_srcs,
-        stopped_pods,
-        paused_srcs,
-        grant_votes,
+        rib.drained_nodes,
+        rib.nodes,
+        rib.live_hosts,
+        rib.eligible_srcs,
+        rib.veto_srcs,
+        rib.intent_srcs,
+        rib.owned_srcs,
+        rib.ready_srcs,
+        rib.stopped_pods,
+        rib.paused_srcs,
+        rib.grant_votes,
     )
 
 
@@ -2498,20 +3874,25 @@ def marshal_cluster_status(
     nodes_slots: list[str | None] | None = None,
     fanout_triads: int = DEFAULT_FANOUT_TRIADS,
     local_waking_v6s: set[IPv6Address] | frozenset[IPv6Address] = _EMPTY_V6,
+    *,
+    timers: dict[str, Any] | None = None,
+    eor_synced: bool | None = None,
 ) -> dict[str, Any]:
-    (
-        drained_nodes,
-        nodes,
-        live_hosts,
-        eligible_srcs,
-        veto_srcs,
-        intent_srcs,
-        owned_srcs,
-        ready_srcs,
-        stopped_pods,
-        paused_srcs,
-        _grant_votes,
-    ) = _index_safi_rib(rules)
+    rib = _index_safi_rib_v04(rules)
+    drained_nodes = rib.drained_nodes
+    nodes = rib.nodes
+    live_hosts = rib.live_hosts
+    eligible_srcs = rib.eligible_srcs
+    veto_srcs = rib.veto_srcs
+    intent_srcs = rib.intent_srcs
+    owned_srcs = rib.owned_srcs
+    ready_srcs = rib.ready_srcs
+    stopped_pods = rib.stopped_pods
+    paused_srcs = rib.paused_srcs
+    waking_srcs = rib.waking_srcs
+    grant_votes = rib.grant_votes
+    split_voids = rib.split_voids
+    released_epochs = rib.released_epochs
 
     anchor_set = set(anchors)
     spoke_set = set(spokes)
@@ -2565,6 +3946,10 @@ def marshal_cluster_status(
         | set(owned_srcs)
         | set(ready_srcs)
         | set(paused_srcs)
+        | set(waking_srcs)
+        | set(grant_votes)
+        | set(split_voids)
+        | set(released_epochs)
         | stopped_pods
     )
     pods_out: list[dict[str, Any]] = []
@@ -2572,11 +3957,22 @@ def marshal_cluster_status(
         owners = sorted(owned_srcs.get(dst, set()), key=int)
         ready_on = sorted(ready_srcs.get(dst, set()), key=int)
         paused_on = sorted(paused_srcs.get(dst, set()), key=int)
+        waking_on = sorted(waking_srcs.get(dst, set()), key=int)
         claiming = sorted(intent_srcs.get(dst, set()), key=int)
         vetoed_set = veto_srcs.get(dst, set())
         eligible_set = eligible_srcs.get(dst, set()) - vetoed_set
         vetoed_sorted = sorted(vetoed_set, key=int)
         eligible_sorted = sorted(eligible_set, key=int)
+        gv_dst = grant_votes.get(dst, {})
+        sv_dst = split_voids.get(dst, {})
+        rel_dst = released_epochs.get(dst, {})
+        pod_epoch = 0
+        if owners:
+            pod_epoch = rib.owned_epochs.get(dst, {}).get(owners[0], 0)
+        if pod_epoch == 0 and gv_dst:
+            pod_epoch = max(ep for _, ep in gv_dst.values())
+        if pod_epoch == 0 and rel_dst:
+            pod_epoch = max(rel_dst.values())
 
         if not has_quorum:
             phase = "no-quorum"
@@ -2588,7 +3984,9 @@ def marshal_cluster_status(
                 phase = "draining"
             elif primary in ready_srcs.get(dst, set()):
                 phase = "ready"
-            elif self_v6 in owners and self_v6 not in ready_srcs.get(dst, set()) and dst in local_waking_v6s:
+            elif primary in waking_srcs.get(dst, set()) or (
+                self_v6 in owners and self_v6 not in ready_srcs.get(dst, set()) and dst in local_waking_v6s
+            ):
                 phase = "waking"
             elif primary in paused_srcs.get(dst, set()):
                 phase = "paused"
@@ -2603,15 +4001,26 @@ def marshal_cluster_status(
             "v6": str(dst),
             "owner": str(owners[0]) if owners else "-",
             "phase": phase,
+            "epoch": pod_epoch,
             "owners": [str(h) for h in owners],
             "ready_on": [str(h) for h in ready_on],
             "paused_on": [str(h) for h in paused_on],
+            "waking_on": [str(h) for h in waking_on],
             "claiming": [str(h) for h in claiming],
             "eligible": [str(h) for h in eligible_sorted],
             "vetoed": [str(h) for h in vetoed_sorted],
+            "grants": {
+                str(a): {"slot": sl, "epoch": ep}
+                for a, (sl, ep) in sorted(gv_dst.items(), key=lambda kv: int(kv[0]))
+            },
+            "split_void": max(sv_dst.values(), default=0),
+            "released_by": {
+                str(h): ep
+                for h, ep in sorted(rel_dst.items(), key=lambda kv: int(kv[0]))
+            },
         })
 
-    return {
+    out: dict[str, Any] = {
         "observer": str(self_v6),
         "quorum": has_quorum,
         "spillover_active": spillover_active,
@@ -2620,6 +4029,11 @@ def marshal_cluster_status(
         "hosts": hosts_out,
         "pods": pods_out,
     }
+    if timers is not None:
+        out["timers"] = dict(timers)
+    if eor_synced is not None:
+        out["eor_synced"] = bool(eor_synced)
+    return out
 
 
 _SPILLOVER_DIRECTION_LCOMMS: Final[tuple[tuple[str, str], ...]] = (
@@ -2822,6 +4236,7 @@ def compose_frr_config(base_frr_text: str, cfg: dict[str, Any]) -> str:
             f" neighbor {pg_name} ebgp-multihop {ebgp_multihop}",
             f" neighbor {pg_name} advertisement-interval 0",
             f" neighbor {pg_name} timers {keepalive_sec} {hold_sec}",
+            f" neighbor {pg_name} graceful-restart-disable",
         ])
         for p_v6 in peers_list:
             in_bgp_lines.append(f" neighbor {p_v6} peer-group {pg_name}")
@@ -3412,8 +4827,10 @@ def cmd_bootstrap() -> None:
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
     speaker_v6 = canon_ipv6(str(cfg.get("local_speaker_v6") or "fd00::2"))
     speaker_port = int(cfg.get("local_speaker_port", 1791))
+    persist_dir = get_persist_dir(cfg)
 
     _ensure_state_dirs()
+    _ensure_persist_dir(persist_dir)
 
     node_sock_path = RUN_UNITS_DIR / "mesh-node.socket"
     expected_node_listen = f"ListenStream=[{speaker_v6}]:{speaker_port}"
@@ -3474,6 +4891,7 @@ def cmd_bootstrap() -> None:
             "Requires=mesh-bmp.socket\nAfter=network-online.target\n\n"
             "[Service]\nExecStart=/usr/lib/systemd/pod-runtime mesh-bmp\n"
             "Restart=always\nRestartSec=1s\n"
+            f"ReadWritePaths={persist_dir} {STATE_DIR}\n"
             "StandardOutput=journal\nStandardError=journal\n"
         ),
         RUN_UNITS_DIR / "mesh-node.socket": (
@@ -3544,17 +4962,95 @@ def _send_notify_dgram(msg: str) -> None:
             pass
 
 
-def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
+def _parse_notify_target(action: str, target: str) -> tuple[str, int, int, bool]:
+    if action in ("split-void", "unsplit-void") and ":" in target:
+        parts = target.split(":", 2)
+        stem = _unit_stem(parts[0])
+        if len(parts) == 2:
+            return stem, 0, int(parts[1]), True
+        return stem, int(parts[1]), int(parts[2]), True
+    if action in _EPOCH_BEARING_ACTIONS and ":" in target:
+        parts = target.split(":", 2)
+        stem = _unit_stem(parts[0])
+        if len(parts) == 3:
+            return stem, int(parts[1]), int(parts[2]), True
+        return stem, 0, int(parts[1]), True
+    return _unit_stem(target), 0, 0, False
+
+
+def _read_triple_file(path: Path) -> tuple[str, int, int] | None:
+    if not path.is_file():
+        return None
+    try:
+        parts = path.read_text(encoding="utf-8").strip().split()
+        if not parts:
+            return None
+        v6 = canon_ipv6(parts[0])
+        slot = int(parts[1]) if len(parts) >= 2 else 0
+        epoch = int(parts[2]) if len(parts) >= 3 else 0
+        return v6, slot, epoch
+    except (OSError, AddressValueError, ValueError):
+        return None
+
+
+def _bundle_members_stopped(members: list[PodSpec], exclude_unit: str = "") -> bool:
+    for m in members:
+        if (
+            (STATE_DIR / "paused" / m.name).exists()
+            or (STATE_DIR / "waking" / m.name).exists()
+            or (STATE_DIR / "ready" / m.name).exists()
+        ):
+            return False
+    names = [m.name for m in members if m.name != exclude_unit]
+    if not names:
+        return True
+    try:
+        proc = subprocess.run(
+            ["/bin/systemctl", "is-active", *(_unit_service(n) for n in names)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    stdout = getattr(proc, "stdout", None)
+    if not isinstance(stdout, str):
+        return True
+    for line in stdout.splitlines():
+        st = line.strip()
+        if st in ("active", "activating", "deactivating", "reloading"):
+            return False
+    return True
+
+
+def _resolve_bundle_root_name(unit_prefix: str, members: list[PodSpec] | None = None) -> str:
+    mem = _resolve_bundle_members(unit_prefix) if members is None else members
+    return mem[0].name if mem else _unit_stem(unit_prefix)
+
+
+def _resolve_notify_persist_dir(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit
+    env_raw = os.environ.get("POD_MESH_PERSIST_DIR", "").strip()
+    if env_raw:
+        return Path(env_raw)
+    try:
+        return get_persist_dir(load_mesh_config())
+    except (SystemExit, OSError):
+        return PERSIST_DIR
+
+
+def cmd_notify(
+    action: str,
+    target: str,
+    explicit_v6: str = "",
+    *,
+    auto_release: bool = True,
+    persist_dir: Path | None = None,
+) -> None:
     _ensure_state_dirs()
-    grant_slot = 0
-    grant_epoch = 0
-    if action == "grant" and ":" in target:
-        raw_unit, slot_s, epoch_s = target.split(":", 2)
-        unit_prefix = _unit_stem(raw_unit)
-        grant_slot = int(slot_s)
-        grant_epoch = int(epoch_s)
-    else:
-        unit_prefix = _unit_stem(target)
+    unit_prefix, grant_slot, grant_epoch, has_epoch = _parse_notify_target(action, target)
     v6 = _resolve_unit_v6(unit_prefix, explicit_v6)
     dgram_msg: str | None = None
 
@@ -3566,63 +5062,160 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
             (STATE_DIR / "stopped" / unit_prefix).unlink(missing_ok=True)
         case "veto":
             if v6:
-                atomic_write_text(STATE_DIR / "vetoed" / unit_prefix, v6, mode=0o600)
+                content = f"{v6} {grant_slot} {grant_epoch}" if has_epoch and grant_epoch > 0 else v6
+                atomic_write_text(STATE_DIR / "vetoed" / unit_prefix, content, mode=0o600)
+                if has_epoch and grant_epoch > 0:
+                    dgram_msg = f"veto {unit_prefix} {v6} {grant_slot} {grant_epoch}"
         case "unveto":
+            old_t = _read_triple_file(STATE_DIR / "vetoed" / unit_prefix)
+            old_v6, old_ev_ep = _read_v6_and_epoch(STATE_DIR / "vetoed" / unit_prefix)
+            old_sl = old_t[1] if (old_t is not None and old_t[2] > 0) else 0
             (STATE_DIR / "vetoed" / unit_prefix).unlink(missing_ok=True)
             (STATE_DIR / "auto-unevict" / unit_prefix).unlink(missing_ok=True)
+            eff_v6 = v6 or old_v6
+            eff_sl = grant_slot if has_epoch else old_sl
+            eff_ep = grant_epoch if has_epoch else old_ev_ep
+            if eff_v6 and eff_ep > 0:
+                dgram_msg = f"unveto {unit_prefix} {eff_v6} {eff_sl} {eff_ep}"
         case "ready":
+            root_name = _resolve_bundle_root_name(unit_prefix)
+            if has_epoch and grant_epoch > 0:
+                save_local_owned_epoch(root_name, grant_epoch, grant_slot)
+                eff_sl, eff_ep = grant_slot, grant_epoch
+            else:
+                eff_ep, eff_sl = load_local_owned_epoch_and_slot(root_name)
             if v6:
                 atomic_write_text(STATE_DIR / "ready" / unit_prefix, v6, mode=0o600)
+                if eff_ep > 0:
+                    dgram_msg = f"ready {unit_prefix} {v6} {eff_sl} {eff_ep}"
             (STATE_DIR / "waking" / unit_prefix).unlink(missing_ok=True)
             meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
             if meta is not None:
                 _sync_pod_wake_routes(meta, install=False)
         case "unready":
             (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
+            root_name = _resolve_bundle_root_name(unit_prefix)
+            eff_ep, eff_sl = (
+                (grant_epoch, grant_slot)
+                if has_epoch and grant_epoch > 0
+                else load_local_owned_epoch_and_slot(root_name)
+            )
+            if v6 and eff_ep > 0:
+                dgram_msg = f"unready {unit_prefix} {v6} {eff_sl} {eff_ep}"
+        case "announce":
+            root_name = _resolve_bundle_root_name(unit_prefix)
+            if has_epoch and grant_epoch > 0:
+                save_local_owned_epoch(root_name, grant_epoch, grant_slot)
+                eff_sl, eff_ep = grant_slot, grant_epoch
+            else:
+                eff_ep, eff_sl = load_local_owned_epoch_and_slot(root_name)
+            if v6 and eff_ep > 0:
+                dgram_msg = f"announce {unit_prefix} {v6} {eff_sl} {eff_ep}"
         case "claim":
             if v6:
-                atomic_write_text(STATE_DIR / "claiming" / unit_prefix, v6, mode=0o600)
+                content = f"{v6} {grant_slot} {grant_epoch}" if has_epoch and grant_epoch > 0 else v6
+                atomic_write_text(STATE_DIR / "claiming" / unit_prefix, content, mode=0o600)
+                if has_epoch and grant_epoch > 0:
+                    dgram_msg = f"claim {unit_prefix} {v6} {grant_slot} {grant_epoch}"
         case "unclaim":
+            old_t = _read_triple_file(STATE_DIR / "claiming" / unit_prefix)
             (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
+            eff_v6 = v6 or (old_t[0] if old_t is not None else "")
+            if has_epoch and grant_epoch > 0:
+                eff_sl, eff_ep = grant_slot, grant_epoch
+            elif old_t is not None and old_t[2] > 0:
+                eff_sl, eff_ep = old_t[1], old_t[2]
+            else:
+                eff_sl, eff_ep = 0, 0
+            if eff_v6 and eff_ep > 0:
+                dgram_msg = f"unclaim {unit_prefix} {eff_v6} {eff_sl} {eff_ep}"
         case "grant":
             if v6:
+                # v0.4 durable invariant: fsync anchor vote to PERSIST_DIR BEFORE advertising on BGP!
+                eff_pdir = _resolve_notify_persist_dir(persist_dir)
+                persist_anchor_grant(unit_prefix, grant_slot, grant_epoch, persist_dir=eff_pdir)
                 grant_file = STATE_DIR / "grants" / unit_prefix
-                prev_grant: tuple[int, int] | None = None
-                if grant_file.is_file():
-                    try:
-                        gparts = grant_file.read_text(encoding="utf-8").strip().split()
-                        if len(gparts) >= 3:
-                            prev_grant = (int(gparts[1]), int(gparts[2]))
-                    except (OSError, ValueError):
-                        prev_grant = None
+                prev_t = _read_triple_file(grant_file)
+                prev_grant = (prev_t[1], prev_t[2]) if (prev_t is not None and prev_t[2] > 0) else None
                 atomic_write_text(grant_file, f"{v6} {grant_slot} {grant_epoch}", mode=0o600)
                 if prev_grant is not None and prev_grant != (grant_slot, grant_epoch):
-                    dgram_msg = f"grant {unit_prefix} {v6} {grant_slot} {grant_epoch} {prev_grant[0]} {prev_grant[1]}"
+                    dgram_msg = (
+                        f"grant {unit_prefix} {v6} {grant_slot} {grant_epoch} "
+                        f"{prev_grant[0]} {prev_grant[1]}"
+                    )
                 else:
                     dgram_msg = f"grant {unit_prefix} {v6} {grant_slot} {grant_epoch}"
         case "ungrant":
             grant_file = STATE_DIR / "grants" / unit_prefix
-            old_v6 = v6
-            old_slot = grant_slot
-            old_epoch = grant_epoch
-            has_old = False
-            if grant_file.is_file():
-                try:
-                    gparts = grant_file.read_text(encoding="utf-8").strip().split()
-                    if len(gparts) >= 3:
-                        old_v6 = canon_ipv6(gparts[0])
-                        old_slot = int(gparts[1])
-                        old_epoch = int(gparts[2])
-                        has_old = True
-                except (OSError, AddressValueError, ValueError):
-                    has_old = False
-                grant_file.unlink(missing_ok=True)
-            if has_old and old_v6:
-                dgram_msg = f"ungrant {unit_prefix} {old_v6} {old_slot} {old_epoch}"
+            old_t = _read_triple_file(grant_file)
+            grant_file.unlink(missing_ok=True)
+            if old_t is not None and old_t[0]:
+                dgram_msg = f"ungrant {unit_prefix} {old_t[0]} {old_t[1]} {old_t[2]}"
+            else:
+                return
+        case "split-void":
+            if v6 and grant_epoch > 0:
+                # v0.4 durable invariant: fsync SPLIT_VOID BEFORE advertising on BGP!
+                eff_pdir = _resolve_notify_persist_dir(persist_dir)
+                persist_anchor_split_void(unit_prefix, grant_epoch, persist_dir=eff_pdir)
+                sv_file = STATE_DIR / "split-voids" / unit_prefix
+                prev_t = _read_triple_file(sv_file)
+                prev_ep = prev_t[2] if prev_t is not None else 0
+                atomic_write_text(sv_file, f"{v6} 0 {grant_epoch}", mode=0o600)
+                if prev_ep > 0 and prev_ep != grant_epoch:
+                    dgram_msg = f"split-void {unit_prefix} {v6} {grant_epoch} {prev_ep}"
+                else:
+                    dgram_msg = f"split-void {unit_prefix} {v6} {grant_epoch}"
+        case "unsplit-void":
+            sv_file = STATE_DIR / "split-voids" / unit_prefix
+            old_t = _read_triple_file(sv_file)
+            sv_file.unlink(missing_ok=True)
+            if old_t is not None and old_t[0] and old_t[2] > 0:
+                dgram_msg = f"unsplit-void {unit_prefix} {old_t[0]} {old_t[2]}"
+            else:
+                return
+        case "release":
+            root_name = _resolve_bundle_root_name(unit_prefix)
+            if has_epoch and grant_epoch > 0:
+                eff_sl, eff_ep = grant_slot, grant_epoch
+            else:
+                eff_ep, eff_sl = load_local_owned_epoch_and_slot(root_name)
+            if not v6 or eff_ep <= 0:
+                return
+            save_local_released_epoch(root_name, eff_ep)
+            rel_file = STATE_DIR / "released" / root_name
+            prev_t = _read_triple_file(rel_file)
+            prev_rel = (prev_t[1], prev_t[2]) if (prev_t is not None and prev_t[2] > 0) else None
+            atomic_write_text(rel_file, f"{v6} {eff_sl} {eff_ep}", mode=0o600)
+            clear_local_owned_epoch(root_name)
+            if prev_rel is not None and prev_rel != (eff_sl, eff_ep):
+                dgram_msg = f"release {root_name} {v6} {eff_sl} {eff_ep} {prev_rel[0]} {prev_rel[1]}"
+            else:
+                dgram_msg = f"release {root_name} {v6} {eff_sl} {eff_ep}"
+        case "unrelease":
+            root_name = _resolve_bundle_root_name(unit_prefix)
+            rel_file = STATE_DIR / "released" / root_name
+            old_t = _read_triple_file(rel_file)
+            rel_file.unlink(missing_ok=True)
+            eff_v6 = v6 or (old_t[0] if old_t is not None else "")
+            if has_epoch and grant_epoch > 0:
+                eff_sl, eff_ep = grant_slot, grant_epoch
+            elif old_t is not None and old_t[2] > 0:
+                eff_sl, eff_ep = old_t[1], old_t[2]
+            else:
+                return
+            if eff_v6 and eff_ep > 0:
+                dgram_msg = f"unrelease {root_name} {eff_v6} {eff_sl} {eff_ep}"
             else:
                 return
         case "pause":
             members = _resolve_bundle_members(unit_prefix)
+            root_name = _resolve_bundle_root_name(unit_prefix, members)
+            if has_epoch and grant_epoch > 0:
+                save_local_owned_epoch(root_name, grant_epoch, grant_slot)
+                eff_sl, eff_ep = grant_slot, grant_epoch
+            else:
+                eff_ep, eff_sl = load_local_owned_epoch_and_slot(root_name)
             if not members:
                 if v6:
                     (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
@@ -3638,7 +5231,12 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
                         timeout=5,
                     )
                     sync_wake_firewall()
-                    _send_notify_dgram(f"pause {unit_prefix} {v6}")
+                    msg = (
+                        f"pause {unit_prefix} {v6} {eff_sl} {eff_ep}"
+                        if eff_ep > 0
+                        else f"pause {unit_prefix} {v6}"
+                    )
+                    _send_notify_dgram(msg)
                 return
             for m in members:
                 (STATE_DIR / "ready" / m.name).unlink(missing_ok=True)
@@ -3653,7 +5251,12 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
             )
             sync_wake_firewall()
             for m in members:
-                _send_notify_dgram(f"pause {m.name} {m.v6}")
+                msg = (
+                    f"pause {m.name} {m.v6} {eff_sl} {eff_ep}"
+                    if eff_ep > 0
+                    else f"pause {m.name} {m.v6}"
+                )
+                _send_notify_dgram(msg)
             return
         case "wake":
             if (STATE_DIR / "drained").exists():
@@ -3661,6 +5264,12 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
             if not _targets_active_without_stop_job("mesh-quorum.target"):
                 return
             members = _resolve_bundle_members(unit_prefix)
+            root_name = _resolve_bundle_root_name(unit_prefix, members)
+            eff_ep, eff_sl = (
+                (grant_epoch, grant_slot)
+                if has_epoch and grant_epoch > 0
+                else load_local_owned_epoch_and_slot(root_name)
+            )
             if not members:
                 if (STATE_DIR / "vetoed" / unit_prefix).exists() or (STATE_DIR / "stopped" / unit_prefix).exists():
                     return
@@ -3674,7 +5283,15 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
                     check=False,
                     timeout=5,
                 )
-                _send_notify_dgram(f"announce {unit_prefix} {v6}".strip() if v6 else f"announce {unit_prefix}")
+                if v6:
+                    msg = (
+                        f"wake {unit_prefix} {v6} {eff_sl} {eff_ep}"
+                        if eff_ep > 0
+                        else f"wake {unit_prefix} {v6}"
+                    )
+                else:
+                    msg = f"wake {unit_prefix}"
+                _send_notify_dgram(msg)
                 return
             woken: list[PodSpec] = []
             for m in members:
@@ -3705,7 +5322,12 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
                 timeout=5,
             )
             for m in woken:
-                _send_notify_dgram(f"announce {m.name} {m.v6}")
+                msg = (
+                    f"wake {m.name} {m.v6} {eff_sl} {eff_ep}"
+                    if eff_ep > 0
+                    else f"wake {m.name} {m.v6}"
+                )
+                _send_notify_dgram(msg)
             return
         case "withdraw":
             meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
@@ -3721,6 +5343,13 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
             ):
                 cmd_notify("pause", unit_prefix, v6)
                 return
+            members = _resolve_bundle_members(unit_prefix)
+            root_name = _resolve_bundle_root_name(unit_prefix, members)
+            eff_ep, eff_sl = (
+                (grant_epoch, grant_slot)
+                if has_epoch and grant_epoch > 0
+                else load_local_owned_epoch_and_slot(root_name)
+            )
             (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
             (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
             (STATE_DIR / "paused" / unit_prefix).unlink(missing_ok=True)
@@ -3728,6 +5357,23 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
             if meta is not None:
                 _sync_pod_wake_routes(meta, install=False)
             sync_wake_firewall()
+            if v6 and eff_ep > 0:
+                _send_notify_dgram(f"withdraw {unit_prefix} {v6} {eff_sl} {eff_ep}")
+            else:
+                _send_notify_dgram(
+                    f"withdraw {unit_prefix} {v6}".strip() if v6 else f"withdraw {unit_prefix}"
+                )
+            # v0.4 Bug #7 fix: emit RELEASED(root, e) for BindsTo bundles only once ALL members stop
+            if (
+                auto_release
+                and eff_ep > 0
+                and load_local_released_epoch(root_name) < eff_ep
+                and _bundle_members_stopped(members, exclude_unit=unit_prefix)
+            ):
+                root_v6 = str(members[0].v6) if members else v6
+                if root_v6:
+                    cmd_notify("release", f"{root_name}:{eff_sl}:{eff_ep}", root_v6)
+            return
         case "drain-node":
             atomic_write_text(STATE_DIR / "drained", "1", mode=0o600)
         case "undrain-node":
@@ -3766,14 +5412,27 @@ def cmd_pre_withdraw(target: str) -> None:
 def cmd_evict(target: str, sticky: bool = False) -> None:
     unit_prefix = _unit_stem(target)
     v6 = _resolve_unit_v6(unit_prefix)
+    own_ep, own_sl = load_local_owned_epoch_and_slot(unit_prefix)
+    if own_ep == 0 and (STATE_DIR / "owned-epoch").is_dir():
+        try:
+            has_any_owned = any((STATE_DIR / "owned-epoch").iterdir())
+        except OSError:
+            has_any_owned = False
+        if has_any_owned:
+            members = _resolve_bundle_members(unit_prefix)
+            root_name = _resolve_bundle_root_name(unit_prefix, members)
+            own_ep, own_sl = load_local_owned_epoch_and_slot(root_name)
+    evict_ep = max(1, own_ep) if own_ep > 0 else 0
     unit_timeout = _read_unit_timeout_stop_sec(unit_prefix)
     stop_timeout = min(300, max(45, (unit_timeout or 30) + 30))
     auto_unevict_path = STATE_DIR / "auto-unevict" / unit_prefix
     if sticky:
         auto_unevict_path.unlink(missing_ok=True)
     elif v6:
-        atomic_write_text(auto_unevict_path, v6, mode=0o600)
-    cmd_notify("veto", unit_prefix, v6)
+        content = f"{v6} {evict_ep}" if evict_ep > 0 else v6
+        atomic_write_text(auto_unevict_path, content, mode=0o600)
+    veto_target = f"{unit_prefix}:{own_sl}:{evict_ep}" if evict_ep > 0 else unit_prefix
+    cmd_notify("veto", veto_target, v6)
     cmd_notify("unready", unit_prefix, v6)
     cmd_notify("unclaim", unit_prefix, v6)
     cmd_notify("ineligible", unit_prefix, v6)
@@ -4284,14 +5943,15 @@ def cmd_health(target: str) -> None:
         cmd_notify("unready", unit_prefix)
 
 
-def _build_initial_speak_updates(
+def _build_initial_speak_snapshot(
     src_v6: IPv6Address,
     mem_16m: int,
     cpu_pct: int,
     local_asn: int,
     is_ibgp: bool,
-) -> bytes:
+) -> tuple[bytes, dict[tuple[IPv6Address, PodWireState], tuple[int, int]]]:
     buf = bytearray()
+    seeded_wire: dict[tuple[IPv6Address, PodWireState], tuple[int, int]] = {}
 
     def _append(
         svc: ServiceKind,
@@ -4305,6 +5965,8 @@ def _build_initial_speak_updates(
                 False, svc, dst, src_v6, st, m, c, local_asn=local_asn, is_ibgp=is_ibgp
             )
         )
+        if svc == ServiceKind.POD_RECORD:
+            seeded_wire[(dst, st)] = (int(m), int(c))
 
     if (STATE_DIR / "drained").exists():
         _append(ServiceKind.HOST_CAPACITY, src_v6, PodWireState.STOPPED)
@@ -4313,14 +5975,40 @@ def _build_initial_speak_updates(
 
     local_pods = discover_all_mesh_pods()
     pods_by_name = {p.name: p for p in local_pods}
+    root_by_name: dict[str, str] = {}
+    for b in build_pod_bundles(local_pods):
+        root_name = b.members[0].name
+        for m in b.members:
+            root_by_name[m.name] = root_name
+
+    def _owned_sl_ep(unit_name: str) -> tuple[int, int]:
+        root_n = root_by_name.get(unit_name, unit_name)
+        ep, sl = load_local_owned_epoch_and_slot(root_n)
+        if ep == 0 and root_n != unit_name:
+            ep, sl = load_local_owned_epoch_and_slot(unit_name)
+        return sl, ep
+
+    def _veto_sl_ep(unit_name: str) -> tuple[int, int]:
+        vt = _read_triple_file(STATE_DIR / "vetoed" / unit_name)
+        if vt is not None and vt[2] > 0:
+            return vt[1], vt[2]
+        _, ev_ep = _read_v6_and_epoch(STATE_DIR / "vetoed" / unit_name)
+        if ev_ep > 0:
+            return 0, ev_ep
+        at = _read_triple_file(STATE_DIR / "auto-unevict" / unit_name)
+        if at is not None and at[2] > 0:
+            return at[1], at[2]
+        _, ev_ep = _read_v6_and_epoch(STATE_DIR / "auto-unevict" / unit_name)
+        return 0, ev_ep
+
     advertised_veto_names: set[str] = set()
     for p in local_pods:
         if p.masked or p.failed:
-            state_code = PodWireState.VETOED
             advertised_veto_names.add(p.name)
+            v_sl, v_ep = _veto_sl_ep(p.name)
+            _append(ServiceKind.POD_RECORD, p.v6, PodWireState.VETOED, v_sl, v_ep)
         else:
-            state_code = PodWireState.ELIGIBLE
-        _append(ServiceKind.POD_RECORD, p.v6, state_code)
+            _append(ServiceKind.POD_RECORD, p.v6, PodWireState.ELIGIBLE)
 
     active_proc = subprocess.run(
         ["/bin/systemctl", "list-units", "pod-mesh-*.service", "--state=active", "--no-legend", "--plain"],
@@ -4331,7 +6019,8 @@ def _build_initial_speak_updates(
     )
     active_running_names: set[str] = set()
     if active_proc.returncode == 0:
-        for line in active_proc.stdout.splitlines():
+        stdout = getattr(active_proc, "stdout", None) or ""
+        for line in stdout.splitlines():
             parts = line.split()
             if not parts:
                 continue
@@ -4339,12 +6028,13 @@ def _build_initial_speak_updates(
             active_running_names.add(p_pref)
             meta = pods_by_name.get(p_pref) or parse_unit_file_metadata(p_pref, check_failed=False)
             if meta is not None:
-                _append(ServiceKind.POD_RECORD, meta.v6, PodWireState.OWNED_RUNNING)
+                o_sl, o_ep = _owned_sl_ep(p_pref)
+                _append(ServiceKind.POD_RECORD, meta.v6, PodWireState.OWNED_RUNNING, o_sl, o_ep)
                 if (STATE_DIR / "ready" / p_pref).exists():
-                    _append(ServiceKind.POD_RECORD, meta.v6, PodWireState.READY)
+                    _append(ServiceKind.POD_RECORD, meta.v6, PodWireState.READY, o_sl, o_ep)
 
     for sub, st_code in (
-        ("waking", PodWireState.OWNED_RUNNING),
+        ("waking", PodWireState.WAKING),
         ("paused", PodWireState.OWNED_PAUSED),
         ("claiming", PodWireState.CLAIM_INTENT),
         ("stopped", PodWireState.STOPPED),
@@ -4355,26 +6045,49 @@ def _build_initial_speak_updates(
                 continue
             if sub in ("waking", "paused") and fpath.name in active_running_names:
                 continue
-            try:
-                raw_v6 = fpath.read_text(encoding="utf-8").strip()
+            if sub == "claiming":
+                tr = _read_triple_file(fpath)
+                if tr is None:
+                    continue
+                _append(ServiceKind.POD_RECORD, parse_v6(tr[0]), st_code, tr[1], tr[2])
+            elif sub == "vetoed":
+                raw_v6, _ = _read_v6_and_epoch(fpath)
                 if not raw_v6:
                     continue
-                pv6 = parse_v6(raw_v6)
-            except (OSError, AddressValueError, ValueError):
-                continue
-            _append(ServiceKind.POD_RECORD, pv6, st_code)
+                v_sl, v_ep = _veto_sl_ep(fpath.name)
+                _append(ServiceKind.POD_RECORD, parse_v6(raw_v6), st_code, v_sl, v_ep)
+            elif sub in ("waking", "paused"):
+                raw_v6, _ = _read_v6_and_epoch(fpath)
+                if not raw_v6:
+                    continue
+                o_sl, o_ep = _owned_sl_ep(fpath.name)
+                _append(ServiceKind.POD_RECORD, parse_v6(raw_v6), st_code, o_sl, o_ep)
+            else:
+                try:
+                    raw_v6 = fpath.read_text(encoding="utf-8").strip()
+                    if not raw_v6:
+                        continue
+                    pv6 = parse_v6(raw_v6)
+                except (OSError, AddressValueError, ValueError):
+                    continue
+                _append(ServiceKind.POD_RECORD, pv6, st_code)
 
-    for gpath in sorted((STATE_DIR / "grants").glob("*")):
-        try:
-            gparts = gpath.read_text(encoding="utf-8").strip().split()
-            if len(gparts) < 3:
+    for sub, st_code in (
+        ("grants", PodWireState.CLAIM_GRANT),
+        ("released", PodWireState.RELEASED),
+        ("split-voids", PodWireState.SPLIT_VOID),
+    ):
+        for fpath in sorted((STATE_DIR / sub).glob("*")):
+            tr = _read_triple_file(fpath)
+            if tr is None or tr[2] <= 0:
                 continue
-            gv6 = parse_v6(gparts[0])
-            gslot = int(gparts[1])
-            gepoch = int(gparts[2])
-        except (OSError, AddressValueError, ValueError):
-            continue
-        _append(ServiceKind.POD_RECORD, gv6, PodWireState.CLAIM_GRANT, gslot, gepoch)
+            _append(
+                ServiceKind.POD_RECORD,
+                parse_v6(tr[0]),
+                st_code,
+                0 if st_code == PodWireState.SPLIT_VOID else tr[1],
+                tr[2],
+            )
 
     wake_vips_seen: list[str] = []
     wake_vip_set: set[str] = set()
@@ -4396,7 +6109,18 @@ def _build_initial_speak_updates(
 
     buf.extend(build_safi133_eor())
     buf.extend(build_unicast_eor())
-    return bytes(buf)
+    return bytes(buf), seeded_wire
+
+
+def _build_initial_speak_updates(
+    src_v6: IPv6Address,
+    mem_16m: int,
+    cpu_pct: int,
+    local_asn: int,
+    is_ibgp: bool,
+) -> bytes:
+    buf, _ = _build_initial_speak_snapshot(src_v6, mem_16m, cpu_pct, local_asn, is_ibgp)
+    return buf
 
 
 def cmd_speak() -> None:
@@ -4420,7 +6144,7 @@ def cmd_speak() -> None:
         is_ibgp = local_asn == peer_asn
     speaker_rid = "127.0.0.3" if peer_rid == "127.0.0.2" else "127.0.0.2"
 
-    initial_updates = _build_initial_speak_updates(
+    initial_updates, last_pod_wire = _build_initial_speak_snapshot(
         src_v6, mem_16m, cpu_pct, local_asn, is_ibgp
     )
 
@@ -4437,6 +6161,15 @@ def cmd_speak() -> None:
         return
     if not write_all(1, initial_updates):
         return
+
+    def _withdraw_tracked(dst_v6: IPv6Address, st: PodWireState, cur: tuple[int, int] | None = None) -> bytes:
+        prev = last_pod_wire.pop((dst_v6, st), None)
+        if prev is not None and prev != cur:
+            return build_safi133_update(
+                True, ServiceKind.POD_RECORD, dst_v6, src_v6,
+                st, prev[0], prev[1], local_asn=local_asn, is_ibgp=is_ibgp,
+            )
+        return b""
 
     NOTIFY_SOCK.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as dgram:
@@ -4480,6 +6213,8 @@ def cmd_speak() -> None:
                                         prev_g = (int(rest[0]), int(rest[1])) if len(rest) >= 2 else None
                                     except (AddressValueError, ValueError):
                                         continue
+                                    tracked = last_pod_wire.get((gv6, PodWireState.CLAIM_GRANT))
+                                    eff_prev = prev_g or tracked
                                     pkt = build_notify_packet(
                                         "grant",
                                         gv6,
@@ -4490,8 +6225,9 @@ def cmd_speak() -> None:
                                         is_ibgp=is_ibgp,
                                         grant_slot=gslot,
                                         grant_epoch=gepoch,
-                                        prev_grant=prev_g,
+                                        prev_grant=eff_prev,
                                     )
+                                    last_pod_wire[(gv6, PodWireState.CLAIM_GRANT)] = (gslot, gepoch)
                                     if pkt is not None and not write_all(1, pkt):
                                         return
                                 case ["ungrant", p_pref, v6_s, slot_s, epoch_s, *_]:
@@ -4511,18 +6247,78 @@ def cmd_speak() -> None:
                                         is_ibgp=is_ibgp,
                                         grant_slot=gslot,
                                         grant_epoch=gepoch,
+                                    ) or b""
+                                    pkt += _withdraw_tracked(gv6, PodWireState.CLAIM_GRANT, (gslot, gepoch))
+                                    if pkt and not write_all(1, pkt):
+                                        return
+                                case ["split-void", p_pref, v6_s, epoch_s, *rest]:
+                                    try:
+                                        sv6 = parse_v6(v6_s)
+                                        sv_ep = int(epoch_s)
+                                        prev_ep = int(rest[0]) if rest else 0
+                                    except (AddressValueError, ValueError):
+                                        continue
+                                    tracked = last_pod_wire.get((sv6, PodWireState.SPLIT_VOID))
+                                    eff_prev = (0, prev_ep) if prev_ep > 0 else tracked
+                                    pkt = build_notify_packet(
+                                        "split-void",
+                                        sv6,
+                                        src_v6,
+                                        mem_16m,
+                                        cpu_pct,
+                                        local_asn=local_asn,
+                                        is_ibgp=is_ibgp,
+                                        slot=0,
+                                        epoch=sv_ep,
+                                        prev_grant=eff_prev,
                                     )
+                                    last_pod_wire[(sv6, PodWireState.SPLIT_VOID)] = (0, sv_ep)
                                     if pkt is not None and not write_all(1, pkt):
+                                        return
+                                case ["unsplit-void", p_pref, v6_s, epoch_s, *_]:
+                                    try:
+                                        sv6 = parse_v6(v6_s)
+                                        sv_ep = int(epoch_s)
+                                    except (AddressValueError, ValueError):
+                                        continue
+                                    pkt = build_notify_packet(
+                                        "unsplit-void",
+                                        sv6,
+                                        src_v6,
+                                        mem_16m,
+                                        cpu_pct,
+                                        local_asn=local_asn,
+                                        is_ibgp=is_ibgp,
+                                        slot=0,
+                                        epoch=sv_ep,
+                                    ) or b""
+                                    pkt += _withdraw_tracked(sv6, PodWireState.SPLIT_VOID, (0, sv_ep))
+                                    if pkt and not write_all(1, pkt):
                                         return
                                 case [act, p_pref, *rest]:
                                     if act == "undrain-node":
                                         mem_16m, cpu_pct = host_allocatable_resources(load_mesh_config())
                                     target_v6: IPv6Address | None = None
+                                    msg_slot = 0
+                                    msg_epoch = 0
+                                    prev_g: tuple[int, int] | None = None
                                     if rest:
                                         try:
                                             target_v6 = parse_v6(rest[0])
                                         except (AddressValueError, ValueError):
                                             target_v6 = None
+                                        if len(rest) >= 3:
+                                            try:
+                                                msg_slot = int(rest[1])
+                                                msg_epoch = int(rest[2])
+                                            except ValueError:
+                                                msg_slot = 0
+                                                msg_epoch = 0
+                                        if len(rest) >= 5:
+                                            try:
+                                                prev_g = (int(rest[3]), int(rest[4]))
+                                            except ValueError:
+                                                prev_g = None
                                     if target_v6 is None and act not in ("drain-node", "undrain-node"):
                                         resolved = _resolve_unit_v6(p_pref)
                                         if resolved:
@@ -4530,6 +6326,60 @@ def cmd_speak() -> None:
                                                 target_v6 = parse_v6(resolved)
                                             except (AddressValueError, ValueError):
                                                 target_v6 = None
+                                    extra_w = b""
+                                    cur_pair = (msg_slot, msg_epoch)
+                                    if target_v6 is not None:
+                                        if act == "announce":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.OWNED_PAUSED, cur_pair)
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.WAKING, cur_pair)
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.OWNED_RUNNING, cur_pair)
+                                            last_pod_wire[(target_v6, PodWireState.OWNED_RUNNING)] = cur_pair
+                                        elif act == "wake":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.OWNED_PAUSED, cur_pair)
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.OWNED_RUNNING, cur_pair)
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.WAKING, cur_pair)
+                                            last_pod_wire[(target_v6, PodWireState.WAKING)] = cur_pair
+                                        elif act == "pause":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.OWNED_RUNNING, cur_pair)
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.WAKING, cur_pair)
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.READY, cur_pair)
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.OWNED_PAUSED, cur_pair)
+                                            last_pod_wire[(target_v6, PodWireState.OWNED_PAUSED)] = cur_pair
+                                        elif act == "ready":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.READY, cur_pair)
+                                            last_pod_wire[(target_v6, PodWireState.READY)] = cur_pair
+                                        elif act == "unready":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.READY, cur_pair)
+                                        elif act == "claim":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.CLAIM_INTENT, cur_pair)
+                                            last_pod_wire[(target_v6, PodWireState.CLAIM_INTENT)] = cur_pair
+                                        elif act == "unclaim":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.CLAIM_INTENT, cur_pair)
+                                        elif act == "veto":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.VETOED, cur_pair)
+                                            last_pod_wire[(target_v6, PodWireState.VETOED)] = cur_pair
+                                        elif act == "unveto":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.VETOED, cur_pair)
+                                        elif act == "withdraw":
+                                            for wst in (
+                                                PodWireState.OWNED_RUNNING,
+                                                PodWireState.OWNED_PAUSED,
+                                                PodWireState.WAKING,
+                                                PodWireState.READY,
+                                            ):
+                                                extra_w += _withdraw_tracked(target_v6, wst, cur_pair)
+                                        elif act == "release":
+                                            for wst in (
+                                                PodWireState.OWNED_RUNNING,
+                                                PodWireState.OWNED_PAUSED,
+                                                PodWireState.WAKING,
+                                                PodWireState.READY,
+                                            ):
+                                                extra_w += _withdraw_tracked(target_v6, wst, cur_pair)
+                                            prev_g = prev_g or last_pod_wire.get((target_v6, PodWireState.RELEASED))
+                                            last_pod_wire[(target_v6, PodWireState.RELEASED)] = cur_pair
+                                        elif act == "unrelease":
+                                            extra_w += _withdraw_tracked(target_v6, PodWireState.RELEASED, cur_pair)
                                     pkt = build_notify_packet(
                                         act,
                                         target_v6,
@@ -4538,6 +6388,9 @@ def cmd_speak() -> None:
                                         cpu_pct,
                                         local_asn=local_asn,
                                         is_ibgp=is_ibgp,
+                                        slot=msg_slot,
+                                        epoch=msg_epoch,
+                                        prev_grant=prev_g,
                                     )
                                     wake_pkt = b""
                                     if act == "pause":
@@ -4547,14 +6400,14 @@ def cmd_speak() -> None:
                                             local_asn=local_asn,
                                             is_ibgp=is_ibgp,
                                         )
-                                    elif act in ("ready", "withdraw", "stop-cluster", "veto", "ineligible"):
+                                    elif act in ("ready", "withdraw", "release", "stop-cluster", "veto", "ineligible"):
                                         wake_pkt = build_wake_vips_updates(
                                             True,
                                             _collect_unit_wake_vips(p_pref),
                                             local_asn=local_asn,
                                             is_ibgp=is_ibgp,
                                         )
-                                    out_pkt = (pkt or b"") + wake_pkt
+                                    out_pkt = (pkt or b"") + extra_w + wake_pkt
                                     if out_pkt and not write_all(1, out_pkt):
                                         return
                                 case _:
@@ -4636,6 +6489,16 @@ def _bgp_update_is_eor(pdu: memoryview) -> bool:
     return saw_mp_unreach_eor and pos == attrs_start + total_attr_len
 
 
+def _bmp_peer_v6(payload: memoryview) -> IPv6Address | None:
+    """Extract peer IPv6 from 42-byte RFC 7854 BMP per-peer header (flags bit 0x80 = IPv6)."""
+    if len(payload) < 42 or not (payload[1] & 0x80):
+        return None
+    try:
+        return IPv6Address(bytes(payload[10:26]))
+    except (AddressValueError, ValueError):
+        return None
+
+
 def _bmp_frame_events(bmp_type_raw: int, payload: memoryview) -> tuple[bool, bool, bool]:
     try:
         bmp_type = BmpMessageType(bmp_type_raw)
@@ -4666,22 +6529,34 @@ def _bmp_frame_events(bmp_type_raw: int, payload: memoryview) -> tuple[bool, boo
             return False, False, False
 
 
-def consume_bmp_events(buf: bytearray) -> tuple[bool, bool, bool]:
+def consume_bmp_events_with_peers(
+    buf: bytearray,
+) -> tuple[bool, bool, bool, set[IPv6Address]]:
     need_reconcile = False
     saw_peer_up = False
     saw_eor = False
+    eor_peers: set[IPv6Address] = set()
     while len(buf) >= 6:
         _, mlen, bmp_type_raw = BMP_HEADER_STRUCT.unpack_from(buf, 0)
         if mlen < 6:
             raise ValueError(f"Invalid BMP message length: {mlen}")
         if len(buf) < mlen:
             break
-        with memoryview(buf) as mv:
-            nr, pu, eor = _bmp_frame_events(bmp_type_raw, mv[6:mlen])
+        with memoryview(buf) as mv, mv[6:mlen] as payload:
+            nr, pu, eor = _bmp_frame_events(bmp_type_raw, payload)
             need_reconcile = need_reconcile or nr
             saw_peer_up = saw_peer_up or pu
-            saw_eor = saw_eor or eor
+            if eor:
+                saw_eor = True
+                pv6 = _bmp_peer_v6(payload)
+                if pv6 is not None:
+                    eor_peers.add(pv6)
         del buf[:mlen]
+    return need_reconcile, saw_peer_up, saw_eor, eor_peers
+
+
+def consume_bmp_events(buf: bytearray) -> tuple[bool, bool, bool]:
+    need_reconcile, saw_peer_up, saw_eor, _ = consume_bmp_events_with_peers(buf)
     return need_reconcile, saw_peer_up, saw_eor
 
 
@@ -4791,6 +6666,53 @@ def fence_local_pods(
         sync_wake_firewall()
 
 
+def _list_active_mesh_units() -> set[str] | None:
+    try:
+        proc = subprocess.run(
+            [
+                "/bin/systemctl",
+                "list-units",
+                "pod-mesh-*.service",
+                "--state=active,activating,deactivating",
+                "--no-legend",
+                "--plain",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    stdout = getattr(proc, "stdout", None)
+    if not isinstance(stdout, str):
+        return None
+    return {
+        _unit_stem(parts[0])
+        for line in stdout.splitlines()
+        if (parts := line.split())
+    }
+
+
+def _persist_anchor_state_if_changed(
+    state: ReconcilerState,
+    prev_grants: dict[str, tuple[int, int]],
+    prev_splits: dict[str, int],
+    persist_dir: Path,
+) -> None:
+    if state.persisted_grants == prev_grants and state.persisted_split_voids == prev_splits:
+        return
+    save_anchor_vote_store(
+        AnchorVoteStore(
+            grants=dict(state.persisted_grants),
+            split_voids=dict(state.persisted_split_voids),
+        ),
+        persist_dir,
+    )
+
+
 def reconcile_once(
     state: ReconcilerState | None = None,
     *,
@@ -4801,11 +6723,12 @@ def reconcile_once(
     timing = timing_from_config(cfg)
     self_v6 = parse_v6(cfg["self_v6"])
     anchors = [parse_v6(a) for a in cfg.get("anchors", [])]
+    persist_dir = get_persist_dir(cfg)
     require_unicast = str(cfg.get("underlay_check") or DEFAULT_UNDERLAY_CHECK).strip().lower() != "none"
 
     probe_start_ms = mono_ms()
     if state is None:
-        state = load_reconciler_state(probe_start_ms)
+        state = load_reconciler_state(probe_start_ms, persist_dir=persist_dir)
 
     was_quorum_active = state.quorum_active
     prev_last_quorum_ms = state.last_confirmed_quorum_ms
@@ -4845,6 +6768,19 @@ def reconcile_once(
             auto_unevict_names = {f.name for f in auto_unevict_dir.iterdir() if f.is_file()}
         except OSError:
             auto_unevict_names = set()
+    evict_epochs = load_local_evict_epochs()
+    for k, ep in evict_epochs.items():
+        if ep > state.evict_epochs.get(k, 0):
+            state.evict_epochs[k] = ep
+    active_units = _list_active_mesh_units()
+
+    prev_persisted_grants = dict(state.persisted_grants)
+    prev_persisted_splits = dict(state.persisted_split_voids)
+    owned_before_fence = dict(load_all_local_owned_epochs())
+    pre_fence_owned_pairs: dict[str, tuple[int, int]] = {
+        k: load_local_owned_epoch_and_slot(k) for k in owned_before_fence
+    }
+
     plan = compute_reconcile_plan(
         self_v6,
         anchors,
@@ -4856,13 +6792,29 @@ def reconcile_once(
         local_drained=local_drained,
         node_slots=node_slots,
         auto_unevict_units=auto_unevict_names,
+        evict_epochs=state.evict_epochs,
+        active_units=active_units,
     )
     if state.quorum_active and state.last_confirmed_quorum_ms == now_ms:
         state.last_confirmed_quorum_ms = probe_start_ms
+
+    # v0.4 durable invariant: fsync updated anchor votes to PERSIST_DIR BEFORE advertising
+    _persist_anchor_state_if_changed(
+        state, prev_persisted_grants, prev_persisted_splits, persist_dir
+    )
     save_reconciler_state(state)
 
+    fenced_stems = set(plan.fence_units)
+    is_wildcard_fence = "*" in fenced_stems
     for act, unit_pref in plan.notify_actions:
-        cmd_notify(act, unit_pref)
+        if act == "withdraw":
+            # compute_reconcile_plan emits explicit ("release", ...) once all_stopped,
+            # and post-fence releases happen after fence_local_pods completes.
+            cmd_notify(act, unit_pref, auto_release=False, persist_dir=persist_dir)
+        elif act in ("grant", "split-void"):
+            cmd_notify(act, unit_pref, persist_dir=persist_dir)
+        else:
+            cmd_notify(act, unit_pref)
     next_wake_ms = plan.next_wakeup_ms
     if plan.auto_unevict_units:
         for unit_pref in plan.auto_unevict_units:
@@ -4873,12 +6825,14 @@ def reconcile_once(
             except (OSError, subprocess.TimeoutExpired):
                 pass
             (STATE_DIR / "auto-unevict" / unit_pref).unlink(missing_ok=True)
+            state.evict_epochs.pop(unit_pref, None)
         try:
             subprocess.run(["/bin/systemctl", "daemon-reload"], check=False, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             pass
         for unit_pref in plan.auto_unevict_units:
             cmd_notify("unveto", unit_pref)
+        save_reconciler_state(state)
         next_wake_ms = min(next_wake_ms, 500)
     starts = list(dict.fromkeys(u for act, u in plan.systemd_actions if act == "start"))
     stops = list(dict.fromkeys(u for act, u in plan.systemd_actions if act == "stop"))
@@ -4895,6 +6849,22 @@ def reconcile_once(
             overrun_ms = max(0, (mono_ms() - prev_last_quorum_ms) - timing.lease_ms)
             fence_budget_ms = max(500, timing.fence_stop_ms - overrun_ms)
         fence_local_pods(plan.fence_units, fence_budget_ms)
+        # FinishFence: emit RELEASED(root, e) once containers have been SIGKILLed
+        bundles = build_pod_bundles(pods)
+        for b in bundles:
+            root = b.members[0]
+            if not is_wildcard_fence and not any(m.name in fenced_stems for m in b.members):
+                continue
+            ep, sl = pre_fence_owned_pairs.get(root.name, (0, 0))
+            if ep <= 0:
+                continue
+            if load_local_released_epoch(root.name) < ep:
+                cmd_notify("release", f"{root.name}:{sl}:{ep}", str(root.v6))
+                state.released_epochs[b.bundle_id] = max(
+                    state.released_epochs.get(b.bundle_id, 0), ep
+                )
+            state.owned_epochs.pop(b.bundle_id, None)
+        save_reconciler_state(state)
     return next_wake_ms
 
 
@@ -4930,8 +6900,33 @@ def compute_bmp_wait_ms(
 def cmd_bmp() -> None:
     cfg = load_mesh_config()
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
-    state = load_reconciler_state(mono_ms())
+    self_v6 = parse_v6(cfg["self_v6"])
+    anchors = [parse_v6(a) for a in cfg.get("anchors", [])]
+    peer_anchors = {a for a in anchors if a != self_v6}
+    persist_dir = get_persist_dir(cfg)
+    eor_sync_window_ms = max(BMP_EOR_SYNC_CAP_MS, int(cfg.get("bgp_hold_sec", 6)) * 1_000)
+    state = load_reconciler_state(mono_ms(), persist_dir=persist_dir)
+    # Reload live advertised grants from /run (persisted-only votes stay withdrawn)
+    grants_dir = STATE_DIR / "grants"
+    live_adv_grants: dict[str, tuple[int, int]] = {}
+    if grants_dir.is_dir():
+        for gf in sorted(grants_dir.iterdir()):
+            if gf.is_file():
+                tr = _read_triple_file(gf)
+                if tr is not None and tr[2] > 0:
+                    live_adv_grants[gf.name] = (tr[1], tr[2])
+    state.advertised_grants = live_adv_grants
     last_bmp_rx_ms: int | None = None
+
+    # v0.4 anchor reboot safety: wait for peer-anchor BMP EOR (not mesh-local) before voting.
+    # Arm the fallback deadline when the BMP client connects so a slow pod-bgp startup cannot expire it early.
+    is_anchor = self_v6 in set(anchors)
+    eor_wait_deadline_ms: int | None = None
+    if is_anchor and peer_anchors:
+        state.eor_synced = False
+    elif is_anchor:
+        state.eor_synced = False
+        eor_wait_deadline_ms = mono_ms() + eor_sync_window_ms
 
     next_wake_ms = reconcile_once(state)
     next_reconcile_deadline_ms = mono_ms() + next_wake_ms
@@ -4961,10 +6956,17 @@ def cmd_bmp() -> None:
 
         try:
             while True:
+                eff_coalesce = bulk_sync_deadline_ms
+                if eor_wait_deadline_ms is not None:
+                    eff_coalesce = (
+                        min(eff_coalesce, eor_wait_deadline_ms)
+                        if eff_coalesce is not None
+                        else eor_wait_deadline_ms
+                    )
                 wait_ms = compute_bmp_wait_ms(
                     mono_ms(),
                     next_reconcile_deadline_ms,
-                    bulk_sync_deadline_ms,
+                    eff_coalesce,
                 )
                 events = sel.select(timeout=wait_ms / 1000.0)
                 trigger_reconcile = False
@@ -4976,6 +6978,8 @@ def cmd_bmp() -> None:
                             conn.setblocking(False)
                             clients[conn.fileno()] = (conn, bytearray())
                             sel.register(conn, selectors.EVENT_READ, "client")
+                            if is_anchor and not state.eor_synced and eor_wait_deadline_ms is None:
+                                eor_wait_deadline_ms = mono_ms() + eor_sync_window_ms
                         except OSError:
                             pass
                     elif key.data == "nflog":
@@ -5009,10 +7013,18 @@ def cmd_bmp() -> None:
 
                         try:
                             if buf:
-                                need_rec, saw_peer_up, saw_eor = consume_bmp_events(buf)
+                                need_rec, saw_peer_up, saw_eor, eor_peers = (
+                                    consume_bmp_events_with_peers(buf)
+                                )
                                 if saw_peer_up and not saw_eor and bulk_sync_deadline_ms is None:
                                     bulk_sync_deadline_ms = mono_ms() + BMP_EOR_SYNC_CAP_MS
                                 if saw_eor:
+                                    peer_anchor_eor = (
+                                        not peer_anchors or bool(eor_peers & peer_anchors)
+                                    )
+                                    if peer_anchor_eor:
+                                        state.eor_synced = True
+                                        eor_wait_deadline_ms = None
                                     bulk_sync_deadline_ms = None
                                     trigger_reconcile = True
                                 elif need_rec:
@@ -5028,6 +7040,10 @@ def cmd_bmp() -> None:
                             conn.close()
 
                 now = mono_ms()
+                if eor_wait_deadline_ms is not None and now >= eor_wait_deadline_ms:
+                    state.eor_synced = True
+                    eor_wait_deadline_ms = None
+                    trigger_reconcile = True
                 if (
                     not events
                     or trigger_reconcile
@@ -5086,6 +7102,16 @@ def cmd_status(as_json: bool = False) -> None:
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(f"Failed to query BGP RIB from {bgp_pod}: {exc}") from exc
 
+    timers = {
+        "lease_ms": cfg.get("lease_ms", DEFAULT_LEASE_MS),
+        "fence_stop_ms": cfg.get("fence_stop_ms", DEFAULT_FENCE_STOP_MS),
+        "takeover_hold_ms": cfg.get("takeover_hold_ms", DEFAULT_TAKEOVER_HOLD_MS),
+        "grant_pin_grace_ms": cfg.get("grant_pin_grace_ms", DEFAULT_GRANT_PIN_GRACE_MS),
+        "bgp_hold_sec": cfg.get("bgp_hold_sec", 6),
+        "reconcile_lag_ms": cfg.get("reconcile_lag_ms", DEFAULT_RECONCILE_LAG_MS),
+        "fencing_safe": cfg.get("fencing_safe", True),
+        "fencing_min_takeover_hold_ms": cfg.get("fencing_min_takeover_hold_ms"),
+    }
     report = marshal_cluster_status(
         self_v6,
         anchors,
@@ -5094,15 +7120,20 @@ def cmd_status(as_json: bool = False) -> None:
         nodes_slots=cfg.get("nodes"),
         fanout_triads=int(cfg.get("fanout_triads") or DEFAULT_FANOUT_TRIADS),
         local_waking_v6s=_read_local_waking_v6s(),
+        timers=timers,
     )
     if as_json:
         print(json.dumps(report, indent=2))
         return
 
     q_str = "ACTIVE" if report["quorum"] else "LOST"
+    fence_str = "OK" if timers["fencing_safe"] else "UNSAFE"
     print(
         f"Observer: {report['observer']} | Quorum: {q_str} "
-        f"({report['live_anchors']}/{report['total_anchors']} anchors)"
+        f"({report['live_anchors']}/{report['total_anchors']} anchors) | "
+        f"Timers: lease={timers['lease_ms']}ms fence={timers['fence_stop_ms']}ms "
+        f"hold={timers['takeover_hold_ms']}ms pin={timers['grant_pin_grace_ms']}ms "
+        f"({fence_str})"
     )
     print("\nHOSTS:")
     print(f"  {'HOST':<20} {'ROLE':<8} {'STATUS':<10} {'ALLOC_MEM':<14} {'ALLOC_CPU':<10}")
@@ -5111,12 +7142,13 @@ def cmd_status(as_json: bool = False) -> None:
         cpu_s = f"{h['cpu_pct']}%"
         print(f"  {h['host']:<20} {h['role']:<8} {h['status']:<10} {mem_s:<14} {cpu_s:<10}")
     print("\nPODS:")
-    print(f"  {'POD_V6':<22} {'OWNER':<18} {'PHASE':<12} {'ELIGIBLE':<24} {'VETOED':<20}")
+    print(f"  {'POD_V6':<22} {'OWNER':<18} {'PHASE':<12} {'EPOCH':<8} {'ELIGIBLE':<24} {'VETOED':<20}")
     for p in report["pods"]:
         elig_s = ",".join(p["eligible"]) if p["eligible"] else "-"
         veto_s = ",".join(p["vetoed"]) if p["vetoed"] else "-"
+        ep_s = str(p["epoch"]) if p["epoch"] else "-"
         print(
-            f"  {p['v6']:<22} {p['owner']:<18} {p['phase']:<12} "
+            f"  {p['v6']:<22} {p['owner']:<18} {p['phase']:<12} {ep_s:<8} "
             f"{elig_s:<24} {veto_s:<20}"
         )
 

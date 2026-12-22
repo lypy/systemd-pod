@@ -51,22 +51,22 @@ v0.4 enforces **strict single-runner safety (`AtMostOneRunningOwner`) using pure
    - An anchor's `TAKEOVER_HOLD` timer starts at the exact instant the anchor **withdraws `CLAIM_GRANT(slot, e)`** — never on missing `OWNED_RUNNING`.
    - **Strict `SPLIT_VOID(e)` rule:** 0 ms `SPLIT_VOID(e)` fast-advance is permitted **only** when all 3 root anchors voted in `e` for **3 distinct slots** (`|{s0, s1, s2}| = 3`). If only 2 anchors voted for distinct slots and the 3rd anchor is offline/unseen, anchors **must** withdraw their epoch-`e` grants and wait full `TAKEOVER_HOLD` before advancing to `e + 1` (unless both slots emit `RELEASED(e)`).
    - **Withdrawal propagation:** `CLAIM_GRANT` withdrawals (`NO_GRANT`) **must** propagate promptly to all reachable peers (fixed in `BgpSyncGrant` after `#51` #1).
-3. **Disable BGP Graceful Restart on SAFI 133** mesh peerings so stale `HOST_CAPACITY` / `CLAIM_GRANT` / `OWNED_*` records can never refresh an isolated owner's lease beyond `LEASE_MS`. In FRR (`compose_frr_config`, `pod-mesh-ctl:2776–2847`), apply `neighbor mesh-{lateral,up,down} graceful-restart-disable` (overrides global `bgp graceful-restart` per peer; FRR's F-bit cannot be toggled per-AFI/SAFI on a shared session) and omit `(AFI=2, SAFI=133)` from `build_bgp_open_and_keepalive`'s GR capability tuple (`pod-mesh-ctl:1588–1594`). If unicast GR is required for fabric forwarding, isolate SAFI 133 on a dedicated session or disable GR globally on host `pod-bgp`.
+3. **Disable BGP Graceful Restart on SAFI 133** mesh peerings so stale `HOST_CAPACITY` / `CLAIM_GRANT` / `OWNED_*` records can never refresh an isolated owner's lease beyond `POD_MESH_LEASE_MS`. In FRR (`compose_frr_config`, `pod-mesh-ctl:4084–4311`, line `4239`), apply `neighbor mesh-{lateral,up,down} graceful-restart-disable` (overrides global `bgp graceful-restart` per peer; FRR's F-bit cannot be toggled per-AFI/SAFI on a shared session) and omit `(AFI=2, SAFI=133)` from `build_bgp_open_and_keepalive`'s GR capability tuple (`pod-mesh-ctl:2127–2153`, lines `2139–2146`). If unicast GR is required for fabric forwarding, isolate SAFI 133 on a dedicated session or disable GR globally on host `pod-bgp`.
 4. **Hitless `pod-bgp` and `mesh-bmp.service` restarts:**
-   - **Option 3b — Recommended default (`GRANT_PIN_GRACE = 0`):** Voluntarily drain owned pods via 0 ms `RELEASED(e)` before restarting `pod-bgp`, revoke grants immediately on peer down (`GRANT_PIN_GRACE = 0`), and run tighter timers (e.g., `LEASE` ~3–4 s → `TAKEOVER_HOLD` ~15–16 s) with simpler anchor logic. Verified in `MC_V04Hybrid_Safety.cfg` and `MC_V04Hybrid_Liveness.cfg`.
-   - **Option 3a — Optional hitless pin (`GRANT_PIN_GRACE > 0`, ~6–8 s):** Anchors pin `CLAIM_GRANT(slot, e)` for a short grace window across a transient `pod-bgp` peer bounce before revoking and starting `TAKEOVER_HOLD`, avoiding spurious failovers while preserving safety (since `TAKEOVER_HOLD` starts *after* revocation). Verified in `MC_V04Hybrid_PinGrace.cfg` (with non-zero `DETECT_LAG = 1`).
-   - **`mesh-bmp.service` restart:** Recover `owned_epoch` from `/run/systemd-pod-mesh/` so the restarted reconciler preserves its active epoch without self-fencing or re-claiming.
+   - **Option 3b — Recommended default (`POD_MESH_GRANT_PIN_GRACE_MS=0`):** Voluntarily drain owned pods via 0 ms `RELEASED(e)` before restarting `pod-bgp`, revoke grants immediately on peer down (`GRANT_PIN_GRACE = 0`), and run tighter defaults (`POD_MESH_LEASE_MS=4000`, `POD_MESH_FENCE_STOP_MS=5000`, `POD_MESH_TAKEOVER_HOLD_MS=18000` in 2-level / `26000` in 3-level spillover; `POD_MESH_RECONCILE_LAG_MS=1000`, `POD_MESH_CLOCK_SKEW_PPM=500`). Verified in `MC_V04Hybrid_Safety.cfg` and `MC_V04Hybrid_Liveness.cfg`.
+   - **Option 3a — Optional hitless pin (`POD_MESH_GRANT_PIN_GRACE_MS > 0`, ~6000–8000 ms):** Anchors pin `CLAIM_GRANT(slot, e)` for a short grace window across a transient `pod-bgp` peer bounce before revoking and starting `TAKEOVER_HOLD`, avoiding spurious failovers while preserving safety (since `TAKEOVER_HOLD` starts *after* revocation). Verified in `MC_V04Hybrid_PinGrace.cfg` (with non-zero `DETECT_LAG = 1`).
+   - **`mesh-bmp.service` restart:** Recover `owned_epoch` from `/run/systemd-pod-mesh/owned-epoch/` so the restarted reconciler preserves its active epoch without self-fencing or re-claiming.
 5. **Durable anchor persistence & disk-wipe assumption:**
-   - Persist `persistedGrant = (slot, epoch)` and `persistedSplit = epoch` (equivalent to Raft `votedFor`) under **`/var/lib/systemd-pod-mesh/`** using **`write -> fsync -> rename -> dir-fsync`** **before** advertising over BGP (`SingleGrantPerAnchorPerEpoch`).
-   - On reboot, wait for **EOR** before participating, never double-vote in a persisted `e`, and run a fresh full `TAKEOVER_HOLD` before granting `e + 1` if revoking an un-released grant.
-   - **Disk-wiped anchor assumption:** If an anchor loses `/var/lib/systemd-pod-mesh/`, it **must** synchronize `e_max` from 2 surviving anchors (or wait `> TAKEOVER_HOLD`) before casting any vote.
-6. **Zero extra FRR path attributes required:** The 31-bit bit-packed NLRI encoding (§3.2) carries `epoch` directly inside the existing 54-byte FlowSpec NLRI — no `send-community large` or `detail json` required.
+   - Persist `persistedGrant = (slot, epoch)` and `persistedSplit = epoch` (equivalent to Raft `votedFor`) under **`POD_MESH_PERSIST_DIR/anchor-votes.json`** (default **`/var/lib/systemd-pod-mesh/anchor-votes.json`**) using **`write -> flush -> fsync -> chmod -> os.replace -> dir-fsync`** (`atomic_write_durable`, `pod-mesh-ctl:373–397`) **before** advertising over BGP (`SingleGrantPerAnchorPerEpoch`).
+   - On reboot, wait for peer-anchor BMP **EOR** (ignoring `mesh-local` EOR via `consume_bmp_events_with_peers`, with fallback deadline armed on BMP client connect) before participating, never double-vote in a persisted `e`, and run a fresh full `TAKEOVER_HOLD` before granting `e + 1` if revoking an un-released grant.
+   - **Disk-wiped anchor assumption:** If an anchor loses `/var/lib/systemd-pod-mesh/anchor-votes.json`, it **must** synchronize `e_max` from 2 surviving anchors (or wait `> TAKEOVER_HOLD`) before casting any vote.
+6. **Zero extra FRR path attributes required:** The 31-bit bit-packed NLRI encoding (§3.2) carries `epoch` directly inside the existing 54-byte FlowSpec NLRI — no `send-community large` or `detail json` change required for `epoch` (note `_fetch_bgpd_outputs` uses `show bgp ipv6 flowspec detail json`, `pod-mesh-ctl:2440–2488`, queries at `2459, 2471, 2484`).
 
 ---
 
 ## 2. Why an $O(N)$ Full-Cluster Vector Clock Cannot Fit in IPv6 FlowSpec
 
-`encode_safi133_nlri` (`pod-mesh-ctl:80, 1379–1401`) packs each record into a **6-component RFC 8956 IPv6 FlowSpec NLRI** (`53`-byte body, `54` bytes with 1-byte length prefix `0x35`):
+`encode_safi133_nlri` (`pod-mesh-ctl:1914–1947`, using `pack_pod_nlri_fields` at `1887–1900`) packs each record into a **6-component RFC 8956 IPv6 FlowSpec NLRI** (`53`-byte body, `54` bytes with 1-byte length prefix `0x35`):
 
 ```text
 +------+-----+-----+----------+------+-----+-----+----------+------+------+------+------+------+------+------+------+------+------+
@@ -79,7 +79,7 @@ v0.4 enforces **strict single-runner safety (`AtMostOneRunningOwner`) using pure
 
 - **Fixed-width budget:** `dst` (128 b) and `src` (128 b) identify the pod/host and originator; `proto` (8 b) encodes `PodWireState`; `dstp` (16 b) previously used only 1 bit for `ServiceKind`. Reclaiming `dstp[15:1]` yields **47 bits** of mutable payload (`15 b epoch_hi + 16 b srcp + 16 b pktlen`).
 - **Remaining RFC 8956 components cannot close the gap:** Per RFC 8955 §4 / RFC 8956 §3, each component type (1–13) may appear **at most once** in strict ascending order. Even adding every other numeric IPv6 component (`Type 7` ICMPv6 Type 8 b + `Type 8` ICMPv6 Code 8 b + `Type 11` DSCP 6 b + `Type 13` Flow Label 20 b = 42 b) yields only **89 bits** total (at most `N = 5` × `u16` counters), while abusing traffic-filter fields rejected by hardware ToR ASICs.
-- **Scaling impossibility vs `pod-mesh-ctl` cluster limits** (`DEFAULT_FANOUT_TRIADS = 32`, `max_nodes = 3*(1 + K + K^2) = 3,171`, `pod-mesh-ctl:66, 838`):
+- **Scaling impossibility vs `pod-mesh-ctl` cluster limits** (`DEFAULT_FANOUT_TRIADS = 32`, `max_nodes = 3*(1 + K + K^2) = 3,171`, `pod-mesh-ctl:86, 1301`):
 
 | Cluster Size (`N`) | Scope | `u16` Vector Clock Size | `u16` VC + 53 B Base NLRI | Fits 6-Field `(dstp[15:1], srcp, pktlen)` (47 b)? | Fits RFC 8955 1-B Len (≤ 239 B)? | Fits RFC 8955 Max NLRI (≤ 4,095 B)? | Fits RFC 4271 UPDATE (≤ 4,096 B)? |
 | ---: | --- | ---: | ---: | :---: | :---: | :---: | :---: |
@@ -89,7 +89,7 @@ v0.4 enforces **strict single-runner safety (`AtMostOneRunningOwner`) using pure
 
 *(Even in RFC 8092 Large Communities, an $O(N)$ VC of 3,171 × `u32` entries consumes `3,171 × 12 = 38,052` bytes per BGP UPDATE — nearly 10× the 4,096-byte RFC 4271 maximum and incompatible with peers lacking RFC 8654 Extended Messages, which also exhibit framing issues with FRR FlowSpec.)*
 
-**Key v0.4 Insight:** Because **only the 3 root anchors in triad `T_0`** (`nodes[0..2]`, `pod-mesh-ctl:851`) hold 2-of-3 quorum authority, causal state is **$O(1)$ independent of cluster size `N` up to 3,171 hosts**: a single 31-bit monotonic epoch + 16-bit slot fits cleanly inside the existing **54-byte** NLRI.
+**Key v0.4 Insight:** Because **only the 3 root anchors in triad `T_0`** (`nodes[0..2]`, `pod-mesh-ctl:1314`) hold 2-of-3 quorum authority, causal state is **$O(1)$ independent of cluster size `N` up to 3,171 hosts**: a single 31-bit monotonic epoch + 16-bit slot fits cleanly inside the existing **54-byte** NLRI.
 
 ---
 
@@ -97,7 +97,7 @@ v0.4 enforces **strict single-runner safety (`AtMostOneRunningOwner`) using pure
 
 ### 3.1 `PodWireState` (`proto`, FlowSpec Type 3, `op=0x81`, u8)
 
-States `1..8` remain identical to `v0.3.9` (`pod-mesh-ctl:88–96`); `v0.4` adds three explicit causal-transition states (`9`, `10`, `11`):
+States `1..8` remain identical to `v0.3.9` (`pod-mesh-ctl:108–119`); `v0.4` adds three explicit causal-transition states (`9`, `10`, `11`):
 
 | Code | Wire Name | `v0.3.9` | `v0.4` Wire Payload | Semantics |
 | ---: | --- | :---: | --- | --- |
@@ -162,7 +162,7 @@ During any epoch transition (`CLAIM_GRANT(s1, e1)` → `CLAIM_GRANT(s2, e2)`, or
    epoch_hi = (dstp >> 1) if svc == ServiceKind.POD_RECORD else 0
    key = (dst, src, svc, state, epoch_hi, srcp, pktlen)
    ```
-3. **Order-independent monotonic reduction in `_index_safi_rib`:** For each `(dst, src, state)`, select the entry with the strictly highest `epoch` (never dependent on FRR JSON array order).
+3. **Order-independent monotonic reduction in `_index_safi_rib_v04` (`pod-mesh-ctl:3666–3807`):** For each `(dst, src, state)`, select the entry with the strictly highest `epoch` (for `CLAIM_GRANT`, tie-break on lower `slot`; never dependent on FRR JSON array order).
 
 ---
 
@@ -272,7 +272,7 @@ All 4 suites check `TypeOK`, `AtMostOneRunningOwner`, `AtMostOneExclusiveOwner`,
 
 1. **Non-transitive `PartitionLink(1,2)` bridge split-brain (`#33`)**: early Option A let an isolated owner keep `RawQuorum=TRUE` via bridge anchor `3` while `2` and `3` promoted epoch `2` — fixed by grant-backed 2-of-3 `LeaseQuorum(n)`.
 2. **Missing `NO_GRT` withdrawal propagation (`#51` #1)**: `BgpSyncGrant` failed to clear withdrawn grants (`advGrt = NO_GRT`), causing State-38/State-31 deadlocks and a `TwoWaySplitObserved` split-brain window — fixed in `BgpSyncObserver`.
-3. **4-node spoke runtime exception (`#51` #2)**: `ClaimPod:542` evaluated `eorSynced[4]` via `n \notin Anchors \/ eorSynced[n]` — fixed with `IF n \in Anchors THEN eorSynced[n] ELSE TRUE`.
+3. **4-node spoke runtime exception (`#51` #2)**: `(pre-fix ClaimPod:542, now ClaimPod:575)` evaluated `eorSynced[4]` via `n \notin Anchors \/ eorSynced[n]` — fixed with `IF n \in Anchors THEN eorSynced[n] ELSE TRUE`.
 
 *(Historical note, pre-`#54`: prior to being dropped, Option B survived 2,524,248 simulation states / 40,000 traces with `ENFORCE_EXTERNAL_FENCE=TRUE`, and failed `AtMostOneEffectiveOwner` in 22 states with `ENFORCE_EXTERNAL_FENCE=FALSE` — confirming external fencing was strictly necessary without timers.)*
 
@@ -282,6 +282,7 @@ All 4 suites check `TypeOK`, `AtMostOneRunningOwner`, `AtMostOneExclusiveOwner`,
 
 - Ground-truth `v0.3.9` extraction & bug catalog: [`../PROTOCOL_MODEL.md`](../PROTOCOL_MODEL.md)
 - `v0.3.9` TLA+ suite & bug reproduction README: [`../README.md`](../README.md)
-- Primary production code (`commit 31e2441`):
-  - `host/usr/lib/systemd/pod-mesh-ctl` — `encode_safi133_nlri` (`80, 1379–1401`), `build_bgp_open_and_keepalive` (`1576–1601`), `build_notify_packet` (`1620–1735`), `parse_frr_vtysh_stream` (`1909–1974`), `compute_reconcile_plan` (`1977–2375`), `_index_safi_rib` (`2385–2462`), `_emit_spillover_route_maps` / `compose_frr_config` (`2632–2865`), `cmd_speak` (`4340–4420`).
-  - `host/usr/lib/systemd/pod-runtime` — `-M bmp` injection, `compose-frr` interception, and `mesh-*` dispatch (`1396–1399, 2602–2619, 3729–3731`).
+- Companion cluster documentation: [`../../docs/clustering-protocol.md`](../../docs/clustering-protocol.md) and [`../../docs/clustering.md`](../../docs/clustering.md)
+- Primary production code (**v0.4.0** implemented; §1.1 and §3.3 `v0.3.9` root-cause citations refer to commit `31e2441`):
+  - `host/usr/lib/systemd/pod-mesh-ctl` (7,238 lines) — `atomic_write_durable` / `persist_anchor_*` (`373–525`), `check_fencing_inequality` (`662–699`), `compute_spillover_topology` (`1293–1358`), `load_mesh_config` (`1386–1519`), `pack_pod_nlri_fields` / `unpack_safi133_fields` / `encode_safi133_nlri` (`1887–1947`), `build_bgp_open_and_keepalive` (`2127–2153`), `build_notify_packet` (`2196–2297`), `_fetch_bgpd_outputs` / `parse_frr_vtysh_stream` (`2440–2562`), `compute_reconcile_plan` (`2565–3663`), `_index_safi_rib_v04` (`3666–3807`), `_emit_spillover_route_maps` / `compose_frr_config` (`4046–4311`), `cmd_bootstrap` (`4825–4932`), `cmd_notify` (`5044–5386`), `cmd_evict` (`5412–5467`), `_build_initial_speak_snapshot` / `_build_initial_speak_updates` / `cmd_speak` (`5946–6416`), `consume_bmp_events_with_peers` (`6532–6555`), `reconcile_once` (`6716–6868`), `cmd_bmp` (`6900–7080`).
+  - `host/usr/lib/systemd/pod-runtime` (3,735 lines) — `-M bmp` injection (`1298–1299, 1458–1460`), `compose-frr` interception (`2614–2616`), and `mesh-*` dispatch (`3729–3730`).
