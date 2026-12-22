@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.3.8
+Version:        0.3.9
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,10 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Tue Dec 22 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.9-1
+- Stop mesh-elect@.target before runtime-masking in cmd_evict() with dynamic TimeoutStopSec stop timeout
+- Add mesh-pre-withdraw helper with env, unmasked unit-file, and global config fallback plus duration logging
+
 * Tue Dec 22 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.8-1
 - Report explicit waking phase in mesh-status --json when /run/systemd-pod-mesh/waking/<unit> is present locally
 - Use 1000 ms VOLUNTARY_HANDOVER_HOLD_MS on confirmed-stop voluntary handover and auto-clear evict veto after peer READY/OWNED_PAUSED (--sticky opt-out)

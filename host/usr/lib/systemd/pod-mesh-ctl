@@ -554,6 +554,77 @@ def _append_app_spec(apps: list[tuple[str, str]], spec: str) -> None:
         apps.append((app_name or "app", img_name))
 
 
+_DURATION_UNITS_SEC: dict[str, float] = {
+    "usec": 1e-6,
+    "us": 1e-6,
+    "msec": 1e-3,
+    "ms": 1e-3,
+    "seconds": 1.0,
+    "second": 1.0,
+    "sec": 1.0,
+    "s": 1.0,
+    "minutes": 60.0,
+    "minute": 60.0,
+    "min": 60.0,
+    "m": 60.0,
+    "hours": 3600.0,
+    "hour": 3600.0,
+    "hr": 3600.0,
+    "h": 3600.0,
+    "days": 86400.0,
+    "day": 86400.0,
+    "d": 86400.0,
+    "weeks": 604800.0,
+    "week": 604800.0,
+    "w": 604800.0,
+}
+
+
+def _parse_systemd_duration_sec(raw: str) -> int | None:
+    s = raw.strip()
+    if not s or s.lower() in ("infinity", "none"):
+        return None
+    if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", s):
+        val = float(s)
+        return int(val) if abs(val - round(val)) < 1e-9 else int(val) + 1
+    total = 0.0
+    pos = 0
+    matched = False
+    for m in re.finditer(r"[ \t]*([0-9]+(?:[.][0-9]+)?)[ \t]*([A-Za-z]+)", s):
+        if m.start() != pos:
+            return None
+        num = float(m.group(1))
+        unit = m.group(2).lower()
+        mult = _DURATION_UNITS_SEC.get(unit)
+        if mult is None:
+            return None
+        total += num * mult
+        pos = m.end()
+        matched = True
+    if not matched or s[pos:].strip():
+        return None
+    if total <= 0:
+        return 0
+    rounded = round(total)
+    return int(rounded) if abs(total - rounded) < 1e-9 else int(total) + 1
+
+
+def _read_unit_timeout_stop_sec(unit_prefix: str) -> int | None:
+    files = _collect_unit_files(unit_prefix, include_masked=True)
+    if not files:
+        return None
+    timeout: int | None = None
+    for cfg_file in files:
+        try:
+            text = cfg_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for section, key, val in _iter_unit_kv(text):
+            if section == "Service" and key == "TimeoutStopSec":
+                timeout = _parse_systemd_duration_sec(val) if val else None
+    return timeout
+
+
 def _read_unit_data(unit_prefix: str, *, include_masked: bool = False) -> _UnitData | None:
     files = _collect_unit_files(unit_prefix, include_masked=include_masked)
     if not files:
@@ -3341,7 +3412,6 @@ def cmd_bootstrap() -> None:
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
     speaker_v6 = canon_ipv6(str(cfg.get("local_speaker_v6") or "fd00::2"))
     speaker_port = int(cfg.get("local_speaker_port", 1791))
-    pre_withdraw_hook = str(cfg.get("pre_withdraw_hook") or "").strip()
 
     _ensure_state_dirs()
 
@@ -3359,12 +3429,7 @@ def cmd_bootstrap() -> None:
         except OSError:
             pass
 
-    safe_hook = pre_withdraw_hook.replace("'", "'\\''").replace("$", "$$")
-    hook_line = (
-        "ExecStopPost=-/bin/sh -c "
-        f"'h=\"$${{POD_MESH_PRE_WITHDRAW_HOOK:-{safe_hook}}}\"; "
-        "[ -n \"$$h\" ] && [ -x \"$$h\" ] && \"$$h\" \"$$1\" --on-stop || true' _ %N\n"
-    )
+    hook_line = "ExecStopPost=-/usr/lib/systemd/pod-runtime mesh-pre-withdraw %N\n"
 
     (RUN_UNITS_DIR / "pod-mesh-.service.d").mkdir(parents=True, exist_ok=True)
     units: dict[Path, str] = {
@@ -3675,20 +3740,40 @@ def cmd_notify(action: str, target: str, explicit_v6: str = "") -> None:
     _send_notify_dgram(dgram_msg)
 
 
+def cmd_pre_withdraw(target: str) -> None:
+    unit_prefix = _unit_stem(target)
+    hook = os.environ.get("POD_MESH_PRE_WITHDRAW_HOOK", "").strip()
+    if not hook:
+        unit_data = _read_unit_data(unit_prefix, include_masked=True)
+        if unit_data is not None:
+            hook = unit_data.env.get("POD_MESH_PRE_WITHDRAW_HOOK", "").strip()
+    if not hook:
+        try:
+            hook = str(load_mesh_config().get("pre_withdraw_hook") or "").strip()
+        except (SystemExit, OSError):
+            hook = ""
+    if not hook or not (os.path.isfile(hook) and os.access(hook, os.X_OK)):
+        return
+    t0 = time.monotonic()
+    res = subprocess.run([hook, unit_prefix, "--on-stop"], check=False)
+    elapsed = time.monotonic() - t0
+    sys.stderr.write(
+        f"pod-mesh-ctl: pre-withdraw hook {hook} for {unit_prefix} "
+        f"finished rc={res.returncode} in {elapsed:.2f}s\n"
+    )
+
+
 def cmd_evict(target: str, sticky: bool = False) -> None:
     unit_prefix = _unit_stem(target)
     v6 = _resolve_unit_v6(unit_prefix)
+    unit_timeout = _read_unit_timeout_stop_sec(unit_prefix)
+    stop_timeout = min(300, max(45, (unit_timeout or 30) + 30))
     auto_unevict_path = STATE_DIR / "auto-unevict" / unit_prefix
     if sticky:
         auto_unevict_path.unlink(missing_ok=True)
     elif v6:
         atomic_write_text(auto_unevict_path, v6, mode=0o600)
     cmd_notify("veto", unit_prefix, v6)
-    subprocess.run(
-        ["/bin/systemctl", "mask", "--runtime", _unit_service(unit_prefix)],
-        check=False,
-        timeout=10,
-    )
     cmd_notify("unready", unit_prefix, v6)
     cmd_notify("unclaim", unit_prefix, v6)
     cmd_notify("ineligible", unit_prefix, v6)
@@ -3696,7 +3781,7 @@ def cmd_evict(target: str, sticky: bool = False) -> None:
         subprocess.run(
             ["/bin/systemctl", "stop", f"mesh-elect@{unit_prefix}.target"],
             check=False,
-            timeout=30,
+            timeout=stop_timeout,
         )
     except subprocess.TimeoutExpired:
         try:
@@ -3715,6 +3800,11 @@ def cmd_evict(target: str, sticky: bool = False) -> None:
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
+    subprocess.run(
+        ["/bin/systemctl", "mask", "--runtime", _unit_service(unit_prefix)],
+        check=False,
+        timeout=10,
+    )
     cmd_notify("withdraw", unit_prefix, v6)
 
 
@@ -5034,7 +5124,7 @@ def cmd_status(as_json: bool = False) -> None:
 def main() -> None:
     if len(sys.argv) < 2:
         sys.exit(
-            "Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|evict|unevict|health|"
+            "Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|pre-withdraw|evict|unevict|health|"
             "config|status|compose-frr|reload-frr|sync-firewall>"
         )
     match sys.argv[1:]:
@@ -5048,6 +5138,8 @@ def main() -> None:
             cmd_notify(act, target, "")
         case ["notify", act, target, explicit_v6]:
             cmd_notify(act, target, explicit_v6)
+        case ["pre-withdraw", target]:
+            cmd_pre_withdraw(target)
         case ["evict", *rest]:
             sticky = False
             targets: list[str] = []

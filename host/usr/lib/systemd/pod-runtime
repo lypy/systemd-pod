@@ -30,6 +30,7 @@ Subcommands:
   mesh-speak                        Run SAFI 133 BGP speaker (systemd socket)
   mesh-bmp                          Run FRR BMP solver consumer (systemd socket)
   mesh-notify <act> <target> [v6]   Send mesh state notification
+  mesh-pre-withdraw <unit>          Run pre-withdraw hook for stopping mesh pod
   mesh-evict <unit>                 Veto, runtime-mask, and stop mesh pod
   mesh-unevict <unit>               Runtime-unmask and clear veto for mesh pod
   mesh-health <unit>                Run Stage 2 readiness/liveness probe for mesh pod
@@ -3725,7 +3726,7 @@ case "$cmd" in
     stage2-run-init)
         init_stage2_run "${1:?}" "${2:?}" 1
         ;;
-    mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-evict|mesh-unevict|mesh-health|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
+    mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-pre-withdraw|mesh-evict|mesh-unevict|mesh-health|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
         exec /usr/lib/systemd/pod-mesh-ctl "${cmd#mesh-}" "$@"
         ;;
     *)
