@@ -2316,7 +2316,7 @@ def test_regression_fetch_bgpd_outputs_fallback_no_wake_vip_poisoning_and_non_js
     monkeypatch.setattr(ctl, "query_bgpd_vty_socket", _mock_vty_vip_fail)
     _, rules2, real_vips2 = ctl._fetch_bgpd_outputs("pod-bgp", pods=[pod_wake])
     assert len(rules2) == 1 and rules2[0].src == N0
-    assert real_vips2 == set()
+    assert real_vips2 is None
 
 
 def test_regression_withdraw_preserves_already_armed_make_before_break_pause(
@@ -2517,3 +2517,165 @@ def test_regression_compose_frr_numeric_ibgp_rr_asn_omits_ebgp_multihop():
     assert " neighbor mesh-rr remote-as 65500\n" in out_diff
     assert " neighbor mesh-rr ebgp-multihop 4\n" in out_diff
 
+
+
+def test_real_vip_fail_closed_on_vty_error_or_budget_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    pod = _pod("pod-mesh-app", POD_V6, wake_vips=(f"{POD_V6}/128", "198.51.100.55/32"))
+    base_stream = "\n".join([
+        json.dumps({"routes": {f"{N0}/128": [{"valid": True}]}}),
+        json.dumps([
+            {"to": f"{N0}/128", "from": f"{N0}/128", "proto": "= 2", "dstp": "= 0", "srcp": "= 256", "pktlen": "= 200"}
+        ]),
+    ])
+
+    # 1. TimeoutError/OSError on VIP query returns real_vips=None (not empty set)
+    for exc in (TimeoutError("vip timeout"), OSError("vty closed")):
+        def _query(_pod: str, cmds: list[str], **_kw: Any) -> str:
+            if any("show bgp " in c and " unicast " in c and "json" in c and "prefix-list" not in c for c in cmds):
+                raise exc
+            return base_stream
+
+        monkeypatch.setattr(ctl, "query_bgpd_vty_socket", _query)
+        _, rules_out, rv_out = ctl._fetch_bgpd_outputs("pod-bgp", pods=[pod], timeout=5.0)
+        assert len(rules_out) == 1
+        assert rv_out is None
+
+    # 2. Exhausted remaining timeout budget returns real_vips=None without querying VIPs
+    clock = [0.0]
+    vip_called = []
+
+    def _monotonic() -> float:
+        return clock[0]
+
+    def _slow_query(_pod: str, cmds: list[str], **_kw: Any) -> str:
+        if any("flowspec" in c for c in cmds):
+            clock[0] = 4.98
+            return base_stream
+        vip_called.append(cmds)
+        return ""
+
+    monkeypatch.setattr(ctl.time, "monotonic", _monotonic)
+    monkeypatch.setattr(ctl, "query_bgpd_vty_socket", _slow_query)
+    _, rules_budget, rv_budget = ctl._fetch_bgpd_outputs("pod-bgp", pods=[pod], timeout=5.0)
+    assert len(rules_budget) == 1
+    assert rv_budget is None
+    assert vip_called == []
+
+    # 3. compute_reconcile_plan fails closed on unowned bundles when real_vip_ok=False,
+    #    clears settle_since_ms, and still runs Pass 0 self-fencing past lease_ms.
+    timing = ctl.TimingConfig(settle_ms=2_000, lease_ms=6_000, takeover_hold_ms=24_000)
+    st = ctl.ReconcilerState()
+    rules_q = _base_hosts([N0, N1, N2]) + _eligible(POD_V6, [N0, N1, N2])
+    st.settle_since_ms["pod-mesh-app"] = 1_000
+    plan_hold = ctl.compute_reconcile_plan(
+        N0,
+        CLUSTER,
+        rules_q,
+        [pod],
+        st,
+        10_000,
+        timing,
+        real_vip_bundles=set(),
+        real_vip_ok=False,
+        active_units=set(),
+    )
+    assert plan_hold.notify_actions == []
+    assert "pod-mesh-app" not in st.settle_since_ms
+    assert plan_hold.fence_units == []
+
+    # Pass 0 still self-fences when quorum is lost beyond lease_ms even with real_vip_ok=False
+    st.quorum_active = True
+    st.last_confirmed_quorum_ms = 10_000
+    plan_fence = ctl.compute_reconcile_plan(
+        N0,
+        CLUSTER,
+        [],
+        [pod],
+        st,
+        17_000,
+        timing,
+        real_vip_bundles=set(),
+        real_vip_ok=False,
+        active_units=set(),
+    )
+    assert plan_fence.fence_units == ["*"]
+    assert ("stop", "mesh-quorum.target") in plan_fence.systemd_actions
+
+
+def test_marshal_cluster_status_wake_vips_and_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    p_main = IPv6Address("2001:db8:30::40")
+    p_child = IPv6Address("2001:db8:30::41")
+    p_other = IPv6Address("2001:db8:30::42")
+    root = _pod("pod-mesh-root", p_main, wake_vips=("198.51.100.40/32",))
+    child = _pod("pod-mesh-child", p_child, colocate="pod-mesh-root")
+    other = _pod("pod-mesh-other", p_other, wake_vips=(f"{p_other}/128",))
+
+    rules = [
+        _host_ready(N0, 512, 400),
+        _host_ready(N1, 512, 400),
+        *_eligible(p_main, [N0, N1]),
+        *_eligible(p_child, [N0, N1]),
+        *_eligible(p_other, [N0, N1]),
+    ]
+    report = ctl.marshal_cluster_status(
+        N0,
+        CLUSTER,
+        rules,
+        real_vips={"198.51.100.40/32"},
+        pods=[root, child, other],
+    )
+    assert report["real_vip_ok"] is True
+    by_v6 = {p["v6"]: p for p in report["pods"]}
+    assert by_v6[str(p_main)]["real_vip"] is True
+    assert by_v6[str(p_main)]["phase"] == "real-vip-held"
+    assert by_v6[str(p_child)]["real_vip"] is True
+    assert by_v6[str(p_child)]["phase"] == "real-vip-held"
+    assert by_v6[str(p_other)]["real_vip"] is False
+    assert by_v6[str(p_other)]["phase"] == "unowned"
+
+    report_unavail = ctl.marshal_cluster_status(
+        N0,
+        CLUSTER,
+        rules,
+        real_vips=None,
+        pods=[root, child, other],
+    )
+    assert report_unavail["real_vip_ok"] is False
+    by_v6_u = {p["v6"]: p for p in report_unavail["pods"]}
+    assert by_v6_u[str(p_main)]["real_vip"] is None
+    assert by_v6_u[str(p_main)]["phase"] == "real-vip-unavailable"
+    assert by_v6_u[str(p_other)]["phase"] == "real-vip-unavailable"
+
+
+def test_cmd_unevict_calls_daemon_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(ctl.subprocess, "run", lambda cmd, **_kw: cmds.append(list(cmd)))
+    monkeypatch.setattr(ctl, "cmd_notify", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ctl, "_resolve_unit_v6", lambda _u: str(POD_V6))
+    ctl.cmd_unevict("pod-mesh-app")
+    assert ["/bin/systemctl", "unmask", "--runtime", "pod-mesh-app.service"] in cmds
+    assert ["/bin/systemctl", "daemon-reload"] in cmds
+    assert cmds.index(["/bin/systemctl", "daemon-reload"]) > cmds.index(
+        ["/bin/systemctl", "unmask", "--runtime", "pod-mesh-app.service"]
+    )

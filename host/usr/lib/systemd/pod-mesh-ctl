@@ -2009,7 +2009,7 @@ def parse_safi1_real_vips(
 
 
 def real_vip_bundles_from_vips(
-    real_vips: set[str] | frozenset[str],
+    real_vips: set[str] | frozenset[str] | None,
     bundles: list[PodBundle],
 ) -> set[str]:
     if not real_vips:
@@ -2114,7 +2114,7 @@ def _fetch_bgpd_outputs(
     run_vol: str = DEFAULT_FRR_RUN_VOL,
     require_unicast: bool = True,
     pods: list[PodSpec] | None = None,
-) -> tuple[dict[str, Any], list[FlowSpecRule], set[str]]:
+) -> tuple[dict[str, Any], list[FlowSpecRule], set[str] | None]:
     if isinstance(bgp_pod_or_cfg, dict):
         bgp_pod = _unit_stem(str(bgp_pod_or_cfg.get("bgp_pod") or DEFAULT_BGP_POD).strip())
         run_vol = (
@@ -2167,22 +2167,26 @@ def _fetch_bgpd_outputs(
     # an unconfigured AFI or `% Network not in table` never degrades SAFI 133 rules,
     # and never derive real_vips from summary `show bgp ipv6 unicast json` (which omits
     # largeCommunity in FRR and would misclassify WAKE_VIP as REAL_VIP).
-    real_vips: set[str] = set()
-    rem_vip_timeout = timeout - (time.monotonic() - start)
-    if vip_cmds and rem_vip_timeout > 0.05:
-        try:
-            raw_vips = query_bgpd_vty_socket(
-                bgp_pod,
-                vip_cmds,
-                timeout=rem_vip_timeout,
-                run_vol=run_vol,
-                ignore_cmd_errors=True,
-            )
-            real_vips = parse_safi1_real_vips(raw_vips, include_routes=False)
-            if allowed_vips is not None:
-                real_vips &= allowed_vips
-        except (OSError, ValueError):
-            real_vips = set()
+    real_vips: set[str] | None = set()
+    if vip_cmds:
+        rem_vip_timeout = timeout - (time.monotonic() - start)
+        if rem_vip_timeout <= 0.05:
+            real_vips = None
+        else:
+            try:
+                raw_vips = query_bgpd_vty_socket(
+                    bgp_pod,
+                    vip_cmds,
+                    timeout=rem_vip_timeout,
+                    run_vol=run_vol,
+                    ignore_cmd_errors=True,
+                )
+                parsed_vips = parse_safi1_real_vips(raw_vips, include_routes=False)
+                if allowed_vips is not None:
+                    parsed_vips &= allowed_vips
+                real_vips = parsed_vips
+            except (OSError, ValueError):
+                real_vips = None
     return unicast_routes, rules, real_vips
 
 
@@ -2269,6 +2273,7 @@ def compute_reconcile_plan(
     *,
     fenced_hosts: set[IPv6Address] | None = None,
     real_vip_bundles: set[str] | frozenset[str] = frozenset(),
+    real_vip_ok: bool = True,
     veto_kinds: dict[str, str] | None = None,
     active_units: set[str] | frozenset[str] | None = None,
 ) -> ReconcilePlan:
@@ -2529,8 +2534,9 @@ def compute_reconcile_plan(
                     else:
                         state.ungraceful_lost_ms.pop(b.bundle_id, None)
 
-                # SAFI 1 REAL_VIP interlock (Admin Detail 1): untagged container VIP blocks takeover.
-                if b.bundle_id in real_vip_bundles:
+                # SAFI 1 REAL_VIP interlock (Admin Detail 1): untagged container VIP blocks takeover,
+                # and unavailable VIP queries fail closed on unowned bundles.
+                if not real_vip_ok or b.bundle_id in real_vip_bundles:
                     real_vip_blocked_bundles.add(b.bundle_id)
                     state.settle_since_ms.pop(b.bundle_id, None)
 
@@ -2673,7 +2679,8 @@ def marshal_cluster_status(
     rules: list[FlowSpecRule],
     *,
     local_waking_v6s: set[IPv6Address] | frozenset[IPv6Address] = _EMPTY_V6,
-    real_vips: set[str] | frozenset[str] = _EMPTY_STR,
+    real_vips: set[str] | frozenset[str] | None = _EMPTY_STR,
+    pods: list[PodSpec] | None = None,
     timers: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     rib = _index_safi_rib(rules)
@@ -2721,6 +2728,17 @@ def marshal_cluster_status(
         | set(waking_srcs)
         | stopped_pods
     )
+    real_vip_ok = real_vips is not None
+    real_vip_set: set[str] | frozenset[str] = real_vips if real_vips is not None else _EMPTY_STR
+    real_vip_member_v6s: set[IPv6Address] = set()
+    if real_vip_ok and pods:
+        bundles_for_status = build_pod_bundles(pods)
+        matched_rv_bundles = real_vip_bundles_from_vips(real_vip_set, bundles_for_status)
+        for b in bundles_for_status:
+            if b.bundle_id in matched_rv_bundles:
+                for m in b.members:
+                    real_vip_member_v6s.add(m.v6)
+
     pods_out: list[dict[str, Any]] = []
     for dst in sorted(all_pod_v6s, key=int):
         owners = sorted(owned_srcs.get(dst, set()), key=int)
@@ -2731,7 +2749,11 @@ def marshal_cluster_status(
         eligible_set = eligible_srcs.get(dst, set()) - vetoed_set
         vetoed_sorted = sorted(vetoed_set, key=int)
         eligible_sorted = sorted(eligible_set, key=int)
-        has_real_vip = f"{dst}/128" in real_vips
+        has_real_vip = (
+            (dst in real_vip_member_v6s or f"{dst}/128" in real_vip_set)
+            if real_vip_ok
+            else None
+        )
 
         if not has_quorum:
             phase = "no-quorum"
@@ -2751,6 +2773,8 @@ def marshal_cluster_status(
                 phase = "paused"
             else:
                 phase = "running"
+        elif not real_vip_ok:
+            phase = "real-vip-unavailable"
         elif has_real_vip:
             phase = "real-vip-held"
         else:
@@ -2774,6 +2798,7 @@ def marshal_cluster_status(
         "quorum": has_quorum,
         "live_hosts": len(live_cluster_hosts),
         "total_hosts": len(cluster_set),
+        "real_vip_ok": real_vip_ok,
         "hosts": hosts_out,
         "pods": pods_out,
     }
@@ -3987,6 +4012,10 @@ def cmd_unevict(target: str) -> None:
     (STATE_DIR / "vetoed" / unit_prefix).unlink(missing_ok=True)
     subprocess.run(["/bin/systemctl", "unmask", "--runtime", svc], check=False, timeout=10)
     subprocess.run(["/bin/systemctl", "reset-failed", svc], check=False, timeout=10)
+    try:
+        subprocess.run(["/bin/systemctl", "daemon-reload"], check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     cmd_notify("unveto", unit_prefix, v6)
     cmd_notify("eligible", unit_prefix, v6)
 
@@ -5149,9 +5178,10 @@ def reconcile_once(
         )
     except (OSError, RuntimeError, ValueError):
         rules = []
-        real_vips = set()
+        real_vips = None
 
-    real_vip_bundles = real_vip_bundles_from_vips(real_vips, bundles)
+    real_vip_ok = real_vips is not None
+    real_vip_bundles = real_vip_bundles_from_vips(real_vips, bundles) if real_vip_ok else set()
     now_ms = mono_ms()
     local_drained = (STATE_DIR / "drained").exists()
     veto_kinds = load_local_veto_kinds()
@@ -5167,6 +5197,7 @@ def reconcile_once(
         timing,
         local_drained=local_drained,
         real_vip_bundles=real_vip_bundles,
+        real_vip_ok=real_vip_ok,
         veto_kinds=veto_kinds,
         active_units=active_units,
     )
@@ -5457,6 +5488,7 @@ def cmd_status(as_json: bool = False) -> None:
         rules,
         local_waking_v6s=_read_local_waking_v6s(),
         real_vips=real_vips,
+        pods=pods,
         timers=timers,
     )
     if as_json:
