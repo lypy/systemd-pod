@@ -31,9 +31,11 @@ Subcommands:
   mesh-bmp                          Run FRR BMP solver consumer (systemd socket)
   mesh-notify <act> <target> [v6]   Send mesh state notification
   mesh-pre-withdraw <unit>          Run pre-withdraw hook for stopping mesh pod
-  mesh-evict <unit>                 Veto, runtime-mask, and stop mesh pod
+  mesh-evict [--sticky] [--reason health|voluntary] <unit>
+                                    Veto, runtime-mask, and stop mesh pod
   mesh-unevict <unit>               Runtime-unmask and clear veto for mesh pod
   mesh-health <unit>                Run Stage 2 readiness/liveness probe for mesh pod
+  mesh-fence-watchdog [--force]     Fence local mesh pods on unclean watchdog exit
   mesh-config                       Print resolved mesh configuration as JSON
   mesh-status [--json|-j]           Show cluster quorum, host headroom, and pod failover status
   mesh-compose-frr [--src <dir>] [--dst <dir>]
@@ -2600,7 +2602,7 @@ EOF
     fi
 
     MESH_ENABLED=0
-    if [ -n "${POD_MESH_NODES:-}" ]; then
+    if [ -n "${POD_MESH_NODES:-}${POD_MESH_PEERS:-}${POD_MESH_ROUTE_REFLECTORS:-}${POD_MESH_CORE_RR:-}${POD_MESH_ANCHORS:-}" ]; then
         MESH_ENABLED=1
     fi
 
@@ -3726,7 +3728,7 @@ case "$cmd" in
     stage2-run-init)
         init_stage2_run "${1:?}" "${2:?}" 1
         ;;
-    mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-pre-withdraw|mesh-evict|mesh-unevict|mesh-health|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
+    mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-pre-withdraw|mesh-evict|mesh-unevict|mesh-health|mesh-fence-watchdog|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
         exec /usr/lib/systemd/pod-mesh-ctl "${cmd#mesh-}" "$@"
         ;;
     *)

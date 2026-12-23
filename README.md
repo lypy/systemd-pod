@@ -7,7 +7,7 @@
 Download the `.deb` (Debian or Ubuntu) or `.rpm` (Fedora or RHEL-compatible) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases):
 
 ```sh
-# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.4.2)
+# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.5.0)
 curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod_<version>_all.deb"
 sudo apt-get update
 sudo apt-get install -y "./systemd-pod_<version>_all.deb"
@@ -133,11 +133,12 @@ sudo /usr/lib/systemd/pod-runtime gc
 - **Networking and port publishing**: use host networking, private network namespaces with TCP `Publish=` forwarding, 802.1Q VLAN interfaces, or custom in-pod `systemd-networkd` configuration.
 - **Security and isolation**: choose between `baseline`, `hardened`, and `strict` presets, read-only root filesystems (with OCI `VOLUME` directories kept writable), and unprivileged UID mapping (`UserNS=pick`).
 - **Registry-free local images**: seal any local root filesystem directory straight into the image store with `pod-runtime seal`.
-- **Multi-host failover**: optional BGP clustering (`pod-mesh-ctl`) provides automatic failover across three or more hosts with no external database, alongside immediate planned handovers and on-demand sleeping pods that wake on incoming traffic.
+- **Multi-host failover**: optional deterministic BGP clustering (`pod-mesh-ctl`) provides automatic failover across three or more hosts with no external database, alongside clean planned handovers and on-demand sleeping pods that wake on incoming traffic.
 
 | Document | When to read it |
 | --- | --- |
 | [docs/reference.md](docs/reference.md) | Looking up `[X-Pod]` keys, `pod-runtime` CLI commands and flags, manual installation from git, or custom Stage 1 image builds |
 | [docs/architecture.md](docs/architecture.md) | Understanding the three-stage pod lifecycle, image store layout, security presets, port publishing, and container logging |
 | [docs/clustering.md](docs/clustering.md) | Setting up multi-host failover across three or more hosts, moving or draining workloads, configuring sleeping pods, and running day-2 cluster operations |
-| [docs/clustering-protocol.md](docs/clustering-protocol.md) | Diving into the BGP failover protocol, routing domains, fencing rules, `POD_MESH_*` environment variables, and generated cluster units |
+| [docs/clustering-protocol.md](docs/clustering-protocol.md) | Diving into the BGP failover protocol, route reflection, fencing rules, `POD_MESH_*` environment variables, and generated cluster units |
+| [tla/v05/README.md](tla/v05/README.md) | Reviewing the `0.5.0` TLA+ protocol specifications and TLC verification suite (see [tla/v04/README.md](tla/v04/README.md) for the `0.4.2` suite) |

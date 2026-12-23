@@ -31,7 +31,7 @@ flowchart LR
 `systemd-pod` installs three host artefacts:
 
 - **`/usr/lib/systemd/pod-runtime`**: builds Stage 1 images, imports or seals OCI images, runs garbage collection, launches pods in Stage 0, and provides the in-pod `pod-exec` and `pod-enter` helpers.
-- **`/usr/lib/systemd/pod-mesh-ctl`**: optional Python 3 helper (standard library only) for BGP-based multi-host failover (see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md)). All runtime state is kept ephemerally in memory and under `/run`, with no disk database.
+- **`/usr/lib/systemd/pod-mesh-ctl`**: optional Python 3 helper (standard library only) for deterministic BGP-based multi-host failover (see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md)). All runtime state is kept ephemerally in memory and under `/run`, with no disk database.
 - **`10-defaults.conf`**: installed at `/usr/lib/systemd/system/pod-.service.d/10-defaults.conf` (packages) or `/etc/systemd/system/pod-.service.d/10-defaults.conf` (manual installs). It configures every `pod-*.service` unit with `Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `PrivateMounts=yes`, `RuntimeDirectory=pods/%N`, `Environment=POD_NAME=%N`, and `ExecStartPre=`/`ExecStopPost=` hooks that silently clear stale `machined` registrations via `UnregisterMachine`.
 
 ## Image store and extended attributes
@@ -57,7 +57,7 @@ On `ext2`/`ext3`/`ext4` filesystems without `ea_inode`, `pod-runtime seal` check
 
 ## Networking and port publishing
 
-- **802.1Q VLAN interfaces**: `Net=<id>:<k=v,...>` (`--net=`) supports `kind=vlan` subinterfaces. Interface creation and namespace hand-off are event-driven (using `ip monitor link` and synchronised namespace setup under `UserNS=pick`) rather than polling with fixed sleeps, keeping startup fast and deterministic.
+- **802.1Q VLAN interfaces**: `Net=<id>:<k=v,...>` (`--net=`) supports `kind=vlan` subinterfaces. Interface creation and namespace handover are event-driven (using `ip monitor link` and synchronised namespace setup under `UserNS=pick`) rather than polling with fixed sleeps, keeping startup fast and deterministic.
 - **Joined host network namespaces**: when `UserNS=pick` is used without `Net=private`, `Net=<id>:...`, or `Sysctl=`, `pod-runtime` omits `--private-network` so `JoinsNamespaceOf=` continues to share another host unit's network namespace.
 - **In-pod `systemd-networkd`**: Stage 1 masks `systemd-networkd` in host-network and VLAN pods. In `Net=private` pods without `Net=<id>:...`, Stage 1 enables `systemd-networkd` only when `.network` or `.netdev` files exist in `/etc/systemd/network` (baked into Stage 1 or host-bound), and shares `/etc/resolv.conf` read-only with Stage 2 apps.
 - **TCP port publishing (`Publish=` / `--publish=`)**: Stage 0 binds the host port with `systemd-socket-activate` and forwards connections into the pod loopback (`127.0.0.1:<cport>`) using `systemd-socket-proxyd` (supporting both `UserNS=no` and `UserNS=pick`). Because each proxy runs inside the pod service cgroup (`KillMode=mixed`), stopping `pod-<name>.service` closes every listening socket cleanly without leaving transient host units behind. UDP publishing is unsupported.

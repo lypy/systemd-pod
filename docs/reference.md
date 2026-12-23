@@ -161,4 +161,27 @@ In `[X-Pod]` unit sections, pod-level keys must appear before the first `App=` l
 | `IdleExitPod=` | `--idle-exit-pod` | App | off | Boolean (`yes\|true\|1\|on`) exiting the pod cleanly when the Stage 2 app exits with status `0` (`Restart=on-failure`, `Unit.SuccessAction=exit`, `Unit.SuccessActionExitStatus=0`) |
 | — | `---` | Delimiter | none | Close the current application block on the CLI |
 
+## Clustering commands
+
+`pod-runtime` dispatches `mesh-*` subcommands directly to `/usr/lib/systemd/pod-mesh-ctl`:
+
+| Command | Description |
+| --- | --- |
+| `pod-runtime mesh-bootstrap` | Generate runtime mesh `systemd` units under `/run/systemd/system/`, sync firewall rules, and start the mesh sockets and reconciler |
+| `pod-runtime mesh-status [--json\|-j]` | Display cluster quorum, host headroom, pod ownership, VIP interlock state, and timer safety status |
+| `pod-runtime mesh-config` | Print resolved local cluster configuration and timing safety flags as JSON |
+| `pod-runtime mesh-evict [--sticky] [--reason health\|voluntary] <unit>` | Veto, flush wake routes, stop, and runtime-mask `<unit>` on the local host (default `--reason voluntary`) |
+| `pod-runtime mesh-unevict <unit>` | Runtime-unmask `<unit>`, reset failed state, and clear its local veto |
+| `pod-runtime mesh-notify <action> <target> [v6]` | Send a cluster or local state notification (for example `drain-node local`, `undrain-node local`, `refresh-capacity local`, `stop-cluster`, `start-cluster`, `wake`) |
+| `pod-runtime mesh-reload-frr [--test]` | Compose runtime FRR configuration and validate (`--test`) or reload it inside `pod-bgp.service` |
+| `pod-runtime mesh-compose-frr [--src <dir>] [--dst <dir>]` | Compose the runtime FRR configuration with mesh peering into `/run/systemd-pod-mesh-frr` (or `--dst`) |
+| `pod-runtime mesh-sync-firewall` | Synchronise `ip6tables` rules for cluster BGP peers (`POD-MESH-BGP`) and sleeping-pod wake triggers (`POD-MESH-WAKE`) |
+| `pod-runtime mesh-fence-watchdog [--force]` | Fence local mobile pods and flush wake routes when `mesh-bmp.service` exits uncleanly (or immediately with `--force`) |
+| `pod-runtime mesh-health <unit>` | Run Stage 2 readiness and liveness probes for `<unit>` (invoked by `mesh-health@.service`) |
+| `pod-runtime mesh-pre-withdraw <unit>` | Execute the configured `POD_MESH_PRE_WITHDRAW_HOOK` before ownership withdrawal |
+| `pod-runtime mesh-bmp` | Run the FRR BMP event consumer and local reconciler (invoked by `mesh-bmp.service`) |
+| `pod-runtime mesh-speak` | Run the local SAFI 133 BGP speaker (invoked by `mesh-node@.service`) |
+
+For clustering workflows and `POD_MESH_*` environment variables, see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md).
+
 Return to [README.md](../README.md) or read [docs/architecture.md](architecture.md) for architecture details.

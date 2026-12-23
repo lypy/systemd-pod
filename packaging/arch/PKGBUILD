@@ -1,5 +1,5 @@
 pkgname=systemd-pod
-pkgver=0.4.2
+pkgver=0.5.0
 pkgrel=1
 pkgdesc='OCI-compatible, rkt-style pod runtime built directly on systemd and systemd-nspawn'
 arch=('any')
