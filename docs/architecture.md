@@ -27,7 +27,7 @@ flowchart LR
 `systemd-pod` installs three host artefacts:
 
 - `/usr/lib/systemd/pod-runtime` handles image bootstrap, OCI import, sealing, garbage collection, command-line compilation, Stage 0 pod startup, and in-pod helper subcommands (`pod-exec` and `pod-enter`).
-- `/usr/lib/systemd/pod-mesh-ctl` is a Python 3 standard-library helper for optional v0.4.0 causal MP-BGP SAFI 133 clustering (see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md)). It persists anchor votes durably under `/var/lib/systemd-pod-mesh/anchor-votes.json` (`POD_MESH_PERSIST_DIR`), keeps runtime state such as `owned-epoch/` under `/run/systemd-pod-mesh/`, and uses the `pod-wake0` dummy interface for same-host lazy-pod wakeups.
+- `/usr/lib/systemd/pod-mesh-ctl` is a Python 3 standard-library helper for optional stateless causal MP-BGP SAFI 133 clustering (see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md)). All runtime state (including `owned-epoch/`, `grants/`, `split-voids/`, and per-boot anchor cooldown markers `anchor-boot-start` and `anchor-boot-ready`) lives strictly under `/run/systemd-pod-mesh/` with no persistent disk database, and the `pod-wake0` dummy interface handles same-host lazy-pod wakeups.
 - `10-defaults.conf` (`/usr/lib/systemd/system/pod-.service.d/10-defaults.conf` for packages, or `/etc/systemd/system/pod-.service.d/10-defaults.conf` for manual installs) applies `Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `PrivateMounts=yes`, `RuntimeDirectory=pods/%N`, `Environment=POD_NAME=%N`, and silent `UnregisterMachine` `ExecStartPre=`/`ExecStopPost=` hooks to every `pod-*.service` unit.
 
 ## Image store and extended attributes

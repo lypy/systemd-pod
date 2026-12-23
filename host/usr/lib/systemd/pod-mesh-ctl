@@ -28,7 +28,6 @@ from typing import Any, Final
 
 RUN_UNITS_DIR = Path("/run/systemd/system")
 STATE_DIR = Path("/run/systemd-pod-mesh")
-PERSIST_DIR = Path("/var/lib/systemd-pod-mesh")
 COMPOSED_FRR_DIR = Path("/run/systemd-pod-mesh-frr")
 NOTIFY_SOCK = STATE_DIR / "notify.sock"
 UNIT_DIRS = [
@@ -267,12 +266,7 @@ class ReconcilerState:
     grant_pin_ms: dict[str, int] = field(default_factory=dict)
     grant_hold_ms: dict[str, int] = field(default_factory=dict)
     eor_synced: bool = True
-
-
-@dataclass(slots=True)
-class AnchorVoteStore:
-    grants: dict[str, tuple[int, int]] = field(default_factory=dict)
-    split_voids: dict[str, int] = field(default_factory=dict)
+    boot_cooldown_until_ms: int | None = None
 
 
 @dataclass(slots=True)
@@ -397,133 +391,38 @@ def atomic_write_durable(target: Path, content: str, mode: int = 0o600) -> None:
         raise
 
 
-def get_persist_dir(cfg: dict[str, Any] | None = None) -> Path:
-    env_raw = os.environ.get("POD_MESH_PERSIST_DIR", "").strip()
-    if env_raw:
-        return Path(env_raw)
-    if cfg is not None:
-        cfg_raw = str(cfg.get("persist_dir") or "").strip()
-        if cfg_raw:
-            return Path(cfg_raw)
-    return PERSIST_DIR
+def mark_anchor_boot_ready() -> None:
+    """Record in /run that this boot's anchor cooldown has elapsed."""
+    _ensure_state_dirs()
+    atomic_write_text(STATE_DIR / "anchor-boot-ready", "1", mode=0o600)
 
 
-def _ensure_persist_dir(persist_dir: Path | None = None) -> Path:
-    pdir = get_persist_dir() if persist_dir is None else persist_dir
-    pdir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(pdir, 0o700)
-    except OSError:
-        pass
-    return pdir
+def init_anchor_boot_cooldown(now_ms: int, cooldown_ms: int) -> int | None:
+    """Enforce a one-time per-boot anchor cooldown before casting votes.
 
-
-def load_anchor_vote_store(persist_dir: Path | None = None) -> AnchorVoteStore:
-    pdir = get_persist_dir() if persist_dir is None else persist_dir
-    path = pdir / "anchor-votes.json"
-    if not path.is_file():
-        return AnchorVoteStore()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return AnchorVoteStore()
-    if not isinstance(raw, dict):
-        return AnchorVoteStore()
-
-    grants: dict[str, tuple[int, int]] = {}
-    raw_grants = raw.get("grants")
-    if isinstance(raw_grants, dict):
-        for k, v in raw_grants.items():
-            if not isinstance(v, dict):
-                continue
-            slot = v.get("slot")
-            epoch = v.get("epoch")
-            if (
-                isinstance(slot, int)
-                and not isinstance(slot, bool)
-                and isinstance(epoch, int)
-                and not isinstance(epoch, bool)
-                and slot >= 0
-                and epoch >= 1
-            ):
-                grants[str(k)] = (slot, epoch)
-
-    split_voids: dict[str, int] = {}
-    raw_sv = raw.get("split_voids")
-    if isinstance(raw_sv, dict):
-        for k, v in raw_sv.items():
-            if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
-                split_voids[str(k)] = v
-
-    return AnchorVoteStore(grants=grants, split_voids=split_voids)
-
-
-def save_anchor_vote_store(store: AnchorVoteStore, persist_dir: Path | None = None) -> None:
-    pdir = _ensure_persist_dir(persist_dir)
-    payload = {
-        "version": 1,
-        "grants": {
-            k: {"slot": int(s), "epoch": int(e)}
-            for k, (s, e) in sorted(store.grants.items())
-        },
-        "split_voids": {k: int(e) for k, e in sorted(store.split_voids.items())},
-    }
-    atomic_write_durable(
-        pdir / "anchor-votes.json",
-        json.dumps(payload, sort_keys=True),
-        mode=0o600,
-    )
-
-
-def persist_anchor_grant(
-    bundle_root: str,
-    slot: int,
-    epoch: int,
-    persist_dir: Path | None = None,
-) -> AnchorVoteStore:
-    """Persist (slot, epoch) durably BEFORE advertising CLAIM_GRANT over BGP."""
-    if epoch < 1 or epoch > MAX_WIRE_EPOCH:
-        raise ValueError(f"Grant epoch out of valid range: {epoch}")
-    if slot < 0 or slot > MAX_WIRE_SLOT:
-        raise ValueError(f"Grant slot out of valid range: {slot}")
-    stem = _unit_stem(bundle_root)
-    store = load_anchor_vote_store(persist_dir)
-    prev = store.grants.get(stem)
-    if prev is not None:
-        prev_slot, prev_epoch = prev
-        if epoch < prev_epoch:
-            raise ValueError(
-                f"Refusing to regress persisted anchor grant for {stem}: "
-                f"new epoch {epoch} < persisted {prev_epoch}"
-            )
-        if epoch == prev_epoch:
-            if slot != prev_slot:
-                raise ValueError(
-                    f"Refusing to double-vote anchor grant for {stem} in epoch {epoch}: "
-                    f"persisted slot {prev_slot} != requested slot {slot}"
-                )
-            return store
-    store.grants[stem] = (slot, epoch)
-    save_anchor_vote_store(store, persist_dir)
-    return store
-
-
-def persist_anchor_split_void(
-    bundle_root: str,
-    epoch: int,
-    persist_dir: Path | None = None,
-) -> AnchorVoteStore:
-    """Persist SPLIT_VOID(epoch) durably BEFORE advertising over BGP."""
-    if epoch < 1 or epoch > MAX_WIRE_EPOCH:
-        raise ValueError(f"SPLIT_VOID epoch out of valid range: {epoch}")
-    stem = _unit_stem(bundle_root)
-    store = load_anchor_vote_store(persist_dir)
-    if epoch <= store.split_voids.get(stem, 0):
-        return store
-    store.split_voids[stem] = epoch
-    save_anchor_vote_store(store, persist_dir)
-    return store
-
+    Returns the monotonic deadline (ms) while cooling down, or None once this
+    boot has already completed its cooldown (or cooldown_ms <= 0).
+    """
+    _ensure_state_dirs()
+    if (STATE_DIR / "anchor-boot-ready").exists() or cooldown_ms <= 0:
+        return None
+    start_path = STATE_DIR / "anchor-boot-start"
+    start_ms: int | None = None
+    if start_path.is_file():
+        try:
+            val = int(start_path.read_text(encoding="utf-8").strip())
+            if 0 <= val <= now_ms:
+                start_ms = val
+        except (OSError, ValueError):
+            start_ms = None
+    if start_ms is None:
+        start_ms = now_ms
+        atomic_write_text(start_path, str(start_ms), mode=0o600)
+    until_ms = start_ms + cooldown_ms
+    if now_ms >= until_ms:
+        mark_anchor_boot_ready()
+        return None
+    return until_ms
 
 def _read_int_file(path: Path) -> int:
     if not path.is_file():
@@ -629,6 +528,8 @@ def _read_v6_and_epoch(path: Path) -> tuple[str, int]:
         if not parts:
             return "", 0
         v6 = canon_ipv6(parts[0])
+        if parts[-1] == "paused":
+            parts = parts[:-1]
         if len(parts) >= 3:
             ep = int(parts[2])
         elif len(parts) == 2:
@@ -727,11 +628,7 @@ def _parse_grant_dict(raw_obj: Any) -> dict[str, tuple[int, int]]:
     return out
 
 
-def load_reconciler_state(
-    now_ms: int | None = None,
-    *,
-    persist_dir: Path | None = None,
-) -> ReconcilerState:
+def load_reconciler_state(now_ms: int | None = None) -> ReconcilerState:
     path = STATE_DIR / "reconciler-state.json"
     raw: dict[str, Any] = {}
     if path.is_file():
@@ -779,7 +676,31 @@ def load_reconciler_state(
     grant_hold_ms = _parse_int_dict(raw.get("grant_hold_ms"), min_val=0, max_val=ref_ms)
     advertised_grants = _parse_grant_dict(raw.get("advertised_grants"))
 
-    store = load_anchor_vote_store(persist_dir)
+    grants = _parse_grant_dict(raw.get("grants"))
+    grants_dir = STATE_DIR / "grants"
+    if grants_dir.is_dir():
+        try:
+            for gf in sorted(grants_dir.iterdir()):
+                if gf.is_file():
+                    tr = _read_triple_file(gf)
+                    if tr is not None and tr[2] > 0:
+                        prev = grants.get(gf.name)
+                        if prev is None or tr[2] >= prev[1]:
+                            grants[gf.name] = (tr[1], tr[2])
+        except OSError:
+            pass
+
+    split_voids = _parse_int_dict(raw.get("split_voids"), min_val=1)
+    sv_dir = STATE_DIR / "split-voids"
+    if sv_dir.is_dir():
+        try:
+            for sf in sorted(sv_dir.iterdir()):
+                if sf.is_file():
+                    tr = _read_triple_file(sf)
+                    if tr is not None and tr[2] > split_voids.get(sf.name, 0):
+                        split_voids[sf.name] = tr[2]
+        except OSError:
+            pass
 
     return ReconcilerState(
         last_confirmed_quorum_ms=last_q,
@@ -793,8 +714,8 @@ def load_reconciler_state(
         claiming_epochs=claiming_epochs,
         evict_epochs=evict_epochs,
         bundle_lease_lost_ms=bundle_lease_lost_ms,
-        persisted_grants=dict(store.grants),
-        persisted_split_voids=dict(store.split_voids),
+        persisted_grants=grants,
+        persisted_split_voids=split_voids,
         advertised_grants=advertised_grants,
         grant_pin_ms=grant_pin_ms,
         grant_hold_ms=grant_hold_ms,
@@ -817,6 +738,10 @@ def save_reconciler_state(state: ReconcilerState) -> None:
         "bundle_lease_lost_ms": dict(state.bundle_lease_lost_ms),
         "grant_pin_ms": dict(state.grant_pin_ms),
         "grant_hold_ms": dict(state.grant_hold_ms),
+        "grants": {
+            k: [int(s), int(e)] for k, (s, e) in state.persisted_grants.items()
+        },
+        "split_voids": {k: int(e) for k, e in state.persisted_split_voids.items()},
         "advertised_grants": {
             k: [int(s), int(e)] for k, (s, e) in state.advertised_grants.items()
         },
@@ -1444,11 +1369,6 @@ def load_mesh_config() -> dict[str, Any]:
         grant_pin_grace_ms = _env_int(unit_env, "POD_MESH_GRANT_PIN_GRACE_MS", DEFAULT_GRANT_PIN_GRACE_MS)
         reconcile_lag_ms = _env_int(unit_env, "POD_MESH_RECONCILE_LAG_MS", DEFAULT_RECONCILE_LAG_MS)
         clock_skew_ppm = _env_int(unit_env, "POD_MESH_CLOCK_SKEW_PPM", DEFAULT_CLOCK_SKEW_PPM)
-        persist_dir_raw = (
-            unit_env.get("POD_MESH_PERSIST_DIR", "").strip()
-            or os.environ.get("POD_MESH_PERSIST_DIR", "").strip()
-            or str(PERSIST_DIR)
-        )
         timing_check = TimingConfig(
             lease_ms=lease_ms,
             fence_stop_ms=fence_stop_ms,
@@ -1491,7 +1411,6 @@ def load_mesh_config() -> dict[str, Any]:
             "frr_base_dir": unit_env.get("POD_MESH_FRR_BASE_DIR", "").strip(),
             "frr_conf_vol": unit_env.get("POD_MESH_FRR_CONF_VOL", "").strip() or DEFAULT_FRR_CONF_VOL,
             "frr_run_vol": unit_env.get("POD_MESH_FRR_RUN_VOL", "").strip() or DEFAULT_FRR_RUN_VOL,
-            "persist_dir": persist_dir_raw,
             "self_announce_unicast": self_announce_unicast,
             "underlay_check": underlay_check,
             "bgp_keepalive_sec": _env_int(unit_env, "POD_MESH_BGP_KEEPALIVE_SEC", 2),
@@ -2137,7 +2056,7 @@ def build_bgp_open_and_keepalive(
         + struct.pack("!BBBBI", 2, 6, 65, 4, local_asn)
     )
     if gr_restart_sec > 0:
-        # v0.4 Bug #5 fix: omit (AFI=2, SAFI=133) from GR capability tuple while
+        # Omit (AFI=2, SAFI=133) from the GR capability tuple while
         # keeping unicast IPv6 (2, 1) and IPv4 (1, 1) GR intact.
         caps += (
             struct.pack("!BBBBH", 2, 12, 64, 10, gr_restart_sec & 0x0FFF)
@@ -2575,6 +2494,7 @@ def compute_reconcile_plan(
     node_slots: dict[IPv6Address, int] | None = None,
     fenced_hosts: set[IPv6Address] | None = None,
     auto_unevict_units: set[str] | frozenset[str] = frozenset(),
+    paused_auto_unevict_units: set[str] | frozenset[str] = frozenset(),
     evict_epochs: dict[str, int] | None = None,
     active_units: set[str] | frozenset[str] | None = None,
 ) -> ReconcilePlan:
@@ -2602,6 +2522,17 @@ def compute_reconcile_plan(
                 next_slot += 1
     slot_to_v6: dict[int, IPv6Address] = {sl: h for h, sl in slot_of.items()}
     my_slot = slot_of.get(self_v6)
+
+    anchor_set = set(anchors)
+    anchor_cooldown_active = False
+    if state.boot_cooldown_until_ms is not None:
+        if now_ms >= state.boot_cooldown_until_ms:
+            state.boot_cooldown_until_ms = None
+        elif self_v6 in anchor_set:
+            anchor_cooldown_active = True
+    anchor_voting_ready = (
+        (self_v6 in anchor_set) and state.eor_synced and not anchor_cooldown_active
+    )
 
     live_anchors = sum(1 for a in anchors if a in live_hosts)
     raw_quorum = (self_v6 in live_hosts) and (2 * live_anchors > len(anchors))
@@ -2688,6 +2619,8 @@ def compute_reconcile_plan(
 
     notify_actions = []
     next_wakeup_ms = min(3_000, max(500, timing.lease_ms // 4))
+    if anchor_cooldown_active and state.boot_cooldown_until_ms is not None:
+        next_wakeup_ms = min(next_wakeup_ms, max(50, state.boot_cooldown_until_ms - now_ms))
 
     def _cancel_claim(b: PodBundle) -> None:
         if (
@@ -2791,7 +2724,6 @@ def compute_reconcile_plan(
     bundle_fence_units: list[str] = []
     newly_paused: set[str] = set()
     auto_unevict_ready: list[str] = []
-    anchor_set = set(anchors)
 
     def _is_locally_stopped(b: PodBundle, my_rel_ep: int) -> bool:
         if active_units is not None and any(m.name in active_units for m in b.members):
@@ -2806,7 +2738,7 @@ def compute_reconcile_plan(
                 return False
         return state.owned_epochs.get(b.bundle_id, 0) <= my_rel_ep
 
-    # Pass 0: Grant-backed 2-of-3 owner lease check (v0.4 closes Bug #6 & non-transitive ISL #33)
+    # Pass 0: Grant-backed 2-of-3 owner lease check
     if is_v04_grant_mode and my_slot is not None:
         for b in bundles:
             root = b.members[0]
@@ -2890,7 +2822,7 @@ def compute_reconcile_plan(
                 for m in b.members:
                     owners[m.name] = winner
             elif winner == self_v6:
-                # v0.4 Bug #7 fix: withdraw from ALL non-STOPPED phases (PAUSED, WAKING, RUNNING, READY).
+                # Withdraw from all non-STOPPED phases (PAUSED, WAKING, RUNNING, READY).
                 # Skip units still active/activating/deactivating in systemd so ExecStopPost runs
                 # unready -> mesh-pre-withdraw -> withdraw after the container actually stops.
                 for m in b.members:
@@ -2932,20 +2864,30 @@ def compute_reconcile_plan(
                             default=0,
                         ),
                     )
-                    # v0.4 Bug #8 fix: causal auto-unevict ONLY on peer READY(e') with e' > evict_epoch
-                    # (never on OWNED_PAUSED).
+                    # Causal auto-unevict requires peer READY(e') with e' > evict_epoch,
+                    # except voluntary eviction of an already-paused sleeping pod (paused_auto_unevict_units),
+                    # which may also auto-unevict on peer OWNED_PAUSED(e') with e' > evict_epoch.
                     if all(
                         self_v6 not in owned_srcs.get(m.v6, _EMPTY_V6)
                         and any(
                             h != self_v6
                             and h in live_hosts
-                            and h in ready_srcs.get(m.v6, _EMPTY_V6)
                             and (
-                                rib.ready_epochs.get(m.v6, {}).get(h, 0) > ev_ep
-                                if is_v04_grant_mode
-                                else (
-                                    rib.ready_epochs.get(m.v6, {}).get(h, 0) > ev_ep
-                                    or (ev_ep == 0 and rib.ready_epochs.get(m.v6, {}).get(h, 0) == 0)
+                                (
+                                    h in ready_srcs.get(m.v6, _EMPTY_V6)
+                                    and (
+                                        rib.ready_epochs.get(m.v6, {}).get(h, 0) > ev_ep
+                                        if is_v04_grant_mode
+                                        else (
+                                            rib.ready_epochs.get(m.v6, {}).get(h, 0) > ev_ep
+                                            or (ev_ep == 0 and rib.ready_epochs.get(m.v6, {}).get(h, 0) == 0)
+                                        )
+                                    )
+                                )
+                                or (
+                                    m.name in paused_auto_unevict_units
+                                    and h in paused_srcs.get(m.v6, _EMPTY_V6)
+                                    and rib.paused_epochs.get(m.v6, {}).get(h, 0) > ev_ep
                                 )
                             )
                             for h in owned_srcs.get(m.v6, _EMPTY_V6)
@@ -3012,7 +2954,7 @@ def compute_reconcile_plan(
                         or any(prev not in eligible_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
                     )
                     if prev_voluntary:
-                        # v0.4: 0 ms voluntary handover (VOLUNTARY_HANDOVER_HOLD_MS removed)
+                        # Immediate 0 ms voluntary handover once RELEASED is observed.
                         state.observed_owners.pop(b.bundle_id, None)
                         state.ungraceful_lost_ms.pop(b.bundle_id, None)
                     else:
@@ -3031,7 +2973,7 @@ def compute_reconcile_plan(
                             state.observed_owners.pop(b.bundle_id, None)
                             state.ungraceful_lost_ms.pop(b.bundle_id, None)
 
-    # Pass 1.5 (v0.4): AnchorDoRestore, AnchorDoClear, and stale RELEASED(e_old) GC
+    # Pass 1.5: AnchorDoRestore, AnchorDoClear, and stale RELEASED(e_old) GC
     # MUST run even when bundle_owners is populated (active owner present!).
     if is_v04_grant_mode:
         for b in bundles:
@@ -3061,7 +3003,7 @@ def compute_reconcile_plan(
             ):
                 notify_actions.append(("unrelease", f"{root.name}:{my_slot}:{my_wire_rel_ep}"))
 
-            if self_v6 in anchor_set and state.eor_synced and b.bundle_id in bundle_owners:
+            if anchor_voting_ready and b.bundle_id in bundle_owners:
                 pg = state.persisted_grants.get(b.bundle_id)
                 g_slot = pg[0] if (pg is not None and pg[1] > 0) else -1
                 g_epoch = pg[1] if (pg is not None and pg[1] > 0) else 0
@@ -3140,7 +3082,6 @@ def compute_reconcile_plan(
             _cancel_claim(b)
             continue
 
-        # v0.4 Bug #4 fix: broken v0.3.8 new-pod quorum gate removed completely.
         eligible_hosts = set(nodes.keys())
         if local_drained:
             eligible_hosts.discard(self_v6)
@@ -3198,8 +3139,8 @@ def compute_reconcile_plan(
             anchor_can_adv = True
             anchor_act_own = False
 
-            # Anchor reconciliation (PodMeshV04Hybrid.tla AnchorReconcile)
-            if self_v6 in anchor_set and state.eor_synced:
+            # Anchor reconciliation (AnchorReconcile)
+            if anchor_voting_ready:
                 pg = state.persisted_grants.get(b.bundle_id)
                 g_slot = pg[0] if (pg is not None and pg[1] > 0) else -1
                 g_epoch = pg[1] if (pg is not None and pg[1] > 0) else 0
@@ -3256,7 +3197,7 @@ def compute_reconcile_plan(
                 anchor_can_adv = can_adv
 
                 if has_grant and not adv_g_active and not can_adv and not g_down and not spl2 and not in_hold:
-                    # AnchorDoRestore: re-advertise persisted grant without double-voting
+                    # AnchorDoRestore: re-advertise current-boot grant without double-voting
                     notify_actions.append(("grant", f"{root.name}:{g_slot}:{g_epoch}"))
                     state.advertised_grants[b.bundle_id] = (g_slot, g_epoch)
                     state.grant_pin_ms.pop(b.bundle_id, None)
@@ -3308,7 +3249,7 @@ def compute_reconcile_plan(
                         state.grant_pin_ms.pop(b.bundle_id, None)
                         state.grant_hold_ms.pop(b.bundle_id, None)
                     elif not in_hold:
-                        # AnchorDoWithdraw: Option 3b (grace=0) immediate revoke, Option 3a brief pin grace
+                        # AnchorDoWithdraw: immediate revoke when grant_pin_grace_ms == 0, else brief pin grace
                         if spl2:
                             if adv_g_active:
                                 notify_actions.append(("ungrant", root.name))
@@ -3318,19 +3259,19 @@ def compute_reconcile_plan(
                             next_wakeup_ms = min(next_wakeup_ms, max(50, timing.takeover_hold_ms))
                         elif g_down:
                             if not adv_g_active:
-                                # Post-reboot un-released grant: run fresh full TAKEOVER_HOLD
+                                # Un-released withdrawn grant: run fresh full TAKEOVER_HOLD
                                 state.grant_pin_ms.pop(b.bundle_id, None)
                                 state.grant_hold_ms[b.bundle_id] = now_ms
                                 next_wakeup_ms = min(next_wakeup_ms, max(50, timing.takeover_hold_ms))
                             elif timing.grant_pin_grace_ms <= 0:
-                                # Option 3b default: immediate revoke + start TAKEOVER_HOLD
+                                # Default (grant_pin_grace_ms <= 0): immediate revoke + start TAKEOVER_HOLD
                                 notify_actions.append(("ungrant", root.name))
                                 state.advertised_grants.pop(b.bundle_id, None)
                                 state.grant_pin_ms.pop(b.bundle_id, None)
                                 state.grant_hold_ms[b.bundle_id] = now_ms
                                 next_wakeup_ms = min(next_wakeup_ms, max(50, timing.takeover_hold_ms))
                             else:
-                                # Option 3a: brief pin grace before revoking + starting TAKEOVER_HOLD
+                                # Configured pin grace: wait briefly before revoking + starting TAKEOVER_HOLD
                                 pin_at = state.grant_pin_ms.get(b.bundle_id)
                                 if pin_at is None or pin_at > now_ms:
                                     pin_at = now_ms
@@ -3483,7 +3424,7 @@ def compute_reconcile_plan(
                         nodes[self_v6].deduct(b.total_mem_16m, b.total_cpu_pct)
                         bundle_owners[b.bundle_id] = self_v6
                 elif locally_stopped:
-                    # Release any stale self-grants below my_claim_ep (Bug #3)
+                    # Release any stale self-grants below my_claim_ep
                     stale_self = [
                         gv_r[a][1]
                         for a in anchors
@@ -3519,7 +3460,7 @@ def compute_reconcile_plan(
                             state.released_epochs.get(b.bundle_id, 0), rel_ep
                         )
             elif my_slot is not None and my_claim_ep == 0 and not anchor_claimed_self and locally_stopped:
-                # Release any stale self-grant observed while stopped & not claiming (Bug #3)
+                # Release any stale self-grant observed while stopped and not claiming
                 stale_self = [
                     gv_r[a][1]
                     for a in anchors
@@ -3534,7 +3475,7 @@ def compute_reconcile_plan(
                 elif (
                     not valid_claimants
                     and b.bundle_id not in bundle_owners
-                    and (self_v6 not in anchor_set or state.eor_synced)
+                    and (self_v6 not in anchor_set or anchor_voting_ready)
                     and not local_drained
                     and self_v6 in allowed_hosts
                 ):
@@ -3562,8 +3503,8 @@ def compute_reconcile_plan(
                                         notify_actions.append(
                                             ("claim", f"{m.name}:{my_slot}:{new_claim_ep}")
                                         )
-                                    # Match PodMeshV04Hybrid.tla: ONLY grant if anchor_can_adv & ~act_own!
-                                    if self_v6 in anchor_set and anchor_can_adv and not anchor_act_own:
+                                    # Only self-grant when anchor_can_adv and not anchor_act_own.
+                                    if anchor_voting_ready and anchor_can_adv and not anchor_act_own:
                                         state.persisted_grants[b.bundle_id] = (
                                             my_slot,
                                             new_claim_ep,
@@ -4827,10 +4768,8 @@ def cmd_bootstrap() -> None:
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
     speaker_v6 = canon_ipv6(str(cfg.get("local_speaker_v6") or "fd00::2"))
     speaker_port = int(cfg.get("local_speaker_port", 1791))
-    persist_dir = get_persist_dir(cfg)
 
     _ensure_state_dirs()
-    _ensure_persist_dir(persist_dir)
 
     node_sock_path = RUN_UNITS_DIR / "mesh-node.socket"
     expected_node_listen = f"ListenStream=[{speaker_v6}]:{speaker_port}"
@@ -4891,7 +4830,7 @@ def cmd_bootstrap() -> None:
             "Requires=mesh-bmp.socket\nAfter=network-online.target\n\n"
             "[Service]\nExecStart=/usr/lib/systemd/pod-runtime mesh-bmp\n"
             "Restart=always\nRestartSec=1s\n"
-            f"ReadWritePaths={persist_dir} {STATE_DIR}\n"
+            f"ReadWritePaths={STATE_DIR}\n"
             "StandardOutput=journal\nStandardError=journal\n"
         ),
         RUN_UNITS_DIR / "mesh-node.socket": (
@@ -4985,6 +4924,10 @@ def _read_triple_file(path: Path) -> tuple[str, int, int] | None:
         parts = path.read_text(encoding="utf-8").strip().split()
         if not parts:
             return None
+        if parts[-1] == "paused":
+            parts = parts[:-1]
+        if not parts:
+            return None
         v6 = canon_ipv6(parts[0])
         slot = int(parts[1]) if len(parts) >= 2 else 0
         epoch = int(parts[2]) if len(parts) >= 3 else 0
@@ -5029,25 +4972,12 @@ def _resolve_bundle_root_name(unit_prefix: str, members: list[PodSpec] | None = 
     return mem[0].name if mem else _unit_stem(unit_prefix)
 
 
-def _resolve_notify_persist_dir(explicit: Path | None) -> Path:
-    if explicit is not None:
-        return explicit
-    env_raw = os.environ.get("POD_MESH_PERSIST_DIR", "").strip()
-    if env_raw:
-        return Path(env_raw)
-    try:
-        return get_persist_dir(load_mesh_config())
-    except (SystemExit, OSError):
-        return PERSIST_DIR
-
-
 def cmd_notify(
     action: str,
     target: str,
     explicit_v6: str = "",
     *,
     auto_release: bool = True,
-    persist_dir: Path | None = None,
 ) -> None:
     _ensure_state_dirs()
     unit_prefix, grant_slot, grant_epoch, has_epoch = _parse_notify_target(action, target)
@@ -5131,9 +5061,6 @@ def cmd_notify(
                 dgram_msg = f"unclaim {unit_prefix} {eff_v6} {eff_sl} {eff_ep}"
         case "grant":
             if v6:
-                # v0.4 durable invariant: fsync anchor vote to PERSIST_DIR BEFORE advertising on BGP!
-                eff_pdir = _resolve_notify_persist_dir(persist_dir)
-                persist_anchor_grant(unit_prefix, grant_slot, grant_epoch, persist_dir=eff_pdir)
                 grant_file = STATE_DIR / "grants" / unit_prefix
                 prev_t = _read_triple_file(grant_file)
                 prev_grant = (prev_t[1], prev_t[2]) if (prev_t is not None and prev_t[2] > 0) else None
@@ -5155,9 +5082,6 @@ def cmd_notify(
                 return
         case "split-void":
             if v6 and grant_epoch > 0:
-                # v0.4 durable invariant: fsync SPLIT_VOID BEFORE advertising on BGP!
-                eff_pdir = _resolve_notify_persist_dir(persist_dir)
-                persist_anchor_split_void(unit_prefix, grant_epoch, persist_dir=eff_pdir)
                 sv_file = STATE_DIR / "split-voids" / unit_prefix
                 prev_t = _read_triple_file(sv_file)
                 prev_ep = prev_t[2] if prev_t is not None else 0
@@ -5363,7 +5287,7 @@ def cmd_notify(
                 _send_notify_dgram(
                     f"withdraw {unit_prefix} {v6}".strip() if v6 else f"withdraw {unit_prefix}"
                 )
-            # v0.4 Bug #7 fix: emit RELEASED(root, e) for BindsTo bundles only once ALL members stop
+            # Emit RELEASED(root, e) for BindsTo bundles only once all members stop.
             if (
                 auto_release
                 and eff_ep > 0
@@ -5425,11 +5349,24 @@ def cmd_evict(target: str, sticky: bool = False) -> None:
     evict_ep = max(1, own_ep) if own_ep > 0 else 0
     unit_timeout = _read_unit_timeout_stop_sec(unit_prefix)
     stop_timeout = min(300, max(45, (unit_timeout or 30) + 30))
+    is_paused_evict = False
+    if not sticky and v6 and (STATE_DIR / "paused" / unit_prefix).exists():
+        pause_members = _resolve_bundle_members(unit_prefix)
+        check_names = list(dict.fromkeys([unit_prefix, *(m.name for m in pause_members)]))
+        is_paused_evict = all(
+            (STATE_DIR / "paused" / n).exists()
+            and not _outer_unit_active(n)
+            and not is_unit_failed_locally(n)
+            for n in check_names
+        )
     auto_unevict_path = STATE_DIR / "auto-unevict" / unit_prefix
     if sticky:
         auto_unevict_path.unlink(missing_ok=True)
     elif v6:
-        content = f"{v6} {evict_ep}" if evict_ep > 0 else v6
+        if is_paused_evict:
+            content = f"{v6} {evict_ep} paused"
+        else:
+            content = f"{v6} {evict_ep}" if evict_ep > 0 else v6
         atomic_write_text(auto_unevict_path, content, mode=0o600)
     veto_target = f"{unit_prefix}:{own_sl}:{evict_ep}" if evict_ep > 0 else unit_prefix
     cmd_notify("veto", veto_target, v6)
@@ -6696,23 +6633,6 @@ def _list_active_mesh_units() -> set[str] | None:
     }
 
 
-def _persist_anchor_state_if_changed(
-    state: ReconcilerState,
-    prev_grants: dict[str, tuple[int, int]],
-    prev_splits: dict[str, int],
-    persist_dir: Path,
-) -> None:
-    if state.persisted_grants == prev_grants and state.persisted_split_voids == prev_splits:
-        return
-    save_anchor_vote_store(
-        AnchorVoteStore(
-            grants=dict(state.persisted_grants),
-            split_voids=dict(state.persisted_split_voids),
-        ),
-        persist_dir,
-    )
-
-
 def reconcile_once(
     state: ReconcilerState | None = None,
     *,
@@ -6723,12 +6643,11 @@ def reconcile_once(
     timing = timing_from_config(cfg)
     self_v6 = parse_v6(cfg["self_v6"])
     anchors = [parse_v6(a) for a in cfg.get("anchors", [])]
-    persist_dir = get_persist_dir(cfg)
     require_unicast = str(cfg.get("underlay_check") or DEFAULT_UNDERLAY_CHECK).strip().lower() != "none"
 
     probe_start_ms = mono_ms()
     if state is None:
-        state = load_reconciler_state(probe_start_ms, persist_dir=persist_dir)
+        state = load_reconciler_state(probe_start_ms)
 
     was_quorum_active = state.quorum_active
     prev_last_quorum_ms = state.last_confirmed_quorum_ms
@@ -6762,20 +6681,30 @@ def reconcile_once(
     now_ms = mono_ms()
     local_drained = (STATE_DIR / "drained").exists()
     auto_unevict_names: set[str] = set()
+    paused_auto_unevict_names: set[str] = set()
     auto_unevict_dir = STATE_DIR / "auto-unevict"
     if auto_unevict_dir.is_dir():
         try:
-            auto_unevict_names = {f.name for f in auto_unevict_dir.iterdir() if f.is_file()}
+            for fp in auto_unevict_dir.iterdir():
+                if not fp.is_file():
+                    continue
+                auto_unevict_names.add(fp.name)
+                try:
+                    parts = fp.read_text(encoding="utf-8").strip().split()
+                    if len(parts) >= 3 and parts[2] == "paused":
+                        paused_auto_unevict_names.add(fp.name)
+                except OSError:
+                    continue
         except OSError:
             auto_unevict_names = set()
+            paused_auto_unevict_names = set()
     evict_epochs = load_local_evict_epochs()
     for k, ep in evict_epochs.items():
         if ep > state.evict_epochs.get(k, 0):
             state.evict_epochs[k] = ep
     active_units = _list_active_mesh_units()
 
-    prev_persisted_grants = dict(state.persisted_grants)
-    prev_persisted_splits = dict(state.persisted_split_voids)
+    was_cooling_down = (self_v6 in set(anchors)) and (state.boot_cooldown_until_ms is not None)
     owned_before_fence = dict(load_all_local_owned_epochs())
     pre_fence_owned_pairs: dict[str, tuple[int, int]] = {
         k: load_local_owned_epoch_and_slot(k) for k in owned_before_fence
@@ -6792,16 +6721,15 @@ def reconcile_once(
         local_drained=local_drained,
         node_slots=node_slots,
         auto_unevict_units=auto_unevict_names,
+        paused_auto_unevict_units=paused_auto_unevict_names,
         evict_epochs=state.evict_epochs,
         active_units=active_units,
     )
     if state.quorum_active and state.last_confirmed_quorum_ms == now_ms:
         state.last_confirmed_quorum_ms = probe_start_ms
 
-    # v0.4 durable invariant: fsync updated anchor votes to PERSIST_DIR BEFORE advertising
-    _persist_anchor_state_if_changed(
-        state, prev_persisted_grants, prev_persisted_splits, persist_dir
-    )
+    if was_cooling_down and state.boot_cooldown_until_ms is None:
+        mark_anchor_boot_ready()
     save_reconciler_state(state)
 
     fenced_stems = set(plan.fence_units)
@@ -6810,9 +6738,7 @@ def reconcile_once(
         if act == "withdraw":
             # compute_reconcile_plan emits explicit ("release", ...) once all_stopped,
             # and post-fence releases happen after fence_local_pods completes.
-            cmd_notify(act, unit_pref, auto_release=False, persist_dir=persist_dir)
-        elif act in ("grant", "split-void"):
-            cmd_notify(act, unit_pref, persist_dir=persist_dir)
+            cmd_notify(act, unit_pref, auto_release=False)
         else:
             cmd_notify(act, unit_pref)
     next_wake_ms = plan.next_wakeup_ms
@@ -6897,16 +6823,25 @@ def compute_bmp_wait_ms(
     return max(0, target_ms - now_ms)
 
 
+def compute_eor_sync_window_ms(cfg: dict[str, Any]) -> int:
+    timing = timing_from_config(cfg)
+    return max(
+        BMP_EOR_SYNC_CAP_MS,
+        int(timing.takeover_hold_ms) + max(2_000, int(cfg.get("bgp_hold_sec", 6)) * 1_000),
+    )
+
+
 def cmd_bmp() -> None:
     cfg = load_mesh_config()
     bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
     self_v6 = parse_v6(cfg["self_v6"])
     anchors = [parse_v6(a) for a in cfg.get("anchors", [])]
     peer_anchors = {a for a in anchors if a != self_v6}
-    persist_dir = get_persist_dir(cfg)
-    eor_sync_window_ms = max(BMP_EOR_SYNC_CAP_MS, int(cfg.get("bgp_hold_sec", 6)) * 1_000)
-    state = load_reconciler_state(mono_ms(), persist_dir=persist_dir)
-    # Reload live advertised grants from /run (persisted-only votes stay withdrawn)
+    timing = timing_from_config(cfg)
+    eor_sync_window_ms = compute_eor_sync_window_ms(cfg)
+    boot_now_ms = mono_ms()
+    state = load_reconciler_state(boot_now_ms)
+    # Reload live advertised grants from /run (withdrawn grants stay withdrawn until reconciled)
     grants_dir = STATE_DIR / "grants"
     live_adv_grants: dict[str, tuple[int, int]] = {}
     if grants_dir.is_dir():
@@ -6918,9 +6853,14 @@ def cmd_bmp() -> None:
     state.advertised_grants = live_adv_grants
     last_bmp_rx_ms: int | None = None
 
-    # v0.4 anchor reboot safety: wait for peer-anchor BMP EOR (not mesh-local) before voting.
-    # Arm the fallback deadline when the BMP client connects so a slow pod-bgp startup cannot expire it early.
+    # Anchor reboot safety: wait for both a one-time per-boot cooldown and peer-anchor BMP EOR
+    # before casting votes. Arm the EOR fallback deadline when the BMP client connects so a slow
+    # pod-bgp startup cannot expire it early.
     is_anchor = self_v6 in set(anchors)
+    if is_anchor:
+        state.boot_cooldown_until_ms = init_anchor_boot_cooldown(
+            boot_now_ms, timing.takeover_hold_ms
+        )
     eor_wait_deadline_ms: int | None = None
     if is_anchor and peer_anchors:
         state.eor_synced = False
@@ -6962,6 +6902,12 @@ def cmd_bmp() -> None:
                         min(eff_coalesce, eor_wait_deadline_ms)
                         if eff_coalesce is not None
                         else eor_wait_deadline_ms
+                    )
+                if is_anchor and state.boot_cooldown_until_ms is not None:
+                    eff_coalesce = (
+                        min(eff_coalesce, state.boot_cooldown_until_ms)
+                        if eff_coalesce is not None
+                        else state.boot_cooldown_until_ms
                     )
                 wait_ms = compute_bmp_wait_ms(
                     mono_ms(),
@@ -7043,6 +6989,14 @@ def cmd_bmp() -> None:
                 if eor_wait_deadline_ms is not None and now >= eor_wait_deadline_ms:
                     state.eor_synced = True
                     eor_wait_deadline_ms = None
+                    trigger_reconcile = True
+                if (
+                    is_anchor
+                    and state.boot_cooldown_until_ms is not None
+                    and now >= state.boot_cooldown_until_ms
+                ):
+                    state.boot_cooldown_until_ms = None
+                    mark_anchor_boot_ready()
                     trigger_reconcile = True
                 if (
                     not events

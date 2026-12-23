@@ -60,10 +60,10 @@ fi
 
 %changelog
 * Tue Dec 22 2026 Elijah Charles <elijah.charles@gmail.com> - 0.4.0-1
-- Implement v0.4 Option A Causal BGP Leaderless Protocol (PodMeshV04Hybrid.tla)
+- Implement stateless causal BGP leaderless protocol with per-boot anchor cooldown
 - Pack 31-bit monotonic epoch and 16-bit slot inside existing 54 B SAFI 133 FlowSpec NLRI (WAKING=9, RELEASED=10, SPLIT_VOID=11) and fix parse_frr_vtysh_stream key collision with order-independent max-epoch reduction
-- Disable BGP Graceful Restart on SAFI 133 mesh sessions (neighbor graceful-restart-disable + omit (2,133) from BGP OPEN GR capability) and adopt Option 3b default timers (lease=4s, fence_stop=5s, takeover_hold=18s/26s, grant_pin_grace=0s) with fencing-inequality validation
-- Persist root anchor votes durably (write/fsync/replace/dir-fsync) under /var/lib/systemd-pod-mesh before advertising, wait for EOR on anchor startup, and persist local owned-epoch under /run/systemd-pod-mesh/owned-epoch
+- Disable BGP Graceful Restart on SAFI 133 mesh sessions (neighbor graceful-restart-disable + omit (2,133) from BGP OPEN GR capability) and set default timers (lease=4s, fence_stop=5s, takeover_hold=18s/26s, grant_pin_grace=0s) with fencing-inequality validation
+- Enforce stateless one-time per-boot anchor cooldown (takeover_hold_ms via /run/systemd-pod-mesh/anchor-boot-ready) plus peer-anchor BMP EOR wait before voting, keeping grants, split-voids, and owned-epoch strictly under /run/systemd-pod-mesh
 - Enforce grant-backed 2-of-3 owner liveness, withdrawal-anchored TAKEOVER_HOLD, strict 3-way SPLIT_VOID(e), 0 ms RELEASED(e) handover (removing VOLUNTARY_HANDOVER_HOLD_MS), BindsTo all-members-stopped release, stale RELEASED GC, causal auto-unevict (READY(e' > e_evict) only), and remove new-pod quorum gate
 
 * Tue Dec 22 2026 Elijah Charles <elijah.charles@gmail.com> - 0.3.9-1

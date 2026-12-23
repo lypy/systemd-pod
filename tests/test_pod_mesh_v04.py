@@ -148,18 +148,15 @@ def _setup_bgp_unit(tmp_path: Path, monkeypatch, env_lines: list[str]) -> tuple[
     run_dir = tmp_path / "run"
     usr_dir = tmp_path / "usr"
     state_dir = tmp_path / "state"
-    persist_dir = tmp_path / "persist"
-    for d in (etc_dir, run_dir, usr_dir, state_dir, persist_dir):
+    for d in (etc_dir, run_dir, usr_dir, state_dir):
         d.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(ctl, "UNIT_DIRS", [etc_dir, run_dir, usr_dir])
     monkeypatch.setattr(ctl, "RUN_UNITS_DIR", run_dir)
     monkeypatch.setattr(ctl, "STATE_DIR", state_dir)
-    monkeypatch.setattr(ctl, "PERSIST_DIR", persist_dir)
     monkeypatch.setattr(ctl, "NOTIFY_SOCK", state_dir / "notify.sock")
-    monkeypatch.delenv("POD_MESH_PERSIST_DIR", raising=False)
     lines = ["[Service]", *[f"Environment={ln}" for ln in env_lines]]
     (etc_dir / "pod-bgp.service").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return state_dir, persist_dir
+    return state_dir, state_dir
 
 
 # ---------------------------------------------------------------------------
@@ -388,55 +385,37 @@ def test_option3b_default_timers_and_fencing_inequality(tmp_path: Path, monkeypa
 # 3. Durable anchor vote persistence & post-reboot EOR safety
 # ---------------------------------------------------------------------------
 
-def test_durable_anchor_store_fsync_and_double_vote_guard(tmp_path: Path, monkeypatch):
-    state_dir, persist_dir = _setup_bgp_unit(
+def test_stateless_ephemeral_grants_and_split_voids_in_run(tmp_path: Path, monkeypatch):
+    state_dir, _ = _setup_bgp_unit(
         tmp_path,
         monkeypatch,
         [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
     )
-    fsync_calls: list[int] = []
-    real_fsync = os.fsync
-
-    def _spy_fsync(fd: int) -> None:
-        fsync_calls.append(fd)
-        real_fsync(fd)
-
-    monkeypatch.setattr(ctl.os, "fsync", _spy_fsync)
     events: list[str] = []
 
     def _spy_dgram(msg: str) -> None:
-        # Must already be persisted on disk BEFORE sending BGP datagram!
-        store = ctl.load_anchor_vote_store(persist_dir)
-        assert store.grants.get("pod-mesh-app") == (1, 3)
+        assert (state_dir / "grants" / "pod-mesh-app").is_file()
         events.append(msg)
 
     monkeypatch.setattr(ctl, "_send_notify_dgram", _spy_dgram)
     ctl.cmd_notify("grant", "pod-mesh-app:1:3", str(POD_V6))
-    # File fsync + directory fsync
-    assert len(fsync_calls) >= 2
     assert events == [f"grant pod-mesh-app {POD_V6} 1 3"]
+    assert not list(tmp_path.rglob("anchor-votes.json"))
 
-    # Double-voting for a different slot in the same epoch MUST raise
-    with pytest.raises(ValueError, match="double-vote"):
-        ctl.persist_anchor_grant("pod-mesh-app", 2, 3, persist_dir)
-    # Regressing epoch MUST raise
-    with pytest.raises(ValueError, match="regress"):
-        ctl.persist_anchor_grant("pod-mesh-app", 1, 2, persist_dir)
-    # Idempotent same (slot, epoch) succeeds
-    ctl.persist_anchor_grant("pod-mesh-app", 1, 3, persist_dir)
-
-    # ungrant removes /run/grants/* but NEVER erases durable anchor-votes.json
     monkeypatch.setattr(ctl, "_send_notify_dgram", events.append)
-    ctl.cmd_notify("ungrant", "pod-mesh-app", str(POD_V6))
-    assert not (state_dir / "grants" / "pod-mesh-app").exists()
-    assert ctl.load_anchor_vote_store(persist_dir).grants["pod-mesh-app"] == (1, 3)
+    ctl.cmd_notify("split-void", "pod-mesh-app:2", str(POD_V6))
+    assert (state_dir / "split-voids" / "pod-mesh-app").is_file()
 
-    # owned-epoch survives load_reconciler_state across mesh-bmp restart
+    # Grants, split-voids, and owned-epoch reload from /run across mesh-bmp restarts
     ctl.save_local_owned_epoch("pod-mesh-app", 7, 0)
     reloaded = ctl.load_reconciler_state(10_000)
     assert reloaded.owned_epochs["pod-mesh-app"] == 7
     assert reloaded.persisted_grants["pod-mesh-app"] == (1, 3)
+    assert reloaded.persisted_split_voids["pod-mesh-app"] == 2
 
+    # ungrant deletes the ephemeral grant marker
+    ctl.cmd_notify("ungrant", "pod-mesh-app", str(POD_V6))
+    assert not (state_dir / "grants" / "pod-mesh-app").exists()
 
 def test_anchor_reboot_eor_gate_and_fresh_post_reboot_takeover_hold(tmp_path: Path, monkeypatch):
     _setup_bgp_unit(
@@ -1071,14 +1050,10 @@ def test_marshal_status_and_packaging_040():
 # ---------------------------------------------------------------------------
 
 def test_review1_drain_running_pod_via_reconcile_once_does_not_release_early(tmp_path: Path, monkeypatch):
-    state_dir, persist_dir = _setup_bgp_unit(
+    state_dir, _ = _setup_bgp_unit(
         tmp_path,
         monkeypatch,
-        [
-            f"POD_MESH_SELF_V6={N0}",
-            f"POD_MESH_NODES={N0},{N1},{N2}",
-            f"POD_MESH_PERSIST_DIR={tmp_path / 'persist'}",
-        ],
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
     )
     etc_dir = tmp_path / "etc"
     (etc_dir / "pod-mesh-app.service").write_text(
@@ -1200,28 +1175,23 @@ def test_review4_post_promote_echo_window_does_not_false_release(tmp_path: Path,
     assert dict((u, a) for a, u in p.systemd_actions)["mesh-elect@pod-mesh-app.target"] == "start"
 
 
-def test_review5_custom_persist_dir_on_pod_bgp_unit(tmp_path: Path, monkeypatch):
-    custom_pdir = tmp_path / "custom-persist"
-    default_pdir = tmp_path / "default-persist"
+def test_bootstrap_uses_stateless_run_state_only(tmp_path: Path, monkeypatch):
     state_dir, _ = _setup_bgp_unit(
         tmp_path,
         monkeypatch,
-        [
-            f"POD_MESH_SELF_V6={N0}",
-            f"POD_MESH_NODES={N0},{N1},{N2}",
-            f"POD_MESH_PERSIST_DIR={custom_pdir}",
-        ],
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
     )
-    monkeypatch.setattr(ctl, "PERSIST_DIR", default_pdir)
-    monkeypatch.setattr(ctl, "_send_notify_dgram", lambda _m: None)
-    ctl.cmd_notify("grant", "pod-mesh-app:0:4", str(POD_V6))
-    assert (custom_pdir / "anchor-votes.json").is_file()
-    assert not (default_pdir / "anchor-votes.json").exists()
-
     cfg = ctl.load_mesh_config()
-    st = ctl.load_reconciler_state(1_000, persist_dir=ctl.get_persist_dir(cfg))
-    assert st.persisted_grants["pod-mesh-app"] == (0, 4)
-
+    assert "persist_dir" not in cfg
+    assert not hasattr(ctl, "PERSIST_DIR")
+    assert not hasattr(ctl, "AnchorVoteStore")
+    monkeypatch.setattr(ctl.subprocess, "run", lambda *_a, **_kw: type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+    monkeypatch.setattr(ctl, "sync_mesh_firewall", lambda _cfg: None)
+    monkeypatch.setattr(ctl, "sync_wake_firewall", lambda: None)
+    ctl.cmd_bootstrap()
+    bmp_unit = (tmp_path / "run" / "mesh-bmp.service").read_text(encoding="utf-8")
+    assert f"ReadWritePaths={state_dir}" in bmp_unit.splitlines()
+    assert "/var/lib/systemd-pod-mesh" not in bmp_unit
 
 def test_review6_restore_clear_and_unrelease_gc_with_active_owner(tmp_path: Path, monkeypatch):
     _setup_bgp_unit(
@@ -1352,3 +1322,211 @@ def test_review9_anchor_do_grant_emits_split_void_when_adopting_max_spl(tmp_path
     assert ("split-void", "pod-mesh-app:1") in p.notify_actions
     assert ("grant", "pod-mesh-app:0:2") in p.notify_actions
     assert st.persisted_split_voids["pod-mesh-app"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. Safety & lazy-pod fixes (Fixes A, B, C)
+# ---------------------------------------------------------------------------
+
+def test_stateless_anchor_boot_cooldown_lifecycle(tmp_path: Path, monkeypatch):
+    state_dir, _ = _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    pod = _pod()
+    timing = ctl.TimingConfig(lease_ms=4_000, fence_stop_ms=5_000, takeover_hold_ms=18_000)
+
+    # First boot: records anchor-boot-start and sets deadline = start + 18_000
+    assert ctl.init_anchor_boot_cooldown(1_000, 18_000) == 19_000
+    assert (state_dir / "anchor-boot-start").read_text(encoding="utf-8").strip() == "1000"
+    assert not (state_dir / "anchor-boot-ready").exists()
+
+    # Restart mid-cooldown reuses anchor-boot-start without extending deadline
+    assert ctl.init_anchor_boot_cooldown(10_000, 18_000) == 19_000
+
+    # Anchor refuses ALL voting (including CLAIM_GRANT, SPLIT_VOID, restore, self-grant) during cooldown
+    rules_claim = (
+        [_host_ready(N0), _host_ready(N1), _host_ready(N2)]
+        + _eligible(POD_V6, [N0, N1, N2])
+        + [_pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_INTENT, slot=1, epoch=1)]
+    )
+    st = ctl.ReconcilerState(eor_synced=True, boot_cooldown_until_ms=19_000)
+    p_wait = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_claim, [pod], st, 5_000, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a in ("grant", "ungrant", "split-void") for a, _ in p_wait.notify_actions)
+    assert p_wait.next_wakeup_ms <= 14_000
+    assert st.boot_cooldown_until_ms == 19_000
+
+    # Self-claim + self-grant also blocked while cooling down
+    rules_idle = [_host_ready(N0), _host_ready(N1), _host_ready(N2)] + _eligible(POD_V6, [N0, N1, N2])
+    st_self = ctl.ReconcilerState(eor_synced=True, boot_cooldown_until_ms=19_000)
+    p_self = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_idle, [pod], st_self, 5_000, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a in ("claim", "grant", "announce") for a, _ in p_self.notify_actions)
+
+    # Restore, Split3, and Withdraw also blocked while cooling down
+    st_hold = ctl.ReconcilerState(
+        eor_synced=True,
+        boot_cooldown_until_ms=19_000,
+        persisted_grants={"pod-mesh-app": (0, 1)},
+    )
+    rules_spl3 = (
+        [_host_ready(N0), _host_ready(N1), _host_ready(N2)]
+        + _eligible(POD_V6, [N0, N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=1, epoch=1),
+            _pod_rule(POD_V6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        ]
+    )
+    p_spl3 = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_spl3, [pod], st_hold, 5_000, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a in ("grant", "ungrant", "split-void") for a, _ in p_spl3.notify_actions)
+
+    # Unlocks right at boot_cooldown_until_ms and casts CLAIM_GRANT
+    p_unlock = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_claim, [pod], st, 19_000, timing, node_slots=NODE_SLOTS
+    )
+    assert st.boot_cooldown_until_ms is None
+    assert ("grant", "pod-mesh-app:0:1") in p_unlock.notify_actions or ("grant", "pod-mesh-app:1:1") in p_unlock.notify_actions
+
+    # Once marked ready, subsequent mesh-bmp restarts on the same boot skip cooldown immediately
+    ctl.mark_anchor_boot_ready()
+    assert (state_dir / "anchor-boot-ready").is_file()
+    assert ctl.init_anchor_boot_cooldown(25_000, 18_000) is None
+
+    # Simulated reboot (clearing /run) restarts a fresh full cooldown
+    for child in state_dir.iterdir():
+        if child.is_file():
+            child.unlink()
+    assert ctl.init_anchor_boot_cooldown(500, 18_000) == 18_500
+
+    # Clock/boot mismatch (start > now_ms) resets start to now_ms
+    (state_dir / "anchor-boot-start").write_text("99999", encoding="utf-8")
+    assert ctl.init_anchor_boot_cooldown(600, 18_000) == 18_600
+    assert (state_dir / "anchor-boot-start").read_text(encoding="utf-8").strip() == "600"
+
+    # Zero cooldown skips immediately
+    assert ctl.init_anchor_boot_cooldown(600, 0) is None
+
+def test_fix_b_eor_sync_window_strictly_exceeds_takeover_hold():
+    cfg_2l = {"fanout_triads": 0, "bgp_hold_sec": 6}
+    t_2l = ctl.timing_from_config(cfg_2l)
+    w_2l = ctl.compute_eor_sync_window_ms(cfg_2l)
+    assert w_2l == t_2l.takeover_hold_ms + 6_000
+    assert w_2l > t_2l.takeover_hold_ms
+
+    cfg_3l = {"fanout_triads": 1, "bgp_hold_sec": 6}
+    t_3l = ctl.timing_from_config(cfg_3l)
+    w_3l = ctl.compute_eor_sync_window_ms(cfg_3l)
+    assert w_3l == t_3l.takeover_hold_ms + 6_000
+    assert w_3l > t_3l.takeover_hold_ms
+
+    # Even with tiny bgp_hold_sec=0, fallback stays strictly > takeover_hold_ms (+2s floor)
+    cfg_zero = {"takeover_hold_ms": 18_000, "bgp_hold_sec": 0}
+    assert ctl.compute_eor_sync_window_ms(cfg_zero) == 20_000
+
+    # Verify peer-anchor EOR still unlocks immediately in cmd_bmp source
+    src = (REPO_ROOT / "host" / "usr" / "lib" / "systemd" / "pod-mesh-ctl").read_text(encoding="utf-8")
+    assert "eor_sync_window_ms = compute_eor_sync_window_ms(cfg)" in src
+    assert "bool(eor_peers & peer_anchors)" in src
+
+
+def test_fix_c_paused_auto_unevict_and_token_parsing(tmp_path: Path, monkeypatch):
+    state_dir, _ = _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    ctl._ensure_state_dirs()
+    pod = _pod(masked=True, startup="sleep")
+    timing = ctl.TimingConfig()
+    st = ctl.ReconcilerState(evict_epochs={"pod-mesh-app": 2})
+
+    # Optional trailing 'paused' token parses cleanly in both helpers
+    pfile = state_dir / "auto-unevict" / "pod-mesh-app"
+    pfile.write_text(f"{POD_V6} 2 paused", encoding="utf-8")
+    assert ctl._read_v6_and_epoch(pfile) == (str(POD_V6), 2)
+    assert ctl._read_triple_file(pfile) == (str(POD_V6), 2, 0)
+    assert ctl.load_local_evict_epochs() == {"pod-mesh-app": 2}
+
+    # Paused voluntary eviction auto-unevicts on peer OWNED_PAUSED(e=3 > 2)
+    rules_paused_newer = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED, slot=0, epoch=2),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.OWNED_PAUSED, slot=1, epoch=3),
+        ]
+    )
+    p_ok = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_paused_newer, [pod], st, 1_000, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        paused_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": 2},
+    )
+    assert p_ok.auto_unevict_units == ["pod-mesh-app"]
+
+    # Paused voluntary eviction MUST NOT auto-unevict on stale OWNED_PAUSED(e=2 <= 2)
+    rules_paused_same = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED, slot=0, epoch=2),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.OWNED_PAUSED, slot=1, epoch=2),
+        ]
+    )
+    p_stale = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_paused_same, [pod], st, 1_500, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        paused_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": 2},
+    )
+    assert p_stale.auto_unevict_units == []
+
+    # Non-paused / wake-failure eviction still ignores OWNED_PAUSED(e=3 > 2) (Bug #8 intact)
+    p_wake_fail = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_paused_newer, [pod], st, 2_000, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": 2},
+    )
+    assert p_wake_fail.auto_unevict_units == []
+
+    # cmd_evict writes trailing 'paused' when pod is paused, inactive, and not failed
+    ctl.save_local_owned_epoch("pod-mesh-app", 2, 0)
+    (state_dir / "paused" / "pod-mesh-app").write_text(str(POD_V6), encoding="utf-8")
+    monkeypatch.setattr(ctl, "_resolve_unit_v6", lambda _u: str(POD_V6))
+    monkeypatch.setattr(ctl, "_resolve_bundle_members", lambda _u: [pod])
+    monkeypatch.setattr(ctl, "_outer_unit_active", lambda _u: False)
+    monkeypatch.setattr(ctl, "is_unit_failed_locally", lambda _u: False)
+    monkeypatch.setattr(ctl, "_read_unit_timeout_stop_sec", lambda _u: 30)
+    monkeypatch.setattr(ctl, "cmd_notify", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ctl.subprocess,
+        "run",
+        lambda *_a, **_kw: type("P", (), {"returncode": 0, "stdout": ""})(),
+    )
+    ctl.cmd_evict("pod-mesh-app", sticky=False)
+    assert pfile.read_text(encoding="utf-8").strip() == f"{POD_V6} 2 paused"
+
+    # Active pod eviction must NOT write 'paused'
+    monkeypatch.setattr(ctl, "_outer_unit_active", lambda _u: True)
+    ctl.cmd_evict("pod-mesh-app", sticky=False)
+    assert pfile.read_text(encoding="utf-8").strip() == f"{POD_V6} 2"
+
+    # Stateless packaging checks: no /var/lib/systemd-pod-mesh anywhere
+    postinst = (REPO_ROOT / "packaging" / "scripts" / "postinst.sh").read_text(encoding="utf-8")
+    nfpm = (REPO_ROOT / "packaging" / "nfpm.yaml").read_text(encoding="utf-8")
+    pkgbuild = (REPO_ROOT / "packaging" / "arch" / "PKGBUILD").read_text(encoding="utf-8")
+    spec = (REPO_ROOT / "packaging" / "rpm" / "systemd-pod.spec").read_text(encoding="utf-8")
+    assert "/var/lib/systemd-pod-mesh" not in postinst
+    assert "/var/lib/systemd-pod-mesh" not in nfpm
+    assert "/var/lib/systemd-pod-mesh" not in pkgbuild
+    assert "/var/lib/systemd-pod-mesh" not in spec

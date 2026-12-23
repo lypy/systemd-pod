@@ -1,6 +1,6 @@
 # Clustering and automatic pod failover
 
-`systemd-pod` includes an optional leaderless scheduler (`pod-mesh-ctl`, v0.4.0 causal BGP protocol) for running mobile pods across a cluster of hosts. Each host exchanges node capacity, pod ownership, causal epochs, and anchor votes over its local FRR `bgpd` daemon using MP-BGP IPv6 FlowSpec instead of an external consensus store.
+`systemd-pod` includes an optional stateless leaderless scheduler (`pod-mesh-ctl`) for running mobile pods across a cluster of hosts. Each host exchanges node capacity, pod ownership, causal epochs, and anchor votes over its local FRR `bgpd` daemon using MP-BGP IPv6 FlowSpec, keeping all local runtime state under `/run/systemd-pod-mesh/` with no external consensus store or persistent disk database.
 
 Every host runs the same deterministic placement solver against its local BGP routing table. Voluntary drains and evictions hand over in **0 ms** via explicit `RELEASED(e)` messages, and ungraceful host crashes or partitions are protected by a grant-backed 2-of-3 owner lease and withdrawal-anchored takeover hold-down with BGP Graceful Restart disabled on SAFI 133.
 
@@ -51,7 +51,7 @@ Mount=volume=conf,target=/etc/frr
 Exec=/usr/lib/frr/bgpd -A 127.0.0.1 -f /dev/null
 ```
 
-Reload and restart `pod-bgp.service` on all three hosts so `pod-runtime` composes the mesh peerings (with `graceful-restart-disable` on mesh peer groups), opens TCP port 179 for cluster peers, creates `/var/lib/systemd-pod-mesh/` (`0700`) for durable anchor vote persistence, and starts the local mesh sockets:
+Reload and restart `pod-bgp.service` on all three hosts so `pod-runtime` composes the mesh peerings (with `graceful-restart-disable` on mesh peer groups), opens TCP port 179 for cluster peers, initializes `/run/systemd-pod-mesh/`, and starts the local mesh sockets:
 
 ```sh
 sudo systemctl daemon-reload
@@ -188,13 +188,13 @@ sudo /usr/lib/systemd/pod-runtime mesh-status
 # Machine-readable JSON output (includes grants, split_void, released_by, timers)
 sudo /usr/lib/systemd/pod-runtime mesh-status --json
 
-# Resolved local mesh configuration as JSON (includes fencing_safe and persist_dir)
+# Resolved local mesh configuration as JSON (includes fencing_safe)
 sudo /usr/lib/systemd/pod-runtime mesh-config
 ```
 
 ### Move a pod off a host (`mesh-evict` and `mesh-unevict`)
 
-By default, `mesh-evict` records `evict_epoch` in `/run/systemd-pod-mesh/auto-unevict/<unit>` and automatically unmasks and clears `VETOED` once another live owner reaches **`READY(e')` with `e' > evict_epoch`** (never on `OWNED_PAUSED`, preventing lazy-pod ping-pong). Pass `--sticky` to keep the host evicted until you manually run `mesh-unevict`:
+By default, `mesh-evict` records `evict_epoch` in `/run/systemd-pod-mesh/auto-unevict/<unit>` and automatically unmasks and clears `VETOED` once another live owner reaches **`READY(e')` with `e' > evict_epoch`** (voluntary eviction of an already-paused sleeping pod marks the file with `paused` so it may also auto-unevict on peer `OWNED_PAUSED(e')` with `e' > evict_epoch`). Pass `--sticky` to keep the host evicted until you manually run `mesh-unevict`:
 
 ```sh
 # Veto, stop mesh-elect@<unit>.target (running mesh-pre-withdraw and emitting RELEASED(e)),
@@ -235,15 +235,13 @@ sudo /usr/lib/systemd/pod-runtime mesh-notify undrain-node local
 sudo /usr/lib/systemd/pod-runtime mesh-notify refresh-capacity local
 ```
 
-- **Option 3b (default: `POD_MESH_GRANT_PIN_GRACE_MS=0`)**: always drain the host before restarting `pod-bgp.service` so owned pods release cleanly at 0 ms. If `pod-bgp.service` restarts un-drained, anchors revoke its grants immediately and wait `POD_MESH_TAKEOVER_HOLD_MS` (`18 s` in 2-level / `26 s` in 3-level) before failing over.
-- **Option 3a (optional: `POD_MESH_GRANT_PIN_GRACE_MS > 0`, e.g. `6000`–`8000`)**: anchors hold `CLAIM_GRANT` during a brief `pod-bgp.service` restart before revoking and starting `POD_MESH_TAKEOVER_HOLD_MS`.
-- **`mesh-bmp.service` restarts**: active ownership epochs are saved under `/run/systemd-pod-mesh/owned-epoch/`, so restarting `mesh-bmp.service` alone is hitless and preserves active pods without self-fencing.
+- **Default (`POD_MESH_GRANT_PIN_GRACE_MS=0`)**: drain the host before restarting `pod-bgp.service` so owned pods release cleanly at 0 ms. If `pod-bgp.service` restarts un-drained, anchors revoke its grants immediately and wait `POD_MESH_TAKEOVER_HOLD_MS` (`18 s` in 2-level / `26 s` in 3-level) before failing over.
+- **Optional grant pin grace (`POD_MESH_GRANT_PIN_GRACE_MS > 0`, for example `6000`–`8000`)**: anchors hold `CLAIM_GRANT` briefly across a transient `pod-bgp.service` restart before revoking and starting `POD_MESH_TAKEOVER_HOLD_MS`.
+- **`mesh-bmp.service` restarts**: active ownership epochs, current-boot anchor grants, split-voids, and the per-boot anchor cooldown marker (`anchor-boot-ready`) live under `/run/systemd-pod-mesh/`, so restarting `mesh-bmp.service` alone is hitless, skips the boot cooldown, and preserves active pods without self-fencing.
 
-### Disk-wiped anchor recovery
+### Anchor reboots and stateless recovery
 
-Root anchors persist `grants` and `split_voids` durably in `/var/lib/systemd-pod-mesh/anchor-votes.json` (`POD_MESH_PERSIST_DIR`). On a normal reboot, the anchor waits for BMP `EOR` from a peer anchor (ignoring `mesh-local` EOR, with the fallback deadline armed when the BMP client connects) and never double-votes in a persisted epoch.
-
-If an anchor host is rebuilt or its `/var/lib/systemd-pod-mesh/` directory is wiped, do not let it vote before synchronizing with the surviving anchors: ensure the other 2 anchors are live so `e_max` propagates via BMP `EOR` (or keep the node drained/offline longer than `POD_MESH_TAKEOVER_HOLD_MS`) before allowing it to cast grants.
+Root anchors require no persistent disk database. On each boot (whenever `/run/systemd-pod-mesh/anchor-boot-ready` is absent), a root anchor enforces a one-time cooldown equal to `POD_MESH_TAKEOVER_HOLD_MS` (`18 s` in 2-level / `26 s` in 3-level spillover) **and** waits for BMP `EOR` from a peer anchor (ignoring `mesh-local` EOR, with a fallback deadline of `max(2000, bgp_hold_sec * 1000)` + `takeover_hold_ms` armed when the BMP client connects) before casting `CLAIM_GRANT` or `SPLIT_VOID`. Any pre-reboot owner that relied on the rebooted anchor's grant has already fenced before the anchor casts a new vote, so rebuilt or freshly provisioned anchors are safe automatically.
 
 ### Reload host FRR configuration and firewall rules
 
@@ -257,12 +255,5 @@ sudo /usr/lib/systemd/pod-runtime mesh-reload-frr
 # Re-populate the ip6tables POD-MESH-BGP TCP/179 allowlist chain
 sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 ```
-
-## Upgrading from v0.3.9 to v0.4.0
-
-1. Upgrade `systemd-pod` / `pod-mesh-ctl` on all cluster hosts together (v0.4.0 packs 31-bit epochs into `dstp`/`pktlen`, adds wire states `9..11`, disables GR on mesh peer groups, and omits `(2, 133)` from `mesh-local` GR capabilities).
-2. Remove any obsolete `POD_MESH_LEASE_MS` / `POD_MESH_TAKEOVER_HOLD_MS` overrides that violate the v0.4.0 fencing inequality (`POD_MESH_LEASE_MS` now defaults to `4000`, `POD_MESH_TAKEOVER_HOLD_MS` to `18000` / `26000`).
-3. Ensure `/var/lib/systemd-pod-mesh` (or `POD_MESH_PERSIST_DIR`) is on persistent storage, then run `sudo systemctl restart pod-bgp.service` (draining first under default Option 3b).
-4. Verify `sudo /usr/lib/systemd/pod-runtime mesh-status` reports `Quorum: ACTIVE` and `(OK)` for the timer fencing check.
 
 Continue to [docs/clustering-protocol.md](clustering-protocol.md) for the topology maths, NLRI bit layout, fencing inequality, and full `POD_MESH_*` reference, or return to [README.md](../README.md).
