@@ -1,6 +1,6 @@
-# Architecture and runtime internals
+# Architecture
 
-`systemd-pod` implements an OCI-compatible, [rkt](https://github.com/rkt)-style three-stage pod model on `systemd` and `systemd-nspawn` (`systemd` 252+).
+`systemd-pod` runs OCI containers using a [rkt](https://github.com/rkt)-style three-stage pod model built directly on `systemd` and `systemd-nspawn` (`systemd` 252+).
 
 ## Three-stage lifecycle
 
@@ -22,13 +22,17 @@ flowchart LR
     CAS -->|"app lowerdir"| S2
 ```
 
+- **Stage 0 (Host)**: `pod-<name>.service` runs `pod-runtime execute`, which resolves images, prepares overlays and networking, and launches the pod.
+- **Stage 1 (Pod supervisor)**: `systemd-nspawn` boots a minimal Debian `systemd` instance (PID 1) holding the pod's shared network, volumes, and optional user namespace.
+- **Stage 2 (Applications)**: each container runs as its own `<app>.service` inside Stage 1, with `RootDirectory=`, cgroup limits, and `Security=` hardening applied.
+
 ## Host components
 
 `systemd-pod` installs three host artefacts:
 
-- `/usr/lib/systemd/pod-runtime` handles image bootstrap, OCI import, sealing, garbage collection, command-line compilation, Stage 0 pod startup, and in-pod helper subcommands (`pod-exec` and `pod-enter`).
-- `/usr/lib/systemd/pod-mesh-ctl` is a Python 3 standard-library helper for optional stateless causal MP-BGP SAFI 133 clustering (see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md)). All runtime state (including `owned-epoch/`, `grants/`, `split-voids/`, and per-boot anchor cooldown markers `anchor-boot-start` and `anchor-boot-ready`) lives strictly under `/run/systemd-pod-mesh/` with no persistent disk database, and the `pod-wake0` dummy interface handles same-host lazy-pod wakeups.
-- `10-defaults.conf` (`/usr/lib/systemd/system/pod-.service.d/10-defaults.conf` for packages, or `/etc/systemd/system/pod-.service.d/10-defaults.conf` for manual installs) applies `Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `PrivateMounts=yes`, `RuntimeDirectory=pods/%N`, `Environment=POD_NAME=%N`, and silent `UnregisterMachine` `ExecStartPre=`/`ExecStopPost=` hooks to every `pod-*.service` unit.
+- **`/usr/lib/systemd/pod-runtime`**: builds Stage 1 images, imports or seals OCI images, runs garbage collection, launches pods in Stage 0, and provides the in-pod `pod-exec` and `pod-enter` helpers.
+- **`/usr/lib/systemd/pod-mesh-ctl`**: optional Python 3 helper (standard library only) for BGP-based multi-host failover (see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md)). All runtime state is kept ephemerally in memory and under `/run`, with no disk database.
+- **`10-defaults.conf`**: installed at `/usr/lib/systemd/system/pod-.service.d/10-defaults.conf` (packages) or `/etc/systemd/system/pod-.service.d/10-defaults.conf` (manual installs). It configures every `pod-*.service` unit with `Type=notify`, `Slice=machine.slice`, `Delegate=yes`, `KillMode=mixed`, `PrivateIPC=yes`, `PrivateMounts=yes`, `RuntimeDirectory=pods/%N`, `Environment=POD_NAME=%N`, and `ExecStartPre=`/`ExecStopPost=` hooks that silently clear stale `machined` registrations via `UnregisterMachine`.
 
 ## Image store and extended attributes
 
@@ -46,29 +50,33 @@ Images live as immutable directory trees under `/var/lib/machines/.store/<image>
 | `user.pod.label.revision` | `org.opencontainers.image.revision` label when present |
 | `user.pod.expose` | Comma-separated TCP ports from OCI `ExposedPorts` |
 | `user.pod.volumes` | Comma-separated paths from OCI `Volumes` |
-| `user.pod.entrypoint` | Resolved and systemd-escaped OCI `Entrypoint` used by `Args=` |
-| `user.pod.healthcheck` | Compact JSON OCI `Healthcheck` object used as fallback by `pod-mesh-ctl` |
+| `user.pod.entrypoint` | Resolved and `systemd`-escaped OCI `Entrypoint` used by `Args=` |
+| `user.pod.healthcheck` | Compact JSON OCI `Healthcheck` object used as a fallback health check by `pod-mesh-ctl` |
 
-On ext2/ext3/ext4 filesystems without `ea_inode`, `pod-runtime seal` checks that the combined attribute metadata stays within a 3800-byte inline xattr budget before writing.
+On `ext2`/`ext3`/`ext4` filesystems without `ea_inode`, `pod-runtime seal` checks that the combined metadata fits within a 3800-byte inline extended-attribute budget before writing.
 
 ## Networking and port publishing
 
-- VLAN-only interfaces and event-driven netns setup: `Net=` / `--net=<id>:<k=v,...>` accepts `kind=vlan` only. Stage 0 and Stage 1 wait for netlink `ip monitor link` events rather than polling `/sys/class/net` with `sleep`, and `UserNS=pick` coordinates interface movement and `Publish=` proxy attachment through a dual-FIFO netns rendezvous (`/run/pod-netns-sync/ready.fifo` and `done.fifo`).
-- `JoinsNamespaceOf=` under `UserNS=pick`: when `UserNS=pick` runs without `Net=private`, `Net=<id>:...`, or `Sysctl=`, `pod-runtime` does not pass `--private-network` to `systemd-nspawn`, preserving joined host unit network namespaces.
-- Stage 1 `systemd-networkd` gating: Stage 1 masks `systemd-networkd.service` and `systemd-networkd.socket` in host-network or `Net=<id>:...` pods. In private-network pods without `Net=<id>:...`, Stage 1 enables `systemd-networkd` with `DefaultDependencies=no` drop-ins and bind-mounts `/etc/resolv.conf` read-only into Stage 2 only when `.network` or `.netdev` files exist in `/etc/systemd/network` (baked into Stage 1 or host-bound).
-- TCP port publishing (`Publish=` / `--publish=`): Stage 0 launches `/usr/bin/systemd-socket-activate` in the host network namespace (`/proc/1/ns/net`), which invokes `/lib/systemd/systemd-socket-proxyd` inside the pod network namespace targeting `127.0.0.1:<cport>`. Under `UserNS=pick`, a Stage 0 watcher locates the Stage 1 network namespace before spawning the proxy. Because proxies run inside the pod service cgroup (`KillMode=mixed`), stopping `pod-<name>.service` closes every listening socket without transient host unit files. UDP publishing is unsupported.
+- **802.1Q VLAN interfaces**: `Net=<id>:<k=v,...>` (`--net=`) supports `kind=vlan` subinterfaces. Interface creation and namespace hand-off are event-driven (using `ip monitor link` and synchronised namespace setup under `UserNS=pick`) rather than polling with fixed sleeps, keeping startup fast and deterministic.
+- **Joined host network namespaces**: when `UserNS=pick` is used without `Net=private`, `Net=<id>:...`, or `Sysctl=`, `pod-runtime` omits `--private-network` so `JoinsNamespaceOf=` continues to share another host unit's network namespace.
+- **In-pod `systemd-networkd`**: Stage 1 masks `systemd-networkd` in host-network and VLAN pods. In `Net=private` pods without `Net=<id>:...`, Stage 1 enables `systemd-networkd` only when `.network` or `.netdev` files exist in `/etc/systemd/network` (baked into Stage 1 or host-bound), and shares `/etc/resolv.conf` read-only with Stage 2 apps.
+- **TCP port publishing (`Publish=` / `--publish=`)**: Stage 0 binds the host port with `systemd-socket-activate` and forwards connections into the pod loopback (`127.0.0.1:<cport>`) using `systemd-socket-proxyd` (supporting both `UserNS=no` and `UserNS=pick`). Because each proxy runs inside the pod service cgroup (`KillMode=mixed`), stopping `pod-<name>.service` closes every listening socket cleanly without leaving transient host units behind. UDP publishing is unsupported.
 
 ## Stage 2 isolation and OCI alignment
 
-- Baseline seccomp filtering: `Security=baseline` applies `SystemCallArchitectures=native`, `SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap`, and `SystemCallErrorNumber=EPERM` to Stage 2 services. `hardened` adds `NoNewPrivileges=yes`, kernel/clock/control-group/namespace protections, `@mount` filtering, and `~CAP_SYS_PTRACE`. `strict` enables `UserNS=pick` by default, `ProtectSystem=strict`, `ProtectHome=read-only`, `ProtectKernelTunables=yes`, address family restrictions, and an empty capability bounding set unless overridden with `AppCaps=`.
-- Filesystem parity across `UserNS=no` and `UserNS=pick`: Stage 1 generates `/etc/hosts` (including `127.0.1.1 <hostname>`) and copies it into every Stage 2 rootfs. Stage 2 containers inherit Stage 1's masked `/proc`, read-only `/sys`, shared `/dev/shm`, and `/dev/net/tun` when present on the host. Each application receives a per-app `/run` tmpfs seeded from the image's `/run` directory skeleton and `systemd-tmpfiles --create` when `tmpfiles.d` files exist.
-- Explicit `Hostname=`: when `Hostname=` (`--hostname=`) is set, Stage 2 keeps `ProtectHostname=yes` and skips `pod-stage2-post@<app>.service` so the explicit hostname is not overwritten with the Stage 2 `InvocationID`.
-- OCI `VOLUME` paths under read-only roots: when `ReadOnly=yes` or `Security=strict` is active, any path in `user.pod.volumes` not bound by a user `Mount=` or `Bind=` receives `ReadWritePaths=-<path>`, allowing writes into the ephemeral Stage 2 overlay upper layer while preserving image ownership and initial files.
+- **Security presets (`Security=`)**:
+  - `baseline` (default): applies `SystemCallArchitectures=native`, `SystemCallErrorNumber=EPERM`, and a seccomp deny list (`~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap`).
+  - `hardened`: adds `NoNewPrivileges=yes`, kernel/clock/cgroup/namespace protections (`ProtectKernelModules=`, `ProtectKernelLogs=`, `ProtectControlGroups=`, `ProtectClock=`, `RestrictSUIDSGID=`, `RestrictNamespaces=`, `LockPersonality=`), `@mount` filtering, and drops `CAP_SYS_PTRACE` (unless `AppCaps=` is set).
+  - `strict`: enables `UserNS=pick` by default when set at pod level, enforces read-only root and home (`ProtectSystem=strict`, `ProtectHome=read-only`, ephemeral `/tmp`), sets `ProtectKernelTunables=yes`, restricts address families (`AF_UNIX AF_INET AF_INET6 AF_NETLINK`), enables `PrivateDevices=yes` (under `UserNS=no`), and clears capabilities unless overridden with `AppCaps=`.
+- **Consistent filesystem environment (`UserNS=no` and `UserNS=pick`)**: Stage 1 generates `/etc/hosts` (including `127.0.1.1 <hostname>`) for every container, and each Stage 2 app inherits the pod's masked `/proc`, read-only `/sys`, shared `/dev/shm`, and `/dev/net/tun` when present on the host.
+- **Per-application `/run` tmpfs**: each container gets a writable `/run` tmpfs initialised from the image's `/run` directory skeleton and any `tmpfiles.d` rules.
+- **Explicit `Hostname=` preservation**: when `Hostname=` (`--hostname=`) is set, Stage 2 keeps `ProtectHostname=yes` and preserves that hostname rather than replacing it with the pod's `InvocationID`.
+- **Writable OCI `VOLUME` paths under read-only roots**: when `ReadOnly=yes` or `Security=strict` is active, any path listed in `user.pod.volumes` not already bound by `Mount=` or `Bind=` receives `ReadWritePaths=-<path>`, allowing writes into the ephemeral Stage 2 overlay while preserving image files and ownership.
 
 ## Logging and `/dev/stdout` bridging
 
-Each pod runs an inner `systemd-journald` instance configured with `Storage=volatile`, `RuntimeMaxUse=64M`, and `RuntimeMaxFileSize=8M` under `/run/log/journal`.
+Each pod runs an inner `systemd-journald` instance under `/run/log/journal` with `Storage=volatile`, `RuntimeMaxUse=64M`, and `RuntimeMaxFileSize=8M` (configurable via `Journal=`, while `Storage=volatile` stays locked).
 
-Some OCI images (for example, `nginx` or `httpd`) open `/dev/stdout` or `/dev/stderr` by path, which fails with `ENXIO` on a `journald` stream socket. During `pod-runtime seal` and `pod-runtime import`, `pod-runtime` scans symlinks and configuration files for references to `/dev/stdout`, `/dev/stderr`, or `/proc/*/fd/[12]` and injects `pod-stdio@%N.service` into `user.pod.unit`, creating a per-application FIFO bridge to `systemd-journald` tagged with `POD_UNIT=<pod>`.
+Some applications (for example, `nginx` or `httpd`) open `/dev/stdout` or `/dev/stderr` by path, which fails with `ENXIO` on a `journald` stream socket. To handle this cleanly, `pod-runtime import` wires up a per-application FIFO bridge (`pod-stdio@%N.service`) to `systemd-journald` automatically, and `pod-runtime seal` injects it whenever it detects symlinks or configuration references to `/dev/stdout`, `/dev/stderr`, or `/proc/*/fd/[12]`. Journal entries from both the application and bridge are tagged with `POD_UNIT=<pod>`.
 
 Return to [README.md](../README.md) or view [docs/reference.md](reference.md).

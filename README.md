@@ -7,7 +7,7 @@
 Download the `.deb` (Debian or Ubuntu) or `.rpm` (Fedora or RHEL-compatible) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases):
 
 ```sh
-# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.4.0)
+# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.4.1)
 curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod_<version>_all.deb"
 sudo apt-get update
 sudo apt-get install -y "./systemd-pod_<version>_all.deb"
@@ -130,14 +130,14 @@ sudo /usr/lib/systemd/pod-runtime gc
 
 ## Capabilities and further reading
 
-- Networking and port publishing support host networking, private loopback namespaces with TCP `Publish=` forwarding, 802.1Q VLAN subinterfaces, and optional in-pod `systemd-networkd` configuration.
-- Isolation presets (`baseline`, `hardened`, and `strict`), read-only root filesystems with automatic OCI `VOLUME` write paths, and `UserNS=pick` unprivileged UID mapping are built into `[X-Pod]` and `pod-runtime execute`.
-- Local root filesystems can be sealed into the image store with `pod-runtime seal` without an OCI registry.
-- Multi-host failover across clusters of three or more hosts is available through the optional `pod-mesh-ctl` stateless causal BGP scheduler without an external consensus database, including 0 ms voluntary `RELEASED(e)` handover, per-boot anchor cooldown safety, and socket-activated lazy pods (`POD_MESH_STARTUP=sleep`).
+- **Networking and port publishing**: use host networking, private network namespaces with TCP `Publish=` forwarding, 802.1Q VLAN interfaces, or custom in-pod `systemd-networkd` configuration.
+- **Security and isolation**: choose between `baseline`, `hardened`, and `strict` presets, read-only root filesystems (with OCI `VOLUME` directories kept writable), and unprivileged UID mapping (`UserNS=pick`).
+- **Registry-free local images**: seal any local root filesystem directory straight into the image store with `pod-runtime seal`.
+- **Multi-host failover**: optional BGP clustering (`pod-mesh-ctl`) provides automatic failover across three or more hosts with no external database, alongside immediate planned handovers and on-demand sleeping pods that wake on incoming traffic.
 
-| Document | Contents |
+| Document | When to read it |
 | --- | --- |
-| [docs/reference.md](docs/reference.md) | Unified `[X-Pod]` and `pod-runtime execute` option reference, `init-stage1`/`import`/`seal`/`gc` commands, manual installation, and manual Stage 1 builds |
-| [docs/architecture.md](docs/architecture.md) | Three-stage lifecycle diagram, image store and `user.pod.*` metadata layout, `10-defaults.conf`, security and filesystem isolation, port publishing, and logging mechanics |
-| [docs/clustering.md](docs/clustering.md) | Optional multi-host clustering quickstart, FRR `pod-bgp.service` setup, adding or draining nodes, `pod-bgp.service` restarts, anchor reboot cooldown, and day-2 operations |
-| [docs/clustering-protocol.md](docs/clustering-protocol.md) | Triad spillover topology, BGP SAFI 1 versus SAFI 133 routing domains, BMP trigger loop, 31-bit bit-packed NLRI layout, fencing inequality, all `POD_MESH_*` environment variables, persistence paths, generated units, and wire states (`1..11`) |
+| [docs/reference.md](docs/reference.md) | Looking up `[X-Pod]` keys, `pod-runtime` CLI commands and flags, manual installation from git, or custom Stage 1 image builds |
+| [docs/architecture.md](docs/architecture.md) | Understanding the three-stage pod lifecycle, image store layout, security presets, port publishing, and container logging |
+| [docs/clustering.md](docs/clustering.md) | Setting up multi-host failover across three or more hosts, moving or draining workloads, configuring sleeping pods, and running day-2 cluster operations |
+| [docs/clustering-protocol.md](docs/clustering-protocol.md) | Diving into the BGP failover protocol, routing domains, fencing rules, `POD_MESH_*` environment variables, and generated cluster units |

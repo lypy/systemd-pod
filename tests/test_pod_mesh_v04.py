@@ -1040,9 +1040,10 @@ def test_marshal_status_and_packaging_040():
 
     pkgbuild = (REPO_ROOT / "packaging" / "arch" / "PKGBUILD").read_text(encoding="utf-8")
     spec = (REPO_ROOT / "packaging" / "rpm" / "systemd-pod.spec").read_text(encoding="utf-8")
-    assert "pkgver=0.4.0" in pkgbuild
-    assert "Version:        0.4.0" in spec
-    assert "0.4.0-1" in spec
+    assert "pkgver=0.4.1" in pkgbuild
+    assert "Version:        0.4.1" in spec
+    assert "0.4.1-1" in spec
+    assert "candidate" not in spec.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -1499,7 +1500,7 @@ def test_fix_c_paused_auto_unevict_and_token_parsing(tmp_path: Path, monkeypatch
     )
     assert p_wake_fail.auto_unevict_units == []
 
-    # cmd_evict writes trailing 'paused' when pod is paused, inactive, and not failed
+    # cmd_evict writes trailing 'owner paused' when owned pod is paused, inactive, and not failed
     ctl.save_local_owned_epoch("pod-mesh-app", 2, 0)
     (state_dir / "paused" / "pod-mesh-app").write_text(str(POD_V6), encoding="utf-8")
     monkeypatch.setattr(ctl, "_resolve_unit_v6", lambda _u: str(POD_V6))
@@ -1514,12 +1515,35 @@ def test_fix_c_paused_auto_unevict_and_token_parsing(tmp_path: Path, monkeypatch
         lambda *_a, **_kw: type("P", (), {"returncode": 0, "stdout": ""})(),
     )
     ctl.cmd_evict("pod-mesh-app", sticky=False)
-    assert pfile.read_text(encoding="utf-8").strip() == f"{POD_V6} 2 paused"
+    assert pfile.read_text(encoding="utf-8").strip() == f"{POD_V6} 2 owner paused"
 
-    # Active pod eviction must NOT write 'paused'
+    # Active owned pod eviction writes 'owner' without 'paused'
     monkeypatch.setattr(ctl, "_outer_unit_active", lambda _u: True)
     ctl.cmd_evict("pod-mesh-app", sticky=False)
-    assert pfile.read_text(encoding="utf-8").strip() == f"{POD_V6} 2"
+    assert pfile.read_text(encoding="utf-8").strip() == f"{POD_V6} 2 owner"
+
+    # Non-owner standby eviction writes neither 'owner' nor 'paused'
+    ctl.clear_local_owned_epoch("pod-mesh-app")
+    (state_dir / "paused" / "pod-mesh-app").unlink(missing_ok=True)
+    monkeypatch.setattr(ctl, "_outer_unit_active", lambda _u: False)
+    ctl.cmd_evict("pod-mesh-app", sticky=False)
+    assert pfile.read_text(encoding="utf-8").strip() == str(POD_V6)
+
+    # Arbitrary flag order & legacy token formats all parse cleanly
+    for content, expected_ep in (
+        (f"{POD_V6}", 0),
+        (f"{POD_V6} 5", 5),
+        (f"{POD_V6} 5 paused", 5),
+        (f"{POD_V6} 5 owner", 5),
+        (f"{POD_V6} 5 owner paused", 5),
+        (f"{POD_V6} 5 paused owner", 5),
+    ):
+        pfile.write_text(content, encoding="utf-8")
+        assert ctl._read_v6_and_epoch(pfile) == (str(POD_V6), expected_ep)
+        assert ctl._read_triple_file(pfile) == (str(POD_V6), expected_ep, 0)
+    pfile.write_text(f"{POD_V6} 1 5 owner paused", encoding="utf-8")
+    assert ctl._read_v6_and_epoch(pfile) == (str(POD_V6), 5)
+    assert ctl._read_triple_file(pfile) == (str(POD_V6), 1, 5)
 
     # Stateless packaging checks: no /var/lib/systemd-pod-mesh anywhere
     postinst = (REPO_ROOT / "packaging" / "scripts" / "postinst.sh").read_text(encoding="utf-8")
@@ -1530,3 +1554,561 @@ def test_fix_c_paused_auto_unevict_and_token_parsing(tmp_path: Path, monkeypatch
     assert "/var/lib/systemd-pod-mesh" not in nfpm
     assert "/var/lib/systemd-pod-mesh" not in pkgbuild
     assert "/var/lib/systemd-pod-mesh" not in spec
+
+
+# ---------------------------------------------------------------------------
+# 11. v0.4.1 stateless protocol fixes (grant adoption, amnesia recovery, BindsTo)
+# ---------------------------------------------------------------------------
+
+def test_v041_fix1_rolling_anchor_reboot_grant_adoption_and_unrelease_gc(tmp_path: Path, monkeypatch):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N1}", f"POD_MESH_NODES={N0},{N1},{N2},{N3}"],
+    )
+    pod = _pod()
+    timing = ctl.TimingConfig(lease_ms=4_000, fence_stop_ms=5_000, takeover_hold_ms=18_000)
+
+    # N0 is healthy READY(1) backed by 2-of-3 {N0, N2}; N1 just rebooted (wiped /run state)
+    rules_post_n1_reboot = (
+        _base_hosts([N0, N1, N2, N3])
+        + _eligible(POD_V6, [N0, N1, N2, N3])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.READY, slot=0, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+            _pod_rule(POD_V6, N2, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+            _pod_rule(POD_V6, N3, ctl.PodWireState.RELEASED, slot=3, epoch=1),
+        ]
+    )
+
+    # While N1 is still cooling down or awaiting EOR, it must NOT adopt (0, 1)
+    st_n1 = ctl.ReconcilerState(
+        eor_synced=False,
+        boot_cooldown_until_ms=20_000,
+        grant_pin_ms={"pod-mesh-app": 1_000},
+        ungraceful_lost_ms={"pod-mesh-app": 1_000},
+    )
+    p_no_eor = ctl.compute_reconcile_plan(
+        N1, ANCHORS, rules_post_n1_reboot, [pod], st_n1, 5_000, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a == "grant" for a, _ in p_no_eor.notify_actions)
+    assert "pod-mesh-app" not in st_n1.persisted_grants
+
+    st_n1.eor_synced = True
+    p_cooling = ctl.compute_reconcile_plan(
+        N1, ANCHORS, rules_post_n1_reboot, [pod], st_n1, 19_999, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a == "grant" for a, _ in p_cooling.notify_actions)
+
+    # Once cooldown + EOR finish, N1 adopts active owner (0, 1) -> restores 3-of-3 redundancy!
+    p_adopt = ctl.compute_reconcile_plan(
+        N1, ANCHORS, rules_post_n1_reboot, [pod], st_n1, 20_000, timing, node_slots=NODE_SLOTS
+    )
+    assert ("grant", "pod-mesh-app:0:1") in p_adopt.notify_actions
+    assert st_n1.persisted_grants["pod-mesh-app"] == (0, 1)
+    assert st_n1.advertised_grants["pod-mesh-app"] == (0, 1)
+    assert "pod-mesh-app" not in st_n1.grant_pin_ms
+    assert "pod-mesh-app" not in st_n1.ungraceful_lost_ms
+
+    # With N1's adopted grant on wire, spoke N3's stale RELEASED(3, 1) GC unblocks!
+    rules_3of3 = rules_post_n1_reboot + [
+        _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+    ]
+    st_n3 = ctl.ReconcilerState(released_epochs={"pod-mesh-app": 1})
+    p_gc = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_3of3, [pod], st_n3, 21_000, timing, node_slots=NODE_SLOTS, active_units=set()
+    )
+    assert ("unrelease", "pod-mesh-app:3:1") in p_gc.notify_actions
+
+    # Rolling reboot step 2: N2 now reboots -> N0 STILL holds 2-of-3 grants {N0, N1} and NEVER fences!
+    rules_n2_down = (
+        _base_hosts([N0, N1, N3])
+        + _eligible(POD_V6, [N0, N1, N3])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.READY, slot=0, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+        ]
+    )
+    st_n0 = ctl.ReconcilerState(
+        owned_epochs={"pod-mesh-app": 1},
+        persisted_grants={"pod-mesh-app": (0, 1)},
+        advertised_grants={"pod-mesh-app": (0, 1)},
+    )
+    p_n0_t1 = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_n2_down, [pod], st_n0, 22_000, timing,
+        node_slots=NODE_SLOTS, active_units={"pod-mesh-app"},
+    )
+    p_n0_t2 = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_n2_down, [pod], st_n0, 30_000, timing,
+        node_slots=NODE_SLOTS, active_units={"pod-mesh-app"},
+    )
+    assert p_n0_t1.fence_units == []
+    assert p_n0_t2.fence_units == []
+    assert "pod-mesh-app" not in st_n0.bundle_lease_lost_ms
+    assert dict((u, a) for a, u in p_n0_t2.systemd_actions)["mesh-elect@pod-mesh-app.target"] == "start"
+
+    # Stale-epoch anchor (persisted (2, 1)) healing into active owner (0, 2) with SPLIT_VOID(1)
+    # adopts both SPLIT_VOID(1) and CLAIM_GRANT(0, 2) and clears stale grant_hold_ms
+    st_stale = ctl.ReconcilerState(
+        persisted_grants={"pod-mesh-app": (2, 1)},
+        advertised_grants={},
+        grant_hold_ms={"pod-mesh-app": 1_000},
+    )
+    rules_ep2 = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N0, N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.READY, slot=0, epoch=2),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=2),
+            _pod_rule(POD_V6, N2, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=2),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.SPLIT_VOID, slot=0, epoch=1),
+        ]
+    )
+    p_up = ctl.compute_reconcile_plan(
+        N1, ANCHORS, rules_ep2, [pod], st_stale, 25_000, timing, node_slots=NODE_SLOTS
+    )
+    assert ("split-void", "pod-mesh-app:1") in p_up.notify_actions
+    assert ("grant", "pod-mesh-app:0:2") in p_up.notify_actions
+    assert st_stale.persisted_grants["pod-mesh-app"] == (0, 2)
+    assert st_stale.persisted_split_voids["pod-mesh-app"] == 1
+    assert "pod-mesh-app" not in st_stale.grant_hold_ms
+
+
+def test_v041_fix1_grant_adoption_negative_safety_guards(tmp_path: Path, monkeypatch):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N1}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    pod = _pod()
+    timing = ctl.TimingConfig()
+
+    # 1. Only 1-of-3 anchor holds (0, 1) -> MUST refuse to adopt!
+    rules_1of3 = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N0, N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.READY, slot=0, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+        ]
+    )
+    st_1 = ctl.ReconcilerState()
+    p_1 = ctl.compute_reconcile_plan(
+        N1, ANCHORS, rules_1of3, [pod], st_1, 1_000, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a == "grant" for a, _ in p_1.notify_actions)
+    assert "pod-mesh-app" not in st_1.persisted_grants
+
+    # 2. Winner is vetoed or drained -> MUST refuse to adopt even with 2-of-3 grants!
+    rules_base_2of3 = rules_1of3 + [
+        _pod_rule(POD_V6, N2, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+    ]
+    for extra in (
+        [_pod_rule(POD_V6, N0, ctl.PodWireState.VETOED, slot=0, epoch=1)],
+        [_host_drained(N0)],
+        [_pod_rule(POD_V6, N0, ctl.PodWireState.STOPPED)],
+        [_pod_rule(POD_V6, N0, ctl.PodWireState.RELEASED, slot=0, epoch=1)],
+    ):
+        st_bad = ctl.ReconcilerState()
+        p_bad = ctl.compute_reconcile_plan(
+            N1, ANCHORS, rules_base_2of3 + extra, [pod], st_bad, 1_000, timing, node_slots=NODE_SLOTS
+        )
+        assert not any(a == "grant" for a, _ in p_bad.notify_actions)
+        assert "pod-mesh-app" not in st_bad.persisted_grants
+
+    # 3. Same-epoch persisted grant for different slot (per-boot single-vote guard) -> MUST refuse!
+    st_same_ep = ctl.ReconcilerState(
+        persisted_grants={"pod-mesh-app": (2, 1)},
+        advertised_grants={"pod-mesh-app": (2, 1)},
+    )
+    p_same = ctl.compute_reconcile_plan(
+        N1, ANCHORS, rules_base_2of3, [pod], st_same_ep, 1_000, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a == "grant" for a, _ in p_same.notify_actions)
+    assert st_same_ep.persisted_grants["pod-mesh-app"] == (2, 1)
+
+    # 4. Persisted split_void >= winner_ep -> MUST refuse!
+    st_sv = ctl.ReconcilerState(persisted_split_voids={"pod-mesh-app": 1})
+    p_sv = ctl.compute_reconcile_plan(
+        N1, ANCHORS, rules_base_2of3, [pod], st_sv, 1_000, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a == "grant" for a, _ in p_sv.notify_actions)
+    assert "pod-mesh-app" not in st_sv.persisted_grants
+
+    # 5. Another anchor advertises a higher-epoch grant (> winner_ep) -> MUST refuse!
+    rules_higher = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N0, N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.READY, slot=0, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+            _pod_rule(POD_V6, N2, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=2),
+        ]
+    )
+    st_hi = ctl.ReconcilerState()
+    p_hi = ctl.compute_reconcile_plan(
+        N1, ANCHORS, rules_higher, [pod], st_hi, 1_000, timing, node_slots=NODE_SLOTS
+    )
+    assert not any(a == "grant" for a, _ in p_hi.notify_actions)
+    assert "pod-mesh-app" not in st_hi.persisted_grants
+
+
+@pytest.mark.parametrize("evict_ep", [1, 5])
+def test_v041_fix2_three_anchor_amnesia_epoch_reset_auto_unevict_and_unrelease_gc(
+    tmp_path: Path, monkeypatch, evict_ep: int
+):
+    state_dir, _ = _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N3}", f"POD_MESH_NODES={N0},{N1},{N2},{N3}"],
+    )
+    etc_dir = tmp_path / "etc"
+    (etc_dir / "pod-mesh-app.service").write_text(
+        f"[Service]\nEnvironment=POD_MESH_V6={POD_V6}\n", encoding="utf-8"
+    )
+    ctl._ensure_state_dirs()
+    pod = _pod(masked=True, startup="sleep")
+    timing = ctl.TimingConfig()
+
+    # Spoke N3 was evicted as active owner at evict_ep (1 or 5), partitioned while all 3 anchors
+    # rebooted and reset to epoch 1, granting (0, 1) to N0 -> N0 reaches READY(1).
+    rules_1of3 = (
+        _base_hosts([N0, N1, N2, N3])
+        + _eligible(POD_V6, [N0, N1, N2])
+        + [
+            _pod_rule(POD_V6, N3, ctl.PodWireState.VETOED, slot=3, epoch=evict_ep),
+            _pod_rule(POD_V6, N3, ctl.PodWireState.RELEASED, slot=3, epoch=evict_ep),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.READY, slot=0, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+        ]
+    )
+    # 1-of-3 grant is NOT enough for epoch-reset auto-unevict or unrelease GC
+    st = ctl.ReconcilerState(evict_epochs={"pod-mesh-app": evict_ep}, released_epochs={"pod-mesh-app": evict_ep})
+    p_1of3 = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_1of3, [pod], st, 1_000, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        owner_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": evict_ep},
+        active_units=set(),
+    )
+    assert p_1of3.auto_unevict_units == []
+    assert not any(a == "unrelease" for a, _ in p_1of3.notify_actions)
+
+    # Exact-epoch mismatch (peer READY(1) vs 2-of-3 grants at epoch 2) -> does NOT match epoch-1 branch
+    rules_ep_mismatch = rules_1of3 + [
+        _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=2),
+        _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=2),
+    ]
+    p_mis = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_ep_mismatch, [pod], st, 1_500, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        owner_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": evict_ep},
+        active_units=set(),
+    )
+    assert p_mis.auto_unevict_units == []
+
+    # 2-of-3 live CLAIM_GRANT(0, 1) with N2 offline -> auto-unevicts, but unrelease GC waits for all 3 anchors!
+    rules_2of3_n2_off = (
+        _base_hosts([N0, N1, N3])
+        + _eligible(POD_V6, [N0, N1])
+        + [
+            _pod_rule(POD_V6, N3, ctl.PodWireState.VETOED, slot=3, epoch=evict_ep),
+            _pod_rule(POD_V6, N3, ctl.PodWireState.RELEASED, slot=3, epoch=evict_ep),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.READY, slot=0, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+        ]
+    )
+    p_2of3 = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_2of3_n2_off, [pod], st, 2_000, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        owner_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": evict_ep},
+        active_units=set(),
+    )
+    assert p_2of3.auto_unevict_units == ["pod-mesh-app"]
+    assert not any(a == "unrelease" for a, _ in p_2of3.notify_actions)
+
+    # All 3 anchors live, but N2 still grants N3 (self slot) -> unrelease GC MUST NOT fire
+    rules_self_grant = rules_1of3 + [
+        _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+        _pod_rule(POD_V6, N2, ctl.PodWireState.CLAIM_GRANT, slot=3, epoch=1),
+    ]
+    p_self_g = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_self_grant, [pod], st, 2_500, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        owner_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": evict_ep},
+        active_units=set(),
+    )
+    assert not any(a == "unrelease" for a, _ in p_self_g.notify_actions)
+
+    # All 3 anchors live AND all 3 grant slot 0 (!= 3) at epoch 1 -> BOTH auto-unevict AND unrelease GC fire!
+    rules_all3 = rules_1of3 + [
+        _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+        _pod_rule(POD_V6, N2, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=1),
+    ]
+    p_all3 = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_all3, [pod], st, 3_000, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        owner_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": evict_ep},
+        active_units=set(),
+    )
+    assert p_all3.auto_unevict_units == ["pod-mesh-app"]
+    assert ("unrelease", f"pod-mesh-app:3:{evict_ep}") in p_all3.notify_actions
+
+    # End-to-end reconcile_once parses "<v6> <ep> owner" (and paused+owner in reverse order) cleanly
+    (state_dir / "auto-unevict" / "pod-mesh-app").write_text(
+        f"{POD_V6} {evict_ep} owner", encoding="utf-8"
+    )
+    (state_dir / "vetoed" / "pod-mesh-app").write_text(
+        f"{POD_V6} 3 {evict_ep}", encoding="utf-8"
+    )
+    (state_dir / "released" / "pod-mesh-app").write_text(
+        f"{POD_V6} 3 {evict_ep}", encoding="utf-8"
+    )
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ({}, rules_all3))
+    monkeypatch.setattr(ctl, "discover_all_mesh_pods", lambda: [pod])
+    monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: set())
+    dgrams: list[str] = []
+    monkeypatch.setattr(ctl, "_send_notify_dgram", dgrams.append)
+    monkeypatch.setattr(
+        ctl.subprocess,
+        "run",
+        lambda *_a, **_kw: type("P", (), {"returncode": 0, "stdout": ""})(),
+    )
+    st_ro = ctl.ReconcilerState(released_epochs={"pod-mesh-app": evict_ep})
+    ctl.reconcile_once(st_ro)
+    assert not (state_dir / "auto-unevict" / "pod-mesh-app").exists()
+    assert f"unveto pod-mesh-app {POD_V6} 3 {evict_ep}" in dgrams
+    assert f"unrelease pod-mesh-app {POD_V6} 3 {evict_ep}" in dgrams
+
+
+def test_v041_fix2_negative_standby_evict_and_active_evict_paused_peer(tmp_path: Path, monkeypatch):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    pod = _pod(masked=True, startup="sleep")
+    timing = ctl.TimingConfig()
+
+    # 1. Standby non-owner eviction at e=1 MUST NOT falsely auto-unevict on pre-existing READY(1)
+    #    peer even when peer N1 holds 2-of-3 live CLAIM_GRANT(1, 1)!
+    rules_ready_ep1 = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED, slot=0, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.READY, slot=1, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=1, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=1, epoch=1),
+        ]
+    )
+    st_standby = ctl.ReconcilerState(evict_epochs={"pod-mesh-app": 1})
+    p_standby = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_ready_ep1, [pod], st_standby, 1_000, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        owner_auto_unevict_units=set(),  # non-owner standby eviction!
+        evict_epochs={"pod-mesh-app": 1},
+        active_units=set(),
+    )
+    assert p_standby.auto_unevict_units == []
+
+    # 2. Active owner eviction MUST STILL ignore OWNED_PAUSED(1) even with 2-of-3 grants (Bug #8 intact!)
+    rules_paused_ep1 = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED, slot=0, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.OWNED_PAUSED, slot=1, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=1, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=1, epoch=1),
+        ]
+    )
+    st_active = ctl.ReconcilerState(evict_epochs={"pod-mesh-app": 1})
+    p_active_paused = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_paused_ep1, [pod], st_active, 2_000, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        paused_auto_unevict_units=set(),
+        owner_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": 1},
+        active_units=set(),
+    )
+    assert p_active_paused.auto_unevict_units == []
+
+    # 3. Paused owner eviction DOES auto-unevict on peer OWNED_PAUSED(1) with 2-of-3 grants after epoch reset
+    p_paused_owner = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_paused_ep1, [pod], st_active, 2_500, timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-app"},
+        paused_auto_unevict_units={"pod-mesh-app"},
+        owner_auto_unevict_units={"pod-mesh-app"},
+        evict_epochs={"pod-mesh-app": 1},
+        active_units=set(),
+    )
+    assert p_paused_owner.auto_unevict_units == ["pod-mesh-app"]
+
+
+@pytest.mark.parametrize("evict_target", ["pod-mesh-root", "pod-mesh-child"])
+def test_v041_fix3_bindsto_sleeping_bundle_cmd_evict_root_and_child_auto_unevict(
+    tmp_path: Path, monkeypatch, evict_target: str
+):
+    state_dir, _ = _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    ctl._ensure_state_dirs()
+    root = _pod("pod-mesh-root", POD_V6, startup="sleep")
+    child = _pod("pod-mesh-child", CHILD_V6, startup="sleep", colocate="pod-mesh-root")
+    v6_by_name = {"pod-mesh-root": str(POD_V6), "pod-mesh-child": str(CHILD_V6)}
+
+    ctl.save_local_owned_epoch("pod-mesh-root", 2, 0)
+    (state_dir / "paused" / "pod-mesh-root").write_text(str(POD_V6), encoding="utf-8")
+    (state_dir / "paused" / "pod-mesh-child").write_text(str(CHILD_V6), encoding="utf-8")
+
+    monkeypatch.setattr(ctl, "_resolve_unit_v6", lambda u: v6_by_name[u])
+    monkeypatch.setattr(ctl, "_resolve_bundle_members", lambda _u: [root, child])
+    monkeypatch.setattr(ctl, "_outer_unit_active", lambda _u: False)
+    monkeypatch.setattr(ctl, "is_unit_failed_locally", lambda _u: False)
+    monkeypatch.setattr(ctl, "_read_unit_timeout_stop_sec", lambda _u: 30)
+    monkeypatch.setattr(ctl, "cmd_notify", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ctl.subprocess,
+        "run",
+        lambda *_a, **_kw: type("P", (), {"returncode": 0, "stdout": ""})(),
+    )
+
+    ctl.cmd_evict(evict_target, sticky=False)
+    assert (state_dir / "auto-unevict" / "pod-mesh-root").read_text(encoding="utf-8").strip() == (
+        f"{POD_V6} 2 owner paused"
+    )
+    assert (state_dir / "auto-unevict" / "pod-mesh-child").read_text(encoding="utf-8").strip() == (
+        f"{CHILD_V6} 2 owner paused"
+    )
+
+    # Peer N1 takes over sleeping BindsTo bundle at OWNED_PAUSED(3 > 2): both members auto-unevict!
+    root_ev = _pod("pod-mesh-root", POD_V6, startup="sleep", masked=(evict_target == "pod-mesh-root"))
+    child_ev = _pod(
+        "pod-mesh-child",
+        CHILD_V6,
+        startup="sleep",
+        colocate="pod-mesh-root",
+        masked=(evict_target == "pod-mesh-child"),
+    )
+    rules_peer_paused = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + _eligible(CHILD_V6, [N1, N2])
+        + [
+            _pod_rule(
+                POD_V6 if evict_target == "pod-mesh-root" else CHILD_V6,
+                N0,
+                ctl.PodWireState.VETOED,
+                slot=0,
+                epoch=2,
+            ),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.OWNED_PAUSED, slot=1, epoch=3),
+            _pod_rule(CHILD_V6, N1, ctl.PodWireState.OWNED_PAUSED, slot=1, epoch=3),
+        ]
+    )
+    timing = ctl.TimingConfig()
+    st = ctl.ReconcilerState(evict_epochs={"pod-mesh-root": 2, "pod-mesh-child": 2})
+
+    # Even if only the single evicted member is passed in paused_auto_unevict_units, bundle-wide
+    # recognition ensures multi-member BindsTo sleeping bundles cleanly auto-unevict.
+    p_single_marker = ctl.compute_reconcile_plan(
+        N0,
+        ANCHORS,
+        rules_peer_paused,
+        [root_ev, child_ev],
+        st,
+        1_000,
+        timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={evict_target},
+        paused_auto_unevict_units={evict_target},
+        owner_auto_unevict_units={evict_target},
+        evict_epochs={evict_target: 2},
+        active_units=set(),
+    )
+    assert p_single_marker.auto_unevict_units == [evict_target]
+
+    # Epoch-reset amnesia on sleeping BindsTo bundle: peer N1 at OWNED_PAUSED(1) with 2-of-3 grants
+    # on root.v6 auto-unevicts all members!
+    rules_peer_paused_reset = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + _eligible(CHILD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N1, ctl.PodWireState.OWNED_PAUSED, slot=1, epoch=1),
+            _pod_rule(CHILD_V6, N1, ctl.PodWireState.OWNED_PAUSED, slot=1, epoch=1),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=1, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=1, epoch=1),
+        ]
+    )
+    p_reset = ctl.compute_reconcile_plan(
+        N0,
+        ANCHORS,
+        rules_peer_paused_reset,
+        [root_ev, child_ev],
+        st,
+        1_500,
+        timing,
+        node_slots=NODE_SLOTS,
+        auto_unevict_units={"pod-mesh-root", "pod-mesh-child"},
+        paused_auto_unevict_units={"pod-mesh-root", "pod-mesh-child"},
+        owner_auto_unevict_units={"pod-mesh-root", "pod-mesh-child"},
+        evict_epochs={"pod-mesh-root": 2, "pod-mesh-child": 2},
+        active_units=set(),
+    )
+    assert p_reset.auto_unevict_units == ["pod-mesh-root", "pod-mesh-child"]
+
+    # End-to-end reconcile_once clears both auto-unevict marker files
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ({}, rules_peer_paused))
+    monkeypatch.setattr(ctl, "discover_all_mesh_pods", lambda: [root_ev, child_ev])
+    monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: set())
+    unvetoed: list[str] = []
+    monkeypatch.setattr(
+        ctl, "cmd_notify", lambda act, unit, *_a, **_kw: unvetoed.append(unit) if act == "unveto" else None
+    )
+    ctl.reconcile_once(ctl.ReconcilerState())
+    assert not (state_dir / "auto-unevict" / "pod-mesh-root").exists()
+    assert not (state_dir / "auto-unevict" / "pod-mesh-child").exists()
+    assert set(unvetoed) == {"pod-mesh-root", "pod-mesh-child"}
+
+    # Sticky evict and manual unevict both clean up non-vetoed sibling marker
+    monkeypatch.setattr(ctl, "cmd_notify", lambda *_a, **_kw: None)
+    ctl.cmd_evict(evict_target, sticky=False)
+    assert (state_dir / "auto-unevict" / "pod-mesh-root").exists()
+    assert (state_dir / "auto-unevict" / "pod-mesh-child").exists()
+    ctl.cmd_evict(evict_target, sticky=True)
+    assert not (state_dir / "auto-unevict" / "pod-mesh-root").exists()
+    assert not (state_dir / "auto-unevict" / "pod-mesh-child").exists()
+
+    ctl.cmd_evict(evict_target, sticky=False)
+    ctl.cmd_unevict(evict_target)
+    assert not (state_dir / "auto-unevict" / "pod-mesh-root").exists()
+    assert not (state_dir / "auto-unevict" / "pod-mesh-child").exists()
+
+    # Negative: if any bundle member is active (not sleeping), cmd_evict writes 'owner' only
+    # (never 'paused') and does not create a sibling auto-unevict marker.
+    other_member = "pod-mesh-child" if evict_target == "pod-mesh-root" else "pod-mesh-root"
+    monkeypatch.setattr(ctl, "_outer_unit_active", lambda u: u == other_member)
+    ctl.cmd_evict(evict_target, sticky=False)
+    assert (state_dir / "auto-unevict" / evict_target).read_text(encoding="utf-8").strip() == (
+        f"{v6_by_name[evict_target]} 2 owner"
+    )
+    assert not (state_dir / "auto-unevict" / other_member).exists()
