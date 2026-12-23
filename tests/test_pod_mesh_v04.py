@@ -1040,9 +1040,9 @@ def test_marshal_status_and_packaging_040():
 
     pkgbuild = (REPO_ROOT / "packaging" / "arch" / "PKGBUILD").read_text(encoding="utf-8")
     spec = (REPO_ROOT / "packaging" / "rpm" / "systemd-pod.spec").read_text(encoding="utf-8")
-    assert "pkgver=0.4.1" in pkgbuild
-    assert "Version:        0.4.1" in spec
-    assert "0.4.1-1" in spec
+    assert "pkgver=0.4.2" in pkgbuild
+    assert "Version:        0.4.2" in spec
+    assert "0.4.2-1" in spec
     assert "candidate" not in spec.lower()
 
 
@@ -2112,3 +2112,603 @@ def test_v041_fix3_bindsto_sleeping_bundle_cmd_evict_root_and_child_auto_unevict
         f"{v6_by_name[evict_target]} 2 owner"
     )
     assert not (state_dir / "auto-unevict" / other_member).exists()
+
+
+# ---------------------------------------------------------------------------
+# 12. v0.4.2 multi-pod Conflicts=, capacity, Pass-1 echo-window, & orphan recovery
+# ---------------------------------------------------------------------------
+
+def test_v042_hs02_conflicts_t0_t1_preventive_reservation_and_reactive_release(
+    tmp_path: Path, monkeypatch
+):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N2}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    nat0_v6 = IPv6Address("2001:db8:30::640")
+    nat1_v6 = IPv6Address("2001:db8:30::641")
+    nat0 = _pod("pod-mesh-nat64-0", nat0_v6, conflicts=("pod-mesh-nat64-1",))
+    nat1 = _pod("pod-mesh-nat64-1", nat1_v6, conflicts=("pod-mesh-nat64-0",))
+    timing = ctl.TimingConfig()
+
+    # hs-02 (N2) has strictly highest headroom so it wins nat64-0 first
+    hosts = [_host_ready(N0, 256, 200), _host_ready(N1, 256, 200), _host_ready(N2, 512, 400)]
+    base_rules = hosts + _eligible(nat0_v6) + _eligible(nat1_v6)
+
+    # T0 on hs-02: claims & self-grants nat64-0 only; skips nat64-1 due to Conflicts=
+    st_n2 = ctl.ReconcilerState()
+    p_t0 = ctl.compute_reconcile_plan(
+        N2, ANCHORS, base_rules, [nat0, nat1], st_n2, 1_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("claim", "pod-mesh-nat64-0:2:1") in p_t0.notify_actions
+    assert ("grant", "pod-mesh-nat64-0:2:1") in p_t0.notify_actions
+    assert not any("nat64-1" in t and a in ("claim", "grant") for a, t in p_t0.notify_actions)
+
+    # T1 on hs-02 (BMP echoed CLAIM_INTENT + CLAIM_GRANT for nat64-0, NOT yet 2-of-3 owned):
+    # Preventive Pass-2 reservation MUST still reserve hs-02 for nat64-0 so hs-02 does NOT claim/grant nat64-1!
+    rules_t1 = base_rules + [
+        _pod_rule(nat0_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=1),
+        _pod_rule(nat0_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+    ]
+    p_t1 = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_t1, [nat0, nat1], st_n2, 1_050, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert not any("nat64-1" in t and a in ("claim", "grant") for a, t in p_t1.notify_actions)
+    assert "pod-mesh-nat64-1" not in st_n2.claiming_epochs
+    assert "pod-mesh-nat64-1" not in st_n2.persisted_grants
+
+    # Peer hs-00 (N0) already granted (2, 1) for nat64-0 -> T1 on hs-00 ALSO reserves N2 via
+    # persisted_grants and immediately claims+grants nat64-1 for N0 instead of waiting on N2!
+    st_n0 = ctl.ReconcilerState(
+        persisted_grants={"pod-mesh-nat64-0": (2, 1)},
+        advertised_grants={"pod-mesh-nat64-0": (2, 1)},
+    )
+    rules_t1_n0 = rules_t1 + [
+        _pod_rule(nat0_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+    ]
+    p_n0 = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_t1_n0, [nat0, nat1], st_n0, 1_050, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("claim", "pod-mesh-nat64-1:0:1") in p_n0.notify_actions
+    assert ("grant", "pod-mesh-nat64-1:0:1") in p_n0.notify_actions
+
+    # Async BGP reactive path: suppose hs-02 STILL ended up holding claims + grants for BOTH
+    # nat64-0 and nat64-1 at epoch 1 (including an un-echoed local persisted self-grant for nat64-1).
+    # Once nat64-0 is owned on hs-02, hs-02 MUST cancel nat64-1's claim and emit RELEASED(2, 1) at 0 ms!
+    st_n2_async = ctl.ReconcilerState(
+        owned_epochs={"pod-mesh-nat64-0": 1},
+        claiming_epochs={"pod-mesh-nat64-1": 1},
+        persisted_grants={"pod-mesh-nat64-0": (2, 1), "pod-mesh-nat64-1": (2, 1)},
+        advertised_grants={"pod-mesh-nat64-0": (2, 1), "pod-mesh-nat64-1": (2, 1)},
+    )
+    rules_async_un_echoed = base_rules + [
+        _pod_rule(nat0_v6, N2, ctl.PodWireState.OWNED_RUNNING, slot=2, epoch=1),
+        _pod_rule(nat0_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        _pod_rule(nat0_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        # nat64-1 self-grant is ONLY in persisted_grants (un-echoed in gv_r!)
+        _pod_rule(nat1_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=1),
+    ]
+    p_rel = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_async_un_echoed, [nat0, nat1], st_n2_async, 2_000, timing,
+        node_slots=NODE_SLOTS, active_units={"pod-mesh-nat64-0"},
+    )
+    assert ("unclaim", "pod-mesh-nat64-1") in p_rel.notify_actions
+    assert ("release", "pod-mesh-nat64-1:2:1") in p_rel.notify_actions
+    assert "pod-mesh-nat64-1" not in st_n2_async.claiming_epochs
+    assert st_n2_async.released_epochs["pod-mesh-nat64-1"] == 1
+
+    # Also verify un-echoed own_pg_ep is released in my_claim_ep == 0 path when stopped!
+    st_n2_nocl = ctl.ReconcilerState(
+        owned_epochs={"pod-mesh-nat64-0": 1},
+        persisted_grants={"pod-mesh-nat64-0": (2, 1), "pod-mesh-nat64-1": (2, 1)},
+        advertised_grants={"pod-mesh-nat64-0": (2, 1), "pod-mesh-nat64-1": (2, 1)},
+    )
+    rules_nocl = base_rules + [
+        _pod_rule(nat0_v6, N2, ctl.PodWireState.OWNED_RUNNING, slot=2, epoch=1),
+        _pod_rule(nat0_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        _pod_rule(nat0_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+    ]
+    p_rel_nocl = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_nocl, [nat0, nat1], st_n2_nocl, 2_100, timing,
+        node_slots=NODE_SLOTS, active_units={"pod-mesh-nat64-0"},
+    )
+    assert ("release", "pod-mesh-nat64-1:2:1") in p_rel_nocl.notify_actions
+
+    # Trap A safety check: BEFORE hs-02's RELEASED(2, 1) arrives, peer anchor N0 holding (2, 1)
+    # for nat64-1 MUST NOT revoke or advance at 0 ms just because nat64-0 is on N2!
+    st_n0_trapa = ctl.ReconcilerState(
+        persisted_grants={"pod-mesh-nat64-0": (2, 1), "pod-mesh-nat64-1": (2, 1)},
+        advertised_grants={"pod-mesh-nat64-0": (2, 1), "pod-mesh-nat64-1": (2, 1)},
+    )
+    rules_before_rel = rules_nocl + [
+        _pod_rule(nat1_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        _pod_rule(nat1_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+    ]
+    p_trapa = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_before_rel, [nat0, nat1], st_n0_trapa, 2_200, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert not any(a in ("ungrant", "grant") and "nat64-1" in t for a, t in p_trapa.notify_actions)
+    assert "pod-mesh-nat64-1" not in st_n0_trapa.grant_hold_ms
+    assert st_n0_trapa.persisted_grants["pod-mesh-nat64-1"] == (2, 1)
+
+    # Once hs-02's RELEASED(nat64-1, 2, 1) arrives, peer N0 advances at 0 ms to epoch 2 on N0!
+    rules_after_rel = rules_before_rel + [
+        _pod_rule(nat1_v6, N2, ctl.PodWireState.RELEASED, slot=2, epoch=1),
+    ]
+    p_adv = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_after_rel, [nat0, nat1], st_n0_trapa, 2_250, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("claim", "pod-mesh-nat64-1:0:2") in p_adv.notify_actions
+    assert ("grant", "pod-mesh-nat64-1:0:2") in p_adv.notify_actions
+    assert st_n0_trapa.persisted_grants["pod-mesh-nat64-1"] == (0, 2)
+
+
+def test_v042_spoke_hs04_conflicts_preventive_and_reactive_release(tmp_path: Path, monkeypatch):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N3}", f"POD_MESH_NODES={N0},{N1},{N2},{N3}"],
+    )
+    nat0_v6 = IPv6Address("2001:db8:30::642")
+    nat1_v6 = IPv6Address("2001:db8:30::643")
+    nat0 = _pod("pod-mesh-nat64-0", nat0_v6, conflicts=("pod-mesh-nat64-1",))
+    nat1 = _pod("pod-mesh-nat64-1", nat1_v6, conflicts=("pod-mesh-nat64-0",))
+    timing = ctl.TimingConfig()
+
+    # Non-anchor spoke N3 (hs-04) has highest headroom
+    hosts = [
+        _host_ready(N0, 256, 200),
+        _host_ready(N1, 256, 200),
+        _host_ready(N2, 256, 200),
+        _host_ready(N3, 512, 400),
+    ]
+    base_rules = hosts + _eligible(nat0_v6, [N0, N1, N2, N3]) + _eligible(nat1_v6, [N0, N1, N2, N3])
+
+    # T0 -> T1 on spoke N3: active local claim on nat64-0 reserves N3 across T1
+    st_n3 = ctl.ReconcilerState()
+    p0 = ctl.compute_reconcile_plan(
+        N3, ANCHORS, base_rules, [nat0, nat1], st_n3, 1_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("claim", "pod-mesh-nat64-0:3:1") in p0.notify_actions
+    assert not any("nat64-1" in t and a == "claim" for a, t in p0.notify_actions)
+
+    rules_t1 = base_rules + [
+        _pod_rule(nat0_v6, N3, ctl.PodWireState.CLAIM_INTENT, slot=3, epoch=1),
+    ]
+    p1 = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_t1, [nat0, nat1], st_n3, 1_050, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert not any("nat64-1" in t and a == "claim" for a, t in p1.notify_actions)
+
+    # Even with a fresh ReconcilerState (empty claiming_epochs), wire-echoed CLAIM_INTENT(3, 1)
+    # still reserves N3 in Pass 2 so N3 does NOT claim conflicting nat64-1!
+    st_n3_fresh = ctl.ReconcilerState()
+    p1_fresh = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_t1, [nat0, nat1], st_n3_fresh, 1_100, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert not any("nat64-1" in t and a == "claim" for a, t in p1_fresh.notify_actions)
+
+    # Async double-grant scenario: {N0, N2} granted spoke N3 for BOTH nat64-0 and nat64-1 at epoch 1.
+    # On T2: nat64-0 promotes on N3, and nat64-1 MUST immediately cancel claim & emit RELEASED(3, 1)!
+    st_n3_dbl = ctl.ReconcilerState(
+        claiming_epochs={"pod-mesh-nat64-0": 1, "pod-mesh-nat64-1": 1},
+    )
+    rules_dbl = base_rules + [
+        _pod_rule(nat0_v6, N3, ctl.PodWireState.CLAIM_INTENT, slot=3, epoch=1),
+        _pod_rule(nat0_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=3, epoch=1),
+        _pod_rule(nat0_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=3, epoch=1),
+        _pod_rule(nat1_v6, N3, ctl.PodWireState.CLAIM_INTENT, slot=3, epoch=1),
+        _pod_rule(nat1_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=3, epoch=1),
+        _pod_rule(nat1_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=3, epoch=1),
+    ]
+    p2 = ctl.compute_reconcile_plan(
+        N3, ANCHORS, rules_dbl, [nat0, nat1], st_n3_dbl, 2_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("announce", "pod-mesh-nat64-0:3:1") in p2.notify_actions
+    assert not any(a == "announce" and "nat64-1" in t for a, t in p2.notify_actions)
+    assert ("unclaim", "pod-mesh-nat64-1") in p2.notify_actions
+    assert ("release", "pod-mesh-nat64-1:3:1") in p2.notify_actions
+    assert st_n3_dbl.released_epochs["pod-mesh-nat64-1"] == 1
+    assert "pod-mesh-nat64-1" not in st_n3_dbl.claiming_epochs
+
+
+def test_v042_promote_pod_capacity_overcommit_guard_and_exact_fit(tmp_path: Path, monkeypatch):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N2}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    poda_v6 = IPv6Address("2001:db8:30::701")
+    podb_v6 = IPv6Address("2001:db8:30::702")
+    poda = _pod("pod-mesh-a", poda_v6, req_mem_16m=32, req_cpu_pct=100)
+    podb = _pod("pod-mesh-b", podb_v6, req_mem_16m=32, req_cpu_pct=100)
+    timing = ctl.TimingConfig()
+
+    # N2 has 48 mem / 150 cpu: enough for ONE pod (32/100), NOT two (64/200)!
+    hosts = [_host_ready(N0, 48, 150), _host_ready(N1, 48, 150), _host_ready(N2, 48, 150)]
+    rules = (
+        hosts
+        + _eligible(poda_v6)
+        + _eligible(podb_v6)
+        + [
+            _pod_rule(poda_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=1),
+            _pod_rule(poda_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(poda_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(podb_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=1),
+            _pod_rule(podb_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(podb_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        ]
+    )
+    st = ctl.ReconcilerState(
+        claiming_epochs={"pod-mesh-a": 1, "pod-mesh-b": 1},
+        persisted_grants={"pod-mesh-a": (2, 1), "pod-mesh-b": (2, 1)},
+        advertised_grants={"pod-mesh-a": (2, 1), "pod-mesh-b": (2, 1)},
+    )
+    p = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules, [poda, podb], st, 1_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    # pod-mesh-a promotes; pod-mesh-b MUST NOT overcommit capacity, and MUST emit RELEASED(2, 1)!
+    assert ("announce", "pod-mesh-a:2:1") in p.notify_actions
+    assert not any(a == "announce" and "pod-mesh-b" in t for a, t in p.notify_actions)
+    assert ("unclaim", "pod-mesh-b") in p.notify_actions
+    assert ("release", "pod-mesh-b:2:1") in p.notify_actions
+    assert st.released_epochs["pod-mesh-b"] == 1
+    assert "pod-mesh-b" not in st.owned_epochs
+
+    # Exact-fit guard: N2 has exact capacity (32/100) for pod-mesh-a, holds 2-of-3 grants
+    # from {N0, N1}, and AnchorDoGrant casts N2's own grant on the SAME tick as PromotePod.
+    # self_can_host computed before AnchorDoGrant deduction MUST allow PromotePod to succeed!
+    hosts_exact = [_host_ready(N0, 32, 100), _host_ready(N1, 32, 100), _host_ready(N2, 32, 100)]
+    rules_exact = (
+        hosts_exact
+        + _eligible(poda_v6)
+        + [
+            _pod_rule(poda_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=1),
+            _pod_rule(poda_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(poda_v6, N1, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        ]
+    )
+    st_exact = ctl.ReconcilerState(claiming_epochs={"pod-mesh-a": 1})
+    p_exact = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_exact, [poda], st_exact, 2_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("announce", "pod-mesh-a:2:1") in p_exact.notify_actions
+    assert not any(a == "release" for a, _ in p_exact.notify_actions)
+
+
+def test_v042_pass1_echo_window_and_fenced_bundle_stopping_reservation(tmp_path: Path, monkeypatch):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N2}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    nat0_v6 = IPv6Address("2001:db8:30::710")
+    nat1_v6 = IPv6Address("2001:db8:30::711")
+    big_v6 = IPv6Address("2001:db8:30::712")
+    nat0 = _pod("pod-mesh-nat64-0", nat0_v6, req_mem_16m=32, req_cpu_pct=100, conflicts=("pod-mesh-nat64-1",))
+    nat1 = _pod("pod-mesh-nat64-1", nat1_v6, req_mem_16m=16, req_cpu_pct=50, conflicts=("pod-mesh-nat64-0",))
+    big = _pod("pod-mesh-big", big_v6, req_mem_16m=32, req_cpu_pct=100)
+    timing = ctl.TimingConfig(lease_ms=4_000)
+
+    # 1. Pre-active_units / pre-BMP-echo window (T3 right after T2 PromotePod of active nat64-0):
+    #    owned_epochs["pod-mesh-nat64-0"] == 1, active_units == set(), OWNED_RUNNING not echoed yet.
+    #    nat64-1 ALSO has 2-of-3 grants on N2!
+    #    Pass 1 MUST preserve nat64-0 (no spurious stop!) AND block nat64-1 from double-promoting!
+    hosts = [_host_ready(N0, 48, 150), _host_ready(N1, 48, 150), _host_ready(N2, 48, 150)]
+    rules_t3 = (
+        hosts
+        + _eligible(nat0_v6)
+        + _eligible(nat1_v6)
+        + [
+            _pod_rule(nat0_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(nat0_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(nat1_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=1),
+            _pod_rule(nat1_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(nat1_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        ]
+    )
+    st_t3 = ctl.ReconcilerState(
+        owned_epochs={"pod-mesh-nat64-0": 1},
+        claiming_epochs={"pod-mesh-nat64-1": 1},
+        persisted_grants={"pod-mesh-nat64-0": (2, 1), "pod-mesh-nat64-1": (2, 1)},
+        advertised_grants={"pod-mesh-nat64-0": (2, 1), "pod-mesh-nat64-1": (2, 1)},
+    )
+    p_t3 = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_t3, [nat0, nat1], st_t3, 1_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    sd_t3 = {u: a for a, u in p_t3.systemd_actions}
+    assert sd_t3["mesh-elect@pod-mesh-nat64-0.target"] == "start"
+    assert sd_t3["mesh-elect@pod-mesh-nat64-1.target"] == "stop"
+    assert not any(a == "announce" and "nat64-1" in t for a, t in p_t3.notify_actions)
+    assert ("release", "pod-mesh-nat64-1:2:1") in p_t3.notify_actions
+
+    # 2. Stopping fenced_bundle_ids reservation:
+    #    nat64-0 lost its 2-of-3 grant majority and lease expired -> Pass 0 fences nat64-0 while
+    #    pod-mesh-nat64-0 is STILL in active_units (shutting down).
+    #    Pass 1 MUST reserve N2's Conflicts= slot and 32/100 capacity so NEITHER conflicting nat64-1
+    #    NOR capacity-competing pod-mesh-big promotes onto N2 while nat64-0 is still stopping!
+    rules_fencing = (
+        hosts
+        + _eligible(nat0_v6)
+        + _eligible(nat1_v6)
+        + _eligible(big_v6)
+        + [
+            # nat64-0 only has 1-of-3 grant -> loses lease -> fenced in Pass 0
+            _pod_rule(nat0_v6, N2, ctl.PodWireState.OWNED_RUNNING, slot=2, epoch=1),
+            _pod_rule(nat0_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            # nat64-1 and big both have 2-of-3 grants on N2
+            _pod_rule(nat1_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=1),
+            _pod_rule(nat1_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(nat1_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(big_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=1),
+            _pod_rule(big_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(big_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        ]
+    )
+    st_fence = ctl.ReconcilerState(
+        owned_epochs={"pod-mesh-nat64-0": 1},
+        bundle_lease_lost_ms={"pod-mesh-nat64-0": 1_000},
+        claiming_epochs={"pod-mesh-nat64-1": 1, "pod-mesh-big": 1},
+        persisted_grants={
+            "pod-mesh-nat64-0": (2, 1),
+            "pod-mesh-nat64-1": (2, 1),
+            "pod-mesh-big": (2, 1),
+        },
+        advertised_grants={
+            "pod-mesh-nat64-0": (2, 1),
+            "pod-mesh-nat64-1": (2, 1),
+            "pod-mesh-big": (2, 1),
+        },
+    )
+    p_fence = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_fencing, [nat0, nat1, big], st_fence, 5_000, timing,
+        node_slots=NODE_SLOTS, active_units={"pod-mesh-nat64-0"},
+    )
+    assert "pod-mesh-nat64-0" in p_fence.fence_units
+    sd_f = {u: a for a, u in p_fence.systemd_actions}
+    assert sd_f["mesh-elect@pod-mesh-nat64-0.target"] == "stop"
+    assert sd_f["mesh-elect@pod-mesh-nat64-1.target"] == "stop"
+    assert sd_f["mesh-elect@pod-mesh-big.target"] == "stop"
+    assert not any(a == "announce" for a, _ in p_fence.notify_actions)
+
+
+def test_v042_static_pod_capacity_jitter_never_kills_running_pod(tmp_path: Path, monkeypatch):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N2}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    poda_v6 = IPv6Address("2001:db8:30::720")
+    poda = _pod("pod-mesh-a", poda_v6, req_mem_16m=64, req_cpu_pct=150)
+    timing = ctl.TimingConfig()
+
+    # N2's advertised HOST_CAPACITY temporarily dips below pod-mesh-a's 64/150 due to a static pod,
+    # while pod-mesh-a is ALREADY running on N2!
+    hosts_jitter = [_host_ready(N0, 256, 200), _host_ready(N1, 256, 200), _host_ready(N2, 32, 50)]
+    rules_running = (
+        hosts_jitter
+        + _eligible(poda_v6)
+        + [
+            _pod_rule(poda_v6, N2, ctl.PodWireState.OWNED_RUNNING, slot=2, epoch=1),
+            _pod_rule(poda_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(poda_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        ]
+    )
+    st_n2 = ctl.ReconcilerState(
+        owned_epochs={"pod-mesh-a": 1},
+        persisted_grants={"pod-mesh-a": (2, 1)},
+        advertised_grants={"pod-mesh-a": (2, 1)},
+    )
+    p_n2 = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_running, [poda], st_n2, 1_000, timing,
+        node_slots=NODE_SLOTS, active_units={"pod-mesh-a"},
+    )
+    sd_n2 = {u: a for a, u in p_n2.systemd_actions}
+    assert sd_n2["mesh-elect@pod-mesh-a.target"] == "start"
+    assert not any(a in ("withdraw", "release") for a, _ in p_n2.notify_actions)
+    assert p_n2.fence_units == []
+
+    # Peer anchor N0 ALSO MUST NOT withdraw CLAIM_GRANT(2, 1) on capacity jitter (even if
+    # OWNED_RUNNING has not echoed yet)!
+    rules_pre_echo_jitter = (
+        hosts_jitter
+        + _eligible(poda_v6)
+        + [
+            _pod_rule(poda_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(poda_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+        ]
+    )
+    st_n0 = ctl.ReconcilerState(
+        persisted_grants={"pod-mesh-a": (2, 1)},
+        advertised_grants={"pod-mesh-a": (2, 1)},
+    )
+    p_n0 = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_pre_echo_jitter, [poda], st_n0, 1_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert not any(a in ("ungrant", "grant") for a, _ in p_n0.notify_actions)
+    assert "pod-mesh-a" not in st_n0.grant_hold_ms
+    assert "pod-mesh-a" not in st_n0.grant_pin_ms
+
+
+def test_v042_uninstalled_unit_orphan_sweep_and_bracketed_v6_notify(tmp_path: Path, monkeypatch):
+    state_dir, _ = _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N2}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    ctl._ensure_state_dirs()
+    orphan_v6 = IPv6Address("2001:db8:30::730")
+    claimed_v6 = IPv6Address("2001:db8:30::731")
+    owned_v6 = IPv6Address("2001:db8:30::732")
+    timing = ctl.TimingConfig()
+
+    # 1. Uninstalled unit present only in RIB (live CLAIM_GRANT for my_slot=2 + ELIGIBLE + CLAIM_INTENT),
+    #    absent from discovered pods=[].
+    rules_orphan = (
+        _base_hosts([N0, N1, N2])
+        + [
+            _pod_rule(orphan_v6, N2, ctl.PodWireState.ELIGIBLE),
+            _pod_rule(orphan_v6, N2, ctl.PodWireState.CLAIM_INTENT, slot=2, epoch=3),
+            _pod_rule(orphan_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=3),
+            # Still-owned uninstalled unit (raw_owned_srcs contains N2) MUST NOT be prematurely released!
+            _pod_rule(owned_v6, N2, ctl.PodWireState.OWNED_RUNNING, slot=2, epoch=4),
+            _pod_rule(owned_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=4),
+        ]
+    )
+    # Also an uninstalled unit still in state.claiming_epochs with triple-format state file on disk
+    (state_dir / "claiming" / "pod-mesh-removed").write_text(
+        f"{claimed_v6} 2 2", encoding="utf-8"
+    )
+    st = ctl.ReconcilerState(claiming_epochs={"pod-mesh-removed": 2})
+    p = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_orphan, [], st, 1_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("release", "pod-mesh-removed:2:2") in p.notify_actions
+    assert ("unclaim", "pod-mesh-removed") in p.notify_actions
+    assert p.notify_actions.index(("release", "pod-mesh-removed:2:2")) < p.notify_actions.index(
+        ("unclaim", "pod-mesh-removed")
+    )
+    assert "pod-mesh-removed" not in st.claiming_epochs
+    assert ("ineligible", f"[{orphan_v6}]") in p.notify_actions
+    assert ("release", f"[{orphan_v6}]:2:3") in p.notify_actions
+    assert ("unclaim", f"[{orphan_v6}]:2:3") in p.notify_actions
+    assert not any(str(owned_v6) in t for _, t in p.notify_actions)
+
+    # 2. Verify cmd_notify handles BOTH triple-file unit name and bracketed [<v6>]:<slot>:<epoch> cleanly!
+    dgrams: list[str] = []
+    monkeypatch.setattr(ctl, "_send_notify_dgram", dgrams.append)
+    for act, target in p.notify_actions:
+        ctl.cmd_notify(act, target)
+    assert f"release pod-mesh-removed {claimed_v6} 2 2" in dgrams
+    assert f"unclaim pod-mesh-removed {claimed_v6} 2 2" in dgrams
+    assert f"ineligible [{orphan_v6}] {orphan_v6}" in dgrams
+    assert f"release [{orphan_v6}] {orphan_v6} 2 3" in dgrams
+    assert f"unclaim [{orphan_v6}] {orphan_v6} 2 3" in dgrams
+    assert (state_dir / "released" / f"[{orphan_v6}]").read_text(encoding="utf-8").strip() == (
+        f"{orphan_v6} 2 3"
+    )
+    assert (state_dir / "released" / "pod-mesh-removed").read_text(encoding="utf-8").strip() == (
+        f"{claimed_v6} 2 2"
+    )
+
+    # 3. Once all 3 live anchors move to another slot, orphan RELEASED is GC'd cleanly via unrelease
+    #    and bracketed [<v6>] unrelease/unclaim also unlink any unit-named state files for that v6!
+    rules_orphan_gc = _base_hosts([N0, N1, N2]) + [
+        _pod_rule(orphan_v6, N2, ctl.PodWireState.RELEASED, slot=2, epoch=3),
+        _pod_rule(orphan_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=4),
+        _pod_rule(orphan_v6, N1, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=4),
+        _pod_rule(orphan_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=4),
+        _pod_rule(claimed_v6, N2, ctl.PodWireState.RELEASED, slot=2, epoch=2),
+        _pod_rule(claimed_v6, N0, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=3),
+        _pod_rule(claimed_v6, N1, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=3),
+        _pod_rule(claimed_v6, N2, ctl.PodWireState.CLAIM_GRANT, slot=0, epoch=3),
+    ]
+    p_gc = ctl.compute_reconcile_plan(
+        N2, ANCHORS, rules_orphan_gc, [], st, 2_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("unrelease", f"[{orphan_v6}]:2:3") in p_gc.notify_actions
+    assert ("unrelease", f"[{claimed_v6}]:2:2") in p_gc.notify_actions
+    dgrams.clear()
+    ctl.cmd_notify("unrelease", f"[{orphan_v6}]:2:3")
+    ctl.cmd_notify("unrelease", f"[{claimed_v6}]:2:2")
+    assert f"unrelease [{orphan_v6}] {orphan_v6} 2 3" in dgrams
+    assert f"unrelease [{claimed_v6}] {claimed_v6} 2 2" in dgrams
+    assert not (state_dir / "released" / f"[{orphan_v6}]").exists()
+    assert not (state_dir / "released" / "pod-mesh-removed").exists()
+
+    # Post-restart stale unit-named claiming/pod-mesh-removed is also unlinked by bracketed unclaim
+    (state_dir / "claiming" / "pod-mesh-removed").write_text(
+        f"{claimed_v6} 2 2", encoding="utf-8"
+    )
+    dgrams.clear()
+    ctl.cmd_notify("unclaim", f"[{claimed_v6}]:2:2")
+    assert dgrams == [f"unclaim [{claimed_v6}] {claimed_v6} 2 2"]
+    assert not (state_dir / "claiming" / "pod-mesh-removed").exists()
+
+
+@pytest.mark.parametrize("reason", ["dropped_eligible", "vetoed", "drained"])
+def test_v042_anchor_withdraw_takeover_hold_fallback_on_ineligible_grantee(
+    tmp_path: Path, monkeypatch, reason: str
+):
+    _setup_bgp_unit(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    pod = _pod()
+    timing = ctl.TimingConfig(
+        lease_ms=4_000, fence_stop_ms=5_000, takeover_hold_ms=18_000, grant_pin_grace_ms=0
+    )
+
+    # Silent/older peer N2 holds grant (2, 1) (not act_own) and loses eligibility WITHOUT emitting RELEASED.
+    if reason == "dropped_eligible":
+        hosts = _base_hosts([N0, N1, N2])
+        elig = _eligible(POD_V6, [N0, N1])
+        extra: list[ctl.FlowSpecRule] = []
+    elif reason == "vetoed":
+        hosts = _base_hosts([N0, N1, N2])
+        elig = _eligible(POD_V6, [N0, N1, N2])
+        extra = [_pod_rule(POD_V6, N2, ctl.PodWireState.VETOED, slot=2, epoch=1)]
+    else:
+        hosts = [_host_ready(N0), _host_ready(N1), _host_drained(N2)]
+        elig = _eligible(POD_V6, [N0, N1, N2])
+        extra = []
+
+    rules_inelig = (
+        hosts
+        + elig
+        + extra
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_GRANT, slot=2, epoch=1),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.CLAIM_INTENT, slot=1, epoch=2),
+        ]
+    )
+    st = ctl.ReconcilerState(
+        persisted_grants={"pod-mesh-app": (2, 1)},
+        advertised_grants={"pod-mesh-app": (2, 1)},
+    )
+
+    # t=1000: MUST withdraw CLAIM_GRANT and start full TAKEOVER_HOLD — NEVER 0 ms advance/grant!
+    p0 = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_inelig, [pod], st, 1_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("ungrant", "pod-mesh-app") in p0.notify_actions
+    assert not any(a == "grant" for a, _ in p0.notify_actions)
+    assert st.grant_hold_ms["pod-mesh-app"] == 1_000
+
+    # t=18999 (1 ms before TAKEOVER_HOLD expiry): still held, MUST NOT grant!
+    rules_after_ungrant = [
+        r for r in rules_inelig if not (r.src == N0 and r.state == ctl.PodWireState.CLAIM_GRANT)
+    ]
+    p_mid = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_after_ungrant, [pod], st, 18_999, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert not any(a == "grant" for a, _ in p_mid.notify_actions)
+
+    # t=19000 (full TAKEOVER_HOLD elapsed): safely advances to epoch 2 and grants N1!
+    p_go = ctl.compute_reconcile_plan(
+        N0, ANCHORS, rules_after_ungrant, [pod], st, 19_000, timing,
+        node_slots=NODE_SLOTS, active_units=set(),
+    )
+    assert ("grant", "pod-mesh-app:1:2") in p_go.notify_actions
+    assert st.persisted_grants["pod-mesh-app"] == (1, 2)
+

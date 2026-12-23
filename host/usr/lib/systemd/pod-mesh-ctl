@@ -2800,6 +2800,15 @@ def compute_reconcile_plan(
     # Pass 1 & 1b: Existing active owners, voluntary withdraw/RELEASED, and causal auto-unevict
     for b in bundles:
         if b.bundle_id in fenced_bundle_ids:
+            root = b.members[0]
+            my_rel_ep_f = max(
+                state.released_epochs.get(b.bundle_id, 0),
+                rib.released_epochs.get(root.v6, {}).get(self_v6, 0),
+            )
+            if not _is_locally_stopped(b, my_rel_ep_f):
+                bundle_owners[b.bundle_id] = self_v6
+                if self_v6 in nodes:
+                    nodes[self_v6].deduct(b.total_mem_16m, b.total_cpu_pct)
             continue
         root = b.members[0]
         is_stopped = any(m.v6 in stopped_pods for m in b.members)
@@ -2920,27 +2929,42 @@ def compute_reconcile_plan(
                 # Reconciler safety net for simultaneous sibling ExecStopPost:
                 # if all bundle members finished stopping and owned_epoch is still set, emit RELEASED.
                 leftover_ep = state.owned_epochs.get(b.bundle_id, 0)
-                if leftover_ep > 0 and active_units is not None and all(
-                    m.name not in active_units for m in b.members
-                ) and all(
-                    not (STATE_DIR / "paused" / m.name).exists()
-                    and not (STATE_DIR / "waking" / m.name).exists()
-                    and not (STATE_DIR / "ready" / m.name).exists()
-                    for m in b.members
+                local_unhostable = (
+                    local_drained
+                    or is_stopped
+                    or any(m.masked or m.failed for m in b.members)
+                )
+                if (
+                    leftover_ep > 0
+                    and local_unhostable
+                    and active_units is not None
+                    and all(m.name not in active_units for m in b.members)
+                    and all(
+                        not (STATE_DIR / "paused" / m.name).exists()
+                        and not (STATE_DIR / "waking" / m.name).exists()
+                        and not (STATE_DIR / "ready" / m.name).exists()
+                        for m in b.members
+                    )
                 ):
-                    if (
-                        local_drained
-                        or is_stopped
-                        or any(m.masked or m.failed for m in b.members)
-                    ):
-                        if rib.released_epochs.get(root.v6, {}).get(self_v6, 0) < leftover_ep:
-                            notify_actions.append(("release", f"{root.name}:{my_slot}:{leftover_ep}"))
-                            state.released_epochs[b.bundle_id] = max(
-                                state.released_epochs.get(b.bundle_id, 0), leftover_ep
-                            )
-                        state.owned_epochs.pop(b.bundle_id, None)
-                        state.bundle_lease_lost_ms.pop(b.bundle_id, None)
-                elif not is_stopped and not local_drained and not any(m.masked or m.failed for m in b.members):
+                    if rib.released_epochs.get(root.v6, {}).get(self_v6, 0) < leftover_ep:
+                        notify_actions.append(("release", f"{root.name}:{my_slot}:{leftover_ep}"))
+                        state.released_epochs[b.bundle_id] = max(
+                            state.released_epochs.get(b.bundle_id, 0), leftover_ep
+                        )
+                    state.owned_epochs.pop(b.bundle_id, None)
+                    state.bundle_lease_lost_ms.pop(b.bundle_id, None)
+                elif leftover_ep > 0 and local_unhostable:
+                    my_rel_ep_stop = max(
+                        state.released_epochs.get(b.bundle_id, 0),
+                        rib.released_epochs.get(root.v6, {}).get(self_v6, 0),
+                    )
+                    if leftover_ep > my_rel_ep_stop and not _is_locally_stopped(b, my_rel_ep_stop):
+                        bundle_owners[b.bundle_id] = self_v6
+                        if self_v6 in nodes:
+                            nodes[self_v6].deduct(b.total_mem_16m, b.total_cpu_pct)
+                        _cancel_claim(b)
+                        continue
+                elif not local_unhostable:
                     my_rel_ep_echo = max(
                         state.released_epochs.get(b.bundle_id, 0),
                         rib.released_epochs.get(root.v6, {}).get(self_v6, 0),
@@ -3169,6 +3193,13 @@ def compute_reconcile_plan(
 
         forbidden_hosts = {bundle_owners[cid] for cid in b.conflicts if cid in bundle_owners}
         allowed_hosts = eligible_hosts - forbidden_hosts
+        self_can_host = (
+            not local_drained
+            and self_v6 in allowed_hosts
+            and self_v6 in nodes
+            and nodes[self_v6].rem_mem >= b.total_mem_16m
+            and nodes[self_v6].rem_cpu >= b.total_cpu_pct
+        )
 
         valid_claimants = [
             h
@@ -3215,6 +3246,8 @@ def compute_reconcile_plan(
             anchor_claimed_self = False
             anchor_can_adv = True
             anchor_act_own = False
+            own_pg_ep = 0
+            self_released_b = False
 
             # Anchor reconciliation (AnchorReconcile)
             if anchor_voting_ready:
@@ -3222,11 +3255,14 @@ def compute_reconcile_plan(
                 g_slot = pg[0] if (pg is not None and pg[1] > 0) else -1
                 g_epoch = pg[1] if (pg is not None and pg[1] > 0) else 0
                 has_grant = g_epoch > 0
+                if has_grant and my_slot is not None and g_slot == my_slot:
+                    own_pg_ep = g_epoch
                 p_split = state.persisted_split_voids.get(b.bundle_id, 0)
                 rib_adv_g = gv_r.get(self_v6)
                 adv_g_active = (rib_adv_g is not None) or (b.bundle_id in state.advertised_grants)
                 g_host = slot_to_v6.get(g_slot) if has_grant else None
                 g_down = has_grant and (g_host is None or g_host not in live_hosts)
+                g_ineligible = has_grant and not g_down and (g_host not in eligible_hosts)
                 act_own = has_grant and any(
                     h in live_hosts
                     and rib.owned_epochs.get(root.v6, {}).get(h, 0) >= g_epoch
@@ -3273,7 +3309,15 @@ def compute_reconcile_plan(
                 )
                 anchor_can_adv = can_adv
 
-                if has_grant and not adv_g_active and not can_adv and not g_down and not spl2 and not in_hold:
+                if (
+                    has_grant
+                    and not adv_g_active
+                    and not can_adv
+                    and not g_down
+                    and not g_ineligible
+                    and not spl2
+                    and not in_hold
+                ):
                     # AnchorDoRestore: re-advertise current-boot grant without double-voting
                     notify_actions.append(("grant", f"{root.name}:{g_slot}:{g_epoch}"))
                     state.advertised_grants[b.bundle_id] = (g_slot, g_epoch)
@@ -3326,7 +3370,8 @@ def compute_reconcile_plan(
                         state.grant_pin_ms.pop(b.bundle_id, None)
                         state.grant_hold_ms.pop(b.bundle_id, None)
                     elif not in_hold:
-                        # AnchorDoWithdraw: immediate revoke when grant_pin_grace_ms == 0, else brief pin grace
+                        # AnchorDoWithdraw: immediate revoke when grant_pin_grace_ms == 0, else brief pin grace.
+                        # Always enters full TAKEOVER_HOLD (never 0 ms, never triggered on capacity/Conflicts=).
                         if spl2:
                             if adv_g_active:
                                 notify_actions.append(("ungrant", root.name))
@@ -3334,7 +3379,7 @@ def compute_reconcile_plan(
                             state.grant_pin_ms.pop(b.bundle_id, None)
                             state.grant_hold_ms[b.bundle_id] = now_ms
                             next_wakeup_ms = min(next_wakeup_ms, max(50, timing.takeover_hold_ms))
-                        elif g_down:
+                        elif g_down or g_ineligible:
                             if not adv_g_active:
                                 # Un-released withdrawn grant: run fresh full TAKEOVER_HOLD
                                 state.grant_pin_ms.pop(b.bundle_id, None)
@@ -3376,7 +3421,9 @@ def compute_reconcile_plan(
                             next_wakeup_ms = min(next_wakeup_ms, max(50, rem_hold))
                 else:
                     # AnchorDoClear
-                    if b.bundle_id in state.grant_pin_ms and (not g_down or act_own or can_adv):
+                    if b.bundle_id in state.grant_pin_ms and (
+                        not (g_down or g_ineligible) or act_own or can_adv
+                    ):
                         state.grant_pin_ms.pop(b.bundle_id, None)
                     if in_hold and (
                         act_own
@@ -3464,6 +3511,9 @@ def compute_reconcile_plan(
                                         state.grant_hold_ms.pop(b.bundle_id, None)
                                         anchor_claimed_self = True
 
+            # Refresh split-void high-water mark in case AnchorDoSplit3 / AnchorDoGrant updated it.
+            max_spl = _max_split_void_seen(b)
+
             # PromotePod / YieldSplitOrReleaseStale / ClaimPod (all hosts)
             if my_slot is not None and my_claim_ep > 0:
                 promo_eps = [
@@ -3476,11 +3526,7 @@ def compute_reconcile_plan(
                     and gv_r[a][1] > my_rel_ep
                     and _has_grant_majority(root.v6, my_slot, exact_epoch=gv_r[a][1])
                 ]
-                if (
-                    promo_eps
-                    and not local_drained
-                    and self_v6 in allowed_hosts
-                ):
+                if promo_eps and self_can_host:
                     win_ep = max(promo_eps)
                     act = "pause" if b.startup == "sleep" else "announce"
                     for m in b.members:
@@ -3497,54 +3543,110 @@ def compute_reconcile_plan(
                     )
                     state.bundle_lease_lost_ms.pop(b.bundle_id, None)
                     state.observed_owners[b.bundle_id] = self_v6
-                    if self_v6 in nodes and b.bundle_id not in bundle_owners:
-                        nodes[self_v6].deduct(b.total_mem_16m, b.total_cpu_pct)
+                    prev_tentative = bundle_owners.get(b.bundle_id)
+                    if prev_tentative != self_v6:
+                        if prev_tentative is not None and prev_tentative in nodes:
+                            nodes[prev_tentative].rem_mem += b.total_mem_16m
+                            nodes[prev_tentative].rem_cpu += b.total_cpu_pct
+                        if self_v6 in nodes:
+                            nodes[self_v6].deduct(b.total_mem_16m, b.total_cpu_pct)
                         bundle_owners[b.bundle_id] = self_v6
                 elif locally_stopped:
-                    # Release any stale self-grants below my_claim_ep
-                    stale_self = [
-                        gv_r[a][1]
-                        for a in anchors
-                        if a in gv_r
-                        and gv_r[a][0] == my_slot
-                        and my_rel_ep < gv_r[a][1] < my_claim_ep
-                    ]
-                    if stale_self:
-                        rel_ep = max(stale_self)
-                        notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
-                        state.released_epochs[b.bundle_id] = max(
-                            state.released_epochs.get(b.bundle_id, 0), rel_ep
+                    cur_pg_self = state.persisted_grants.get(b.bundle_id)
+                    cur_own_pg_ep = max(
+                        own_pg_ep,
+                        cur_pg_self[1]
+                        if (
+                            anchor_voting_ready
+                            and cur_pg_self is not None
+                            and cur_pg_self[1] > 0
+                            and cur_pg_self[0] == my_slot
                         )
-                    # Losing claimant yields to lower slot with live unreleased non-split-voided grant
-                    lower_won = any(
-                        a in gv_r
-                        and gv_r[a][0] < my_slot
-                        and gv_r[a][1] >= my_claim_ep
-                        and (h := slot_to_v6.get(gv_r[a][0])) is not None
-                        and h in live_hosts
-                        and not _slot_released(root.v6, gv_r[a][0], gv_r[a][1])
-                        and max_spl < gv_r[a][1]
-                        for a in anchors
+                        else 0,
                     )
-                    if lower_won:
+                    if not self_can_host:
+                        # Grantee is locally stopped and cannot host (Conflicts=, capacity, drain,
+                        # veto/mask/fail): cancel claim and emit causal RELEASED(rel_ep) at 0 ms.
                         g_self_eps = [
                             gv_r[a][1] for a in anchors if a in gv_r and gv_r[a][0] == my_slot
                         ]
-                        rel_ep = max(my_rel_ep, my_claim_ep, max(g_self_eps, default=0))
-                        _cancel_claim(b)
-                        notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
-                        state.released_epochs[b.bundle_id] = max(
-                            state.released_epochs.get(b.bundle_id, 0), rel_ep
+                        rel_ep = max(
+                            my_rel_ep,
+                            my_claim_ep,
+                            max(g_self_eps, default=0),
+                            cur_own_pg_ep,
                         )
+                        _cancel_claim(b)
+                        if bundle_owners.get(b.bundle_id) == self_v6:
+                            if self_v6 in nodes:
+                                nodes[self_v6].rem_mem += b.total_mem_16m
+                                nodes[self_v6].rem_cpu += b.total_cpu_pct
+                            bundle_owners.pop(b.bundle_id, None)
+                        self_released_b = True
+                        if rel_ep > my_rel_ep and rel_ep > 0:
+                            notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
+                            state.released_epochs[b.bundle_id] = max(my_rel_ep, rel_ep)
+                    else:
+                        # Release any stale self-grants below my_claim_ep
+                        stale_self = [
+                            gv_r[a][1]
+                            for a in anchors
+                            if a in gv_r
+                            and gv_r[a][0] == my_slot
+                            and my_rel_ep < gv_r[a][1] < my_claim_ep
+                        ]
+                        if my_rel_ep < own_pg_ep < my_claim_ep:
+                            stale_self.append(own_pg_ep)
+                        if stale_self:
+                            rel_ep = max(stale_self)
+                            notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
+                            state.released_epochs[b.bundle_id] = max(
+                                state.released_epochs.get(b.bundle_id, 0), rel_ep
+                            )
+                        # Losing claimant yields to lower slot with live unreleased non-split-voided grant
+                        lower_won = any(
+                            a in gv_r
+                            and gv_r[a][0] < my_slot
+                            and gv_r[a][1] >= my_claim_ep
+                            and (h := slot_to_v6.get(gv_r[a][0])) is not None
+                            and h in live_hosts
+                            and not _slot_released(root.v6, gv_r[a][0], gv_r[a][1])
+                            and max_spl < gv_r[a][1]
+                            for a in anchors
+                        )
+                        if lower_won:
+                            g_self_eps = [
+                                gv_r[a][1] for a in anchors if a in gv_r and gv_r[a][0] == my_slot
+                            ]
+                            rel_ep = max(
+                                my_rel_ep,
+                                my_claim_ep,
+                                max(g_self_eps, default=0),
+                                cur_own_pg_ep,
+                            )
+                            _cancel_claim(b)
+                            if bundle_owners.get(b.bundle_id) == self_v6:
+                                if self_v6 in nodes:
+                                    nodes[self_v6].rem_mem += b.total_mem_16m
+                                    nodes[self_v6].rem_cpu += b.total_cpu_pct
+                                bundle_owners.pop(b.bundle_id, None)
+                            self_released_b = True
+                            if rel_ep > my_rel_ep and rel_ep > 0:
+                                notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
+                                state.released_epochs[b.bundle_id] = max(my_rel_ep, rel_ep)
             elif my_slot is not None and my_claim_ep == 0 and not anchor_claimed_self and locally_stopped:
-                # Release any stale self-grant observed while stopped and not claiming
+                # Release any stale self-grant (including un-echoed local persisted self-grant)
+                # observed while stopped and not claiming.
                 stale_self = [
                     gv_r[a][1]
                     for a in anchors
                     if a in gv_r and gv_r[a][0] == my_slot and gv_r[a][1] > my_rel_ep
                 ]
+                if own_pg_ep > my_rel_ep:
+                    stale_self.append(own_pg_ep)
                 if stale_self:
                     rel_ep = max(stale_self)
+                    self_released_b = True
                     notify_actions.append(("release", f"{root.name}:{my_slot}:{rel_ep}"))
                     state.released_epochs[b.bundle_id] = max(
                         state.released_epochs.get(b.bundle_id, 0), rel_ep
@@ -3596,6 +3698,69 @@ def compute_reconcile_plan(
                                         notify_actions.append(
                                             ("grant", f"{root.name}:{my_slot}:{new_claim_ep}")
                                         )
+
+            # Preventive Pass-2 in-flight reservation in strict (-weight, bundle_id) order:
+            # keep tentative placement in bundle_owners and deduct capacity across ticks for
+            # unpromoted local claims and live unreleased non-split-voided grants.
+            if b.bundle_id not in bundle_owners and not self_released_b:
+                cur_max_spl = _max_split_void_seen(b)
+
+                def _slot_is_released_now(sl: int, ep: int) -> bool:
+                    if _slot_released(root.v6, sl, ep):
+                        return True
+                    if my_slot is not None and sl == my_slot:
+                        return state.released_epochs.get(b.bundle_id, 0) >= ep
+                    return False
+
+                tentative_host: IPv6Address | None = None
+                if (
+                    state.claiming_epochs.get(b.bundle_id, 0) > 0
+                    or (my_claim_ep > 0 and my_claim_ep > my_rel_ep)
+                ) and self_v6 in nodes:
+                    tentative_host = self_v6
+                else:
+                    live_gv = [
+                        (gv_r[a][1], gv_r[a][0], h)
+                        for a in anchors
+                        if a in gv_r
+                        and gv_r[a][1] > 0
+                        and cur_max_spl < gv_r[a][1]
+                        and not _slot_is_released_now(gv_r[a][0], gv_r[a][1])
+                        and (h := slot_to_v6.get(gv_r[a][0])) is not None
+                        and h in nodes
+                    ]
+                    best_gv_ep = max((ep for ep, _, _ in live_gv), default=0)
+                    best_gv_host: IPv6Address | None = (
+                        min(
+                            ((sl, h) for ep, sl, h in live_gv if ep == best_gv_ep),
+                            key=lambda pair: pair[0],
+                        )[1]
+                        if live_gv
+                        else None
+                    )
+                    cur_pg_res = state.persisted_grants.get(b.bundle_id)
+                    hold_start = state.grant_hold_ms.get(b.bundle_id)
+                    hold_expired = (
+                        hold_start is not None
+                        and (now_ms - hold_start) >= timing.takeover_hold_ms
+                    )
+                    if (
+                        cur_pg_res is not None
+                        and cur_pg_res[1] > 0
+                        and cur_max_spl < cur_pg_res[1]
+                        and not hold_expired
+                        and not _slot_is_released_now(cur_pg_res[0], cur_pg_res[1])
+                        and (pg_h := slot_to_v6.get(cur_pg_res[0])) is not None
+                        and pg_h in nodes
+                        and best_gv_ep <= cur_pg_res[1]
+                    ):
+                        tentative_host = pg_h
+                    elif best_gv_host is not None:
+                        tentative_host = best_gv_host
+
+                if tentative_host is not None:
+                    nodes[tentative_host].deduct(b.total_mem_16m, b.total_cpu_pct)
+                    bundle_owners[b.bundle_id] = tentative_host
         elif valid_claimants:
             claim_winner = min(valid_claimants, key=int)
             nodes[claim_winner].deduct(b.total_mem_16m, b.total_cpu_pct)
@@ -3647,6 +3812,136 @@ def compute_reconcile_plan(
                         for m in b.members:
                             notify_actions.append(("claim", m.name))
                         next_wakeup_ms = min(next_wakeup_ms, timing.intent_ms)
+
+    # Pass 2b: Grantee-side orphan sweep for uninstalled units no longer in local discovered pods
+    if is_v04_grant_mode and my_slot is not None:
+        known_pod_v6s = {p.v6 for p in pods}
+        known_bundle_ids = {b.bundle_id for b in bundles}
+        orphan_owned_v6s: set[IPv6Address] = set()
+        for bid, oep in state.owned_epochs.items():
+            if bid not in known_bundle_ids and oep > state.released_epochs.get(bid, 0):
+                raw_ov6 = _resolve_unit_v6(bid)
+                if raw_ov6:
+                    try:
+                        orphan_owned_v6s.add(parse_v6(raw_ov6))
+                    except (AddressValueError, ValueError):
+                        pass
+
+        handled_orphan_v6s: set[IPv6Address] = set()
+        orphan_state_bids = (
+            set(state.claiming_epochs)
+            | {
+                bid
+                for bid, (sl, ep) in state.persisted_grants.items()
+                if anchor_voting_ready and sl == my_slot and ep > 0
+            }
+        ) - known_bundle_ids
+        for bid in sorted(orphan_state_bids):
+            if (
+                (active_units is not None and bid in active_units)
+                or state.owned_epochs.get(bid, 0) > state.released_epochs.get(bid, 0)
+                or (STATE_DIR / "paused" / bid).exists()
+                or (STATE_DIR / "waking" / bid).exists()
+                or (STATE_DIR / "ready" / bid).exists()
+            ):
+                continue
+            raw_bv6 = _resolve_unit_v6(bid)
+            bid_v6: IPv6Address | None = None
+            if raw_bv6:
+                try:
+                    bid_v6 = parse_v6(raw_bv6)
+                except (AddressValueError, ValueError):
+                    bid_v6 = None
+            if bid_v6 is not None and self_v6 in rib.raw_owned_srcs.get(bid_v6, _EMPTY_V6):
+                continue
+            had_claim = (
+                bid in state.claiming_epochs
+                or bid in state.claiming_since_ms
+                or (bid_v6 is not None and self_v6 in intent_srcs.get(bid_v6, _EMPTY_V6))
+            )
+            cl_ep = state.claiming_epochs.pop(bid, 0)
+            state.claiming_since_ms.pop(bid, None)
+            pg_b = state.persisted_grants.get(bid)
+            own_pg_b = (
+                pg_b[1]
+                if (anchor_voting_ready and pg_b is not None and pg_b[1] > 0 and pg_b[0] == my_slot)
+                else 0
+            )
+            gv_d_b = grant_votes.get(bid_v6, {}) if bid_v6 is not None else {}
+            gv_self_b = [
+                gv_d_b[a][1]
+                for a in anchors
+                if a in gv_d_b and gv_d_b[a][0] == my_slot and gv_d_b[a][1] > 0
+            ]
+            intent_ep_b = rib.intent_epochs.get(bid_v6, {}).get(self_v6, 0) if bid_v6 is not None else 0
+            orphan_key_b = f"[{bid_v6}]" if bid_v6 is not None else ""
+            rel_seen_b = max(
+                state.released_epochs.get(bid, 0),
+                state.released_epochs.get(orphan_key_b, 0) if orphan_key_b else 0,
+                rib.released_epochs.get(bid_v6, {}).get(self_v6, 0) if bid_v6 is not None else 0,
+            )
+            rel_ep_b = max(cl_ep, own_pg_b, max(gv_self_b, default=0), intent_ep_b)
+            if rel_ep_b > rel_seen_b and rel_ep_b > 0:
+                notify_actions.append(("release", f"{bid}:{my_slot}:{rel_ep_b}"))
+                state.released_epochs[bid] = rel_ep_b
+                if orphan_key_b:
+                    state.released_epochs[orphan_key_b] = max(
+                        state.released_epochs.get(orphan_key_b, 0), rel_ep_b
+                    )
+            if had_claim:
+                notify_actions.append(("unclaim", bid))
+            if bid_v6 is not None:
+                handled_orphan_v6s.add(bid_v6)
+                if self_v6 in eligible_srcs.get(bid_v6, _EMPTY_V6):
+                    notify_actions.append(("ineligible", orphan_key_b))
+
+        orphan_v6s = (
+            set(grant_votes.keys())
+            | set(rib.intent_epochs.keys())
+            | set(rib.released_epochs.keys())
+            | set(eligible_srcs.keys())
+        ) - known_pod_v6s
+        for dst_v6 in sorted(orphan_v6s, key=int):
+            if dst_v6 in orphan_owned_v6s or self_v6 in rib.raw_owned_srcs.get(dst_v6, _EMPTY_V6):
+                continue
+            orphan_key = f"[{dst_v6}]"
+            gv_d = grant_votes.get(dst_v6, {})
+            if dst_v6 not in handled_orphan_v6s:
+                if self_v6 in eligible_srcs.get(dst_v6, _EMPTY_V6):
+                    notify_actions.append(("ineligible", orphan_key))
+                gv_self_eps = [
+                    gv_d[a][1]
+                    for a in anchors
+                    if a in gv_d and gv_d[a][0] == my_slot and gv_d[a][1] > 0
+                ]
+                intent_ep = rib.intent_epochs.get(dst_v6, {}).get(self_v6, 0)
+                rel_seen = max(
+                    state.released_epochs.get(orphan_key, 0),
+                    rib.released_epochs.get(dst_v6, {}).get(self_v6, 0),
+                )
+                rel_ep = max(max(gv_self_eps, default=0), intent_ep)
+                if rel_ep > rel_seen and rel_ep > 0:
+                    notify_actions.append(("release", f"{orphan_key}:{my_slot}:{rel_ep}"))
+                    state.released_epochs[orphan_key] = rel_ep
+                if self_v6 in intent_srcs.get(dst_v6, _EMPTY_V6):
+                    notify_actions.append(
+                        (
+                            "unclaim",
+                            f"{orphan_key}:{my_slot}:{intent_ep}" if intent_ep > 0 else orphan_key,
+                        )
+                    )
+            my_wire_rel_ep = rib.released_epochs.get(dst_v6, {}).get(self_v6, 0)
+            if (
+                my_wire_rel_ep > 0
+                and self_v6 not in intent_srcs.get(dst_v6, _EMPTY_V6)
+                and all(a in live_hosts for a in anchors)
+                and all(
+                    (gv_a := gv_d.get(a, (-1, 0)))[1] > my_wire_rel_ep
+                    or (gv_a[1] > 0 and gv_a[0] != my_slot)
+                    for a in anchors
+                )
+            ):
+                notify_actions.append(("unrelease", f"{orphan_key}:{my_slot}:{my_wire_rel_ep}"))
 
     # Pass 3: Emit systemd target actions
     systemd_actions = [("start", "mesh-quorum.target")]
@@ -4951,6 +5246,16 @@ def cmd_bootstrap() -> None:
 def _resolve_unit_v6(unit_prefix: str, explicit_v6: str = "") -> str:
     if explicit_v6:
         return canon_ipv6(explicit_v6)
+    if unit_prefix.startswith("[") and unit_prefix.endswith("]"):
+        try:
+            return canon_ipv6(unit_prefix[1:-1])
+        except (AddressValueError, ValueError):
+            return ""
+    if ":" in unit_prefix:
+        try:
+            return canon_ipv6(unit_prefix)
+        except (AddressValueError, ValueError):
+            pass
     if unit_prefix != "local":
         meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
         if meta is not None:
@@ -4961,7 +5266,7 @@ def _resolve_unit_v6(unit_prefix: str, explicit_v6: str = "") -> str:
                 try:
                     raw = sf.read_text(encoding="utf-8").strip()
                     if raw:
-                        return canon_ipv6(raw)
+                        return canon_ipv6(raw.split()[0])
                 except (OSError, AddressValueError, ValueError):
                     pass
     return ""
@@ -4979,6 +5284,26 @@ def _send_notify_dgram(msg: str) -> None:
 
 
 def _parse_notify_target(action: str, target: str) -> tuple[str, int, int, bool]:
+    if target.startswith("[") and "]" in target:
+        end = target.index("]")
+        host_part = target[1:end]
+        rest = target[end + 1 :]
+        try:
+            canon = canon_ipv6(host_part)
+        except (AddressValueError, ValueError):
+            canon = host_part
+        stem = f"[{canon}]"
+        if rest.startswith(":"):
+            parts = rest[1:].split(":", 1)
+            if action in ("split-void", "unsplit-void"):
+                if len(parts) == 1:
+                    return stem, 0, int(parts[0]), True
+                return stem, int(parts[0]), int(parts[1]), True
+            if action in _EPOCH_BEARING_ACTIONS:
+                if len(parts) == 2:
+                    return stem, int(parts[0]), int(parts[1]), True
+                return stem, 0, int(parts[0]), True
+        return stem, 0, 0, False
     if action in ("split-void", "unsplit-void") and ":" in target:
         parts = target.split(":", 2)
         stem = _unit_stem(parts[0])
@@ -5060,6 +5385,26 @@ def cmd_notify(
     unit_prefix, grant_slot, grant_epoch, has_epoch = _parse_notify_target(action, target)
     v6 = _resolve_unit_v6(unit_prefix, explicit_v6)
     dgram_msg: str | None = None
+    is_bracketed_v6 = unit_prefix.startswith("[") and unit_prefix.endswith("]")
+
+    def _unlink_state_files_for_v6(subdir: str, target_v6: str) -> tuple[str, int, int] | None:
+        matched_t: tuple[str, int, int] | None = None
+        d = STATE_DIR / subdir
+        if not target_v6 or not d.is_dir():
+            return None
+        try:
+            entries = sorted(d.iterdir())
+        except OSError:
+            return None
+        for fp in entries:
+            if not fp.is_file():
+                continue
+            tr = _read_triple_file(fp)
+            if tr is not None and tr[0] == target_v6:
+                if matched_t is None or tr[2] > matched_t[2]:
+                    matched_t = tr
+                fp.unlink(missing_ok=True)
+        return matched_t
 
     match action:
         case "stop-cluster":
@@ -5128,6 +5473,10 @@ def cmd_notify(
             old_t = _read_triple_file(STATE_DIR / "claiming" / unit_prefix)
             (STATE_DIR / "claiming" / unit_prefix).unlink(missing_ok=True)
             eff_v6 = v6 or (old_t[0] if old_t is not None else "")
+            if is_bracketed_v6 and eff_v6:
+                matched_t = _unlink_state_files_for_v6("claiming", eff_v6)
+                if old_t is None:
+                    old_t = matched_t
             if has_epoch and grant_epoch > 0:
                 eff_sl, eff_ep = grant_slot, grant_epoch
             elif old_t is not None and old_t[2] > 0:
@@ -5199,6 +5548,10 @@ def cmd_notify(
             old_t = _read_triple_file(rel_file)
             rel_file.unlink(missing_ok=True)
             eff_v6 = v6 or (old_t[0] if old_t is not None else "")
+            if is_bracketed_v6 and eff_v6:
+                matched_t = _unlink_state_files_for_v6("released", eff_v6)
+                if old_t is None:
+                    old_t = matched_t
             if has_epoch and grant_epoch > 0:
                 eff_sl, eff_ep = grant_slot, grant_epoch
             elif old_t is not None and old_t[2] > 0:
