@@ -251,6 +251,8 @@ Anchor hosts keep no persistent cluster state on disk, so rebooting, reinstallin
 
 After booting, an anchor automatically waits one failover window (18 seconds by default for up to 99 hosts, or 26 seconds for 100 or more hosts) and synchronises with a peer anchor before casting votes. Any pod that relied on the anchor before the reboot will already have stopped or moved on, so reboots cannot trigger duplicate pods.
 
+During rolling anchor maintenance, wait for the rebooted anchor to finish its cooldown and rejoin active pod grants (visible in `mesh-status --json`) before rebooting the next anchor so running pods stay uninterrupted.
+
 ### Reload FRR configuration and firewall rules
 
 ```sh

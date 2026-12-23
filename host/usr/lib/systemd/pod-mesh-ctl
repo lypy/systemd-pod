@@ -52,6 +52,8 @@ _STATE_SUBDIRS: Final[tuple[str, ...]] = (
     "split-voids",
 )
 _EMPTY_V6: Final[frozenset[IPv6Address]] = frozenset()
+_EMPTY_STR: Final[frozenset[str]] = frozenset()
+_AUTO_UNEVICT_FLAGS: Final[frozenset[str]] = frozenset({"paused", "owner"})
 MACHINES_DIR = Path(os.environ.get("POD_MACHINES_DIR", "/var/lib/machines"))
 RUN_PODS_DIR = Path("/run/pods")
 
@@ -528,7 +530,7 @@ def _read_v6_and_epoch(path: Path) -> tuple[str, int]:
         if not parts:
             return "", 0
         v6 = canon_ipv6(parts[0])
-        if parts[-1] == "paused":
+        while len(parts) > 1 and parts[-1] in _AUTO_UNEVICT_FLAGS:
             parts = parts[:-1]
         if len(parts) >= 3:
             ep = int(parts[2])
@@ -2495,9 +2497,11 @@ def compute_reconcile_plan(
     fenced_hosts: set[IPv6Address] | None = None,
     auto_unevict_units: set[str] | frozenset[str] = frozenset(),
     paused_auto_unevict_units: set[str] | frozenset[str] = frozenset(),
+    owner_auto_unevict_units: set[str] | frozenset[str] | None = None,
     evict_epochs: dict[str, int] | None = None,
     active_units: set[str] | frozenset[str] | None = None,
 ) -> ReconcilePlan:
+    owner_auto_unevict_set = owner_auto_unevict_units or _EMPTY_STR
     rib = _index_safi_rib_v04(rules)
     drained_nodes = rib.drained_nodes
     nodes = rib.nodes
@@ -2856,6 +2860,8 @@ def compute_reconcile_plan(
             if auto_unevict_units and not is_stopped and not local_drained:
                 b_auto = [m.name for m in b.members if m.name in auto_unevict_units]
                 if b_auto:
+                    is_paused_evict = any(m.name in paused_auto_unevict_units for m in b.members)
+                    is_owner_evict = any(m.name in owner_auto_unevict_set for m in b.members)
                     ev_ep = max(
                         max((evict_epochs or {}).get(name, 0) for name in b_auto),
                         max(state.evict_epochs.get(name, 0) for name in b_auto),
@@ -2864,30 +2870,43 @@ def compute_reconcile_plan(
                             default=0,
                         ),
                     )
-                    # Causal auto-unevict requires peer READY(e') with e' > evict_epoch,
-                    # except voluntary eviction of an already-paused sleeping pod (paused_auto_unevict_units),
-                    # which may also auto-unevict on peer OWNED_PAUSED(e') with e' > evict_epoch.
+
+                    def _peer_satisfies_auto_unevict(h: IPv6Address, peer_ep: int) -> bool:
+                        if is_v04_grant_mode:
+                            if peer_ep > ev_ep:
+                                return True
+                            if is_owner_evict and peer_ep > 0:
+                                h_slot = slot_of.get(h)
+                                if h_slot is not None and _has_grant_majority(
+                                    root.v6, h_slot, exact_epoch=peer_ep
+                                ):
+                                    return True
+                            return False
+                        return peer_ep > ev_ep or (ev_ep == 0 and peer_ep == 0)
+
+                    # Causal auto-unevict requires peer READY(e') (or OWNED_PAUSED(e') when
+                    # evicted while already paused) with e' > evict_epoch, OR (for an evicted
+                    # active owner after simultaneous anchor amnesia / epoch reset) an
+                    # exact-epoch 2-of-3 live CLAIM_GRANT majority for peer h at e' > 0.
                     if all(
                         self_v6 not in owned_srcs.get(m.v6, _EMPTY_V6)
+                        and (active_units is None or m.name not in active_units)
                         and any(
                             h != self_v6
                             and h in live_hosts
                             and (
                                 (
                                     h in ready_srcs.get(m.v6, _EMPTY_V6)
-                                    and (
-                                        rib.ready_epochs.get(m.v6, {}).get(h, 0) > ev_ep
-                                        if is_v04_grant_mode
-                                        else (
-                                            rib.ready_epochs.get(m.v6, {}).get(h, 0) > ev_ep
-                                            or (ev_ep == 0 and rib.ready_epochs.get(m.v6, {}).get(h, 0) == 0)
-                                        )
+                                    and _peer_satisfies_auto_unevict(
+                                        h, rib.ready_epochs.get(m.v6, {}).get(h, 0)
                                     )
                                 )
                                 or (
-                                    m.name in paused_auto_unevict_units
+                                    is_paused_evict
                                     and h in paused_srcs.get(m.v6, _EMPTY_V6)
-                                    and rib.paused_epochs.get(m.v6, {}).get(h, 0) > ev_ep
+                                    and _peer_satisfies_auto_unevict(
+                                        h, rib.paused_epochs.get(m.v6, {}).get(h, 0)
+                                    )
                                 )
                             )
                             for h in owned_srcs.get(m.v6, _EMPTY_V6)
@@ -2973,7 +2992,7 @@ def compute_reconcile_plan(
                             state.observed_owners.pop(b.bundle_id, None)
                             state.ungraceful_lost_ms.pop(b.bundle_id, None)
 
-    # Pass 1.5: AnchorDoRestore, AnchorDoClear, and stale RELEASED(e_old) GC
+    # Pass 1.5: AnchorDoAdoptActiveOwner, AnchorDoRestore, AnchorDoClear, and stale RELEASED(e_old) GC
     # MUST run even when bundle_owners is populated (active owner present!).
     if is_v04_grant_mode:
         for b in bundles:
@@ -2992,14 +3011,19 @@ def compute_reconcile_plan(
             )
             max_spl = _max_split_void_seen(b)
 
-            # Stale RELEASED(e_old) GC once all live anchors have moved past e_old
+            # Stale RELEASED(e_old) GC once all configured anchors are live and have moved past e_old
+            # (either epoch > e_old, or all anchors hold a positive-epoch grant for a different slot).
             if (
                 my_claim_ep == 0
                 and my_wire_rel_ep > 0
                 and my_slot is not None
                 and _is_locally_stopped(b, my_rel_ep)
                 and all(a in live_hosts for a in anchors)
-                and all(gv_r.get(a, (-1, 0))[1] > my_wire_rel_ep for a in anchors)
+                and all(
+                    (gv_a := gv_r.get(a, (-1, 0)))[1] > my_wire_rel_ep
+                    or (gv_a[1] > 0 and gv_a[0] != my_slot)
+                    for a in anchors
+                )
             ):
                 notify_actions.append(("unrelease", f"{root.name}:{my_slot}:{my_wire_rel_ep}"))
 
@@ -3008,6 +3032,7 @@ def compute_reconcile_plan(
                 g_slot = pg[0] if (pg is not None and pg[1] > 0) else -1
                 g_epoch = pg[1] if (pg is not None and pg[1] > 0) else 0
                 has_grant = g_epoch > 0
+                p_split = state.persisted_split_voids.get(b.bundle_id, 0)
                 adv_g_active = (self_v6 in gv_r) or (b.bundle_id in state.advertised_grants)
                 g_host = slot_to_v6.get(g_slot) if has_grant else None
                 g_down = has_grant and (g_host is None or g_host not in live_hosts)
@@ -3060,7 +3085,59 @@ def compute_reconcile_plan(
                     or (g_epoch > 0 and max_spl >= g_epoch)
                 ):
                     state.grant_hold_ms.pop(b.bundle_id, None)
-                if (
+
+                # AnchorDoAdoptActiveOwner: after stateless anchor reboot (or stale-epoch
+                # partition heal), adopt an active non-vetoed/non-drained/non-released
+                # owner that already holds a live 2-of-3 CLAIM_GRANT majority at winner_ep,
+                # restoring full 3-of-3 grant redundancy across rolling anchor maintenance.
+                is_stopped = any(m.v6 in stopped_pods for m in b.members)
+                winner = bundle_owners[b.bundle_id]
+                winner_slot = slot_of.get(winner)
+                winner_ep = (
+                    rib.owned_epochs.get(root.v6, {}).get(winner, 0)
+                    if winner in owned_srcs.get(root.v6, _EMPTY_V6)
+                    else 0
+                )
+                winner_vetoed = (
+                    winner in drained_nodes
+                    or any(winner in veto_srcs.get(m.v6, _EMPTY_V6) for m in b.members)
+                    or (
+                        winner == self_v6
+                        and (local_drained or any(m.masked or m.failed for m in b.members))
+                    )
+                )
+                has_higher_grant = any(
+                    a in live_hosts and a in gv_r and gv_r[a][1] > winner_ep
+                    for a in anchors
+                )
+                can_adopt = (
+                    not is_stopped
+                    and winner in live_hosts
+                    and winner_slot is not None
+                    and winner_ep > 0
+                    and winner_ep <= MAX_WIRE_EPOCH
+                    and not winner_vetoed
+                    and not _slot_released(root.v6, winner_slot, winner_ep)
+                    and rib.released_epochs.get(root.v6, {}).get(winner, 0) < winner_ep
+                    and (not has_grant or winner_ep > g_epoch)
+                    and winner_ep > max_spl
+                    and _has_grant_majority(root.v6, winner_slot, exact_epoch=winner_ep)
+                    and not has_higher_grant
+                )
+                if can_adopt:
+                    if max_spl > p_split:
+                        state.persisted_split_voids[b.bundle_id] = max_spl
+                        notify_actions.append(("split-void", f"{root.name}:{max_spl}"))
+                    state.persisted_grants[b.bundle_id] = (winner_slot, winner_ep)
+                    state.advertised_grants[b.bundle_id] = (winner_slot, winner_ep)
+                    state.bundle_epochs[b.bundle_id] = max(
+                        state.bundle_epochs.get(b.bundle_id, 0), winner_ep
+                    )
+                    notify_actions.append(("grant", f"{root.name}:{winner_slot}:{winner_ep}"))
+                    state.ungraceful_lost_ms.pop(b.bundle_id, None)
+                    state.grant_pin_ms.pop(b.bundle_id, None)
+                    state.grant_hold_ms.pop(b.bundle_id, None)
+                elif (
                     has_grant
                     and not adv_g_active
                     and not can_adv
@@ -4924,7 +5001,7 @@ def _read_triple_file(path: Path) -> tuple[str, int, int] | None:
         parts = path.read_text(encoding="utf-8").strip().split()
         if not parts:
             return None
-        if parts[-1] == "paused":
+        while len(parts) > 1 and parts[-1] in _AUTO_UNEVICT_FLAGS:
             parts = parts[:-1]
         if not parts:
             return None
@@ -5333,6 +5410,21 @@ def cmd_pre_withdraw(target: str) -> None:
     )
 
 
+def _unlink_sibling_auto_unevict(unit_prefix: str) -> None:
+    auto_dir = STATE_DIR / "auto-unevict"
+    if not auto_dir.is_dir():
+        return
+    try:
+        has_any = any(auto_dir.iterdir())
+    except OSError:
+        return
+    if not has_any:
+        return
+    for m in _resolve_bundle_members(unit_prefix):
+        if m.name != unit_prefix and not (STATE_DIR / "vetoed" / m.name).exists():
+            (auto_dir / m.name).unlink(missing_ok=True)
+
+
 def cmd_evict(target: str, sticky: bool = False) -> None:
     unit_prefix = _unit_stem(target)
     v6 = _resolve_unit_v6(unit_prefix)
@@ -5346,10 +5438,12 @@ def cmd_evict(target: str, sticky: bool = False) -> None:
             members = _resolve_bundle_members(unit_prefix)
             root_name = _resolve_bundle_root_name(unit_prefix, members)
             own_ep, own_sl = load_local_owned_epoch_and_slot(root_name)
-    evict_ep = max(1, own_ep) if own_ep > 0 else 0
+    is_owner_evict = own_ep > 0
+    evict_ep = max(1, own_ep) if is_owner_evict else 0
     unit_timeout = _read_unit_timeout_stop_sec(unit_prefix)
     stop_timeout = min(300, max(45, (unit_timeout or 30) + 30))
     is_paused_evict = False
+    pause_members: list[PodSpec] = []
     if not sticky and v6 and (STATE_DIR / "paused" / unit_prefix).exists():
         pause_members = _resolve_bundle_members(unit_prefix)
         check_names = list(dict.fromkeys([unit_prefix, *(m.name for m in pause_members)]))
@@ -5359,15 +5453,31 @@ def cmd_evict(target: str, sticky: bool = False) -> None:
             and not is_unit_failed_locally(n)
             for n in check_names
         )
+
+    def _auto_unevict_content(member_v6: str) -> str:
+        flags: list[str] = []
+        if is_owner_evict:
+            flags.append("owner")
+        if is_paused_evict:
+            flags.append("paused")
+        if flags:
+            return f"{member_v6} {evict_ep} {' '.join(flags)}"
+        return f"{member_v6} {evict_ep}" if evict_ep > 0 else member_v6
+
     auto_unevict_path = STATE_DIR / "auto-unevict" / unit_prefix
     if sticky:
         auto_unevict_path.unlink(missing_ok=True)
+        _unlink_sibling_auto_unevict(unit_prefix)
     elif v6:
+        atomic_write_text(auto_unevict_path, _auto_unevict_content(v6), mode=0o600)
         if is_paused_evict:
-            content = f"{v6} {evict_ep} paused"
-        else:
-            content = f"{v6} {evict_ep}" if evict_ep > 0 else v6
-        atomic_write_text(auto_unevict_path, content, mode=0o600)
+            for m in pause_members:
+                if m.name != unit_prefix:
+                    atomic_write_text(
+                        STATE_DIR / "auto-unevict" / m.name,
+                        _auto_unevict_content(str(m.v6)),
+                        mode=0o600,
+                    )
     veto_target = f"{unit_prefix}:{own_sl}:{evict_ep}" if evict_ep > 0 else unit_prefix
     cmd_notify("veto", veto_target, v6)
     cmd_notify("unready", unit_prefix, v6)
@@ -5409,6 +5519,7 @@ def cmd_unevict(target: str) -> None:
     svc = _unit_service(unit_prefix)
     v6 = _resolve_unit_v6(unit_prefix)
     (STATE_DIR / "auto-unevict" / unit_prefix).unlink(missing_ok=True)
+    _unlink_sibling_auto_unevict(unit_prefix)
     subprocess.run(["/bin/systemctl", "unmask", "--runtime", svc], check=False, timeout=10)
     subprocess.run(["/bin/systemctl", "reset-failed", svc], check=False, timeout=10)
     cmd_notify("unveto", unit_prefix, v6)
@@ -6682,6 +6793,7 @@ def reconcile_once(
     local_drained = (STATE_DIR / "drained").exists()
     auto_unevict_names: set[str] = set()
     paused_auto_unevict_names: set[str] = set()
+    owner_auto_unevict_names: set[str] = set()
     auto_unevict_dir = STATE_DIR / "auto-unevict"
     if auto_unevict_dir.is_dir():
         try:
@@ -6691,13 +6803,17 @@ def reconcile_once(
                 auto_unevict_names.add(fp.name)
                 try:
                     parts = fp.read_text(encoding="utf-8").strip().split()
-                    if len(parts) >= 3 and parts[2] == "paused":
+                    flags = set(parts[1:]) & _AUTO_UNEVICT_FLAGS
+                    if "paused" in flags:
                         paused_auto_unevict_names.add(fp.name)
+                    if "owner" in flags:
+                        owner_auto_unevict_names.add(fp.name)
                 except OSError:
                     continue
         except OSError:
             auto_unevict_names = set()
             paused_auto_unevict_names = set()
+            owner_auto_unevict_names = set()
     evict_epochs = load_local_evict_epochs()
     for k, ep in evict_epochs.items():
         if ep > state.evict_epochs.get(k, 0):
@@ -6722,6 +6838,7 @@ def reconcile_once(
         node_slots=node_slots,
         auto_unevict_units=auto_unevict_names,
         paused_auto_unevict_units=paused_auto_unevict_names,
+        owner_auto_unevict_units=owner_auto_unevict_names,
         evict_epochs=state.evict_epochs,
         active_units=active_units,
     )

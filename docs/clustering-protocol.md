@@ -120,6 +120,7 @@ flowchart TB
 
 - Root anchors are stateless and keep runtime state only in volatile memory under `/run/systemd-pod-mesh/`.
 - After a host reboot, an anchor enforces a one-time cooldown equal to `POD_MESH_TAKEOVER_HOLD_MS` (`18 s` in 2-level / `26 s` in 3-level) and waits for BGP End-of-RIB (`EOR`) synchronisation from a peer anchor (with a bounded fallback deadline) before casting any vote. Any pre-reboot owner that relied on that anchor's grant will already have fenced before voting resumes.
+- Once cooldown and `EOR` synchronisation finish, the anchor automatically rejoins grants for healthy pods already backed by the other two anchors, restoring full 3-of-3 redundancy.
 - Restarting `mesh-bmp.service` alone within the same boot preserves volatile state under `/run/systemd-pod-mesh/` and skips the cooldown without disrupting running pods.
 
 ### Split-vote recovery

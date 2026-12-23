@@ -39,7 +39,7 @@
 (*     VETOED(e_evict) upon observing peer READY(e' > e_evict), OR peer    *)
 (*     OWNED_PAUSED(e' > e_evict) ONLY when evicted while PAUSED (Fix C).  *)
 (*                                                                         *)
-(* Stateless anchor reboot & per-boot cooldown (v0.4.0 f65bdd1, Fix A/B):  *)
+(* Stateless anchor reboot & per-boot cooldown (v0.4.0 / v0.4.1):          *)
 (*   - All anchor vote state (memGrant, memSplit) lives ONLY in ephemeral  *)
 (*     /run tmpfs (no /var/lib durable store) and is WIPED on HostCrash /  *)
 (*     HostRecover (along with owned/released/evict state).                *)
@@ -57,6 +57,21 @@
 (*     eorSynced[a] := TRUE after syncing any single reachable peer anchor *)
 (*     p; AnchorDoEorFallback(a) sets eorSynced[a] := TRUE once            *)
 (*     bootCooldown[a] = 0 (matching eor_sync_window_ms >= takeover_hold). *)
+(*   - v0.4.1 rolling-reboot grant adoption (AnchorDoAdoptActiveOwner):    *)
+(*     once AnchorVotingReady(a) holds, if an active non-drained,          *)
+(*     non-vetoed, non-released owner w at ownEp > 0 already holds a       *)
+(*     2-of-3 live CLAIM_GRANT(w, ownEp) majority (HasExactGrantMajority), *)
+(*     gEpoch < ownEp, ownEp > maxSpl, and no live anchor advertises a     *)
+(*     grant > ownEp, anchor a adopts (w, ownEp), restoring 3-of-3         *)
+(*     redundancy across rolling anchor reboots without fencing healthy    *)
+(*     running pods.                                                       *)
+(*   - v0.4.1 epoch-reset-resilient auto-unevict & stale RELEASED GC:      *)
+(*     EvictPod records evictWasOwner[n] = TRUE; CausalAutoUnevict clears  *)
+(*     eviction on peer W_READY(e') (or W_PAUSED(e') when evictPaused[n])  *)
+(*     when e' > evictEpoch[n] OR (evictWasOwner[n] /\                     *)
+(*     HasExactGrantMajority(n, h, e')). Stale RELEASED(e_old) is GC'd     *)
+(*     once all 3 anchors are live and each holds a grant > e_old OR a     *)
+(*     live grant (ep > 0) for a different host != n.                      *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -198,6 +213,7 @@ VARIABLES
     autoUnevict,      \* [Nodes -> BOOLEAN]
     evictEpoch,       \* [Nodes -> Epochs]
     evictPaused,      \* [Nodes -> BOOLEAN] (Fix C: TRUE iff evicted while PH_PAUSED)
+    evictWasOwner,    \* [Nodes -> BOOLEAN] (v0.4.1: TRUE iff evicted while active owner on n)
     localPhase,       \* [Nodes -> AllPhases]
     localEpoch,       \* [Nodes -> Epochs]
     myClaimEpoch,     \* [Nodes -> Epochs]
@@ -215,7 +231,7 @@ physVars == <<alive, reachable, isolated, partitionCount, crashCount, evictCount
 advVars  == <<advPeer, advOwn, advGrt>>
 memVars  == <<memGrant, memSplit, bootGrantHistory, eorSynced, bootGen>>
 ribVars  == <<ribPeer, ribOwn, ribGrt>>
-locVars  == <<drained, masked, autoUnevict, evictEpoch, evictPaused, localPhase, localEpoch, myClaimEpoch>>
+locVars  == <<drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, localPhase, localEpoch, myClaimEpoch>>
 tmrVars  == <<quorumActive, leaseElapsed, fenceTimer, pinElapsed, inHold, holdElapsed, bootCooldown>>
 vars     == <<physVars, advVars, memVars, ribVars, locVars, tmrVars>>
 
@@ -234,9 +250,12 @@ RawQuorum(o) ==
     /\ ribPeer[o][o][1] # HOST_NONE
     /\ 2 * LiveAnchorCount(o) > 3
 
-HasGrantMajorityFor(n, e) ==
+HasExactGrantMajority(o, h, e) ==
     e > 0 /\ 2 * Cardinality({ a \in Anchors :
-        ribPeer[n][a][1] # HOST_NONE /\ ribGrt[n][a][1] = n /\ ribGrt[n][a][2] = e }) > 3
+        ribPeer[o][a][1] # HOST_NONE /\ ribGrt[o][a][1] = h /\ ribGrt[o][a][2] = e }) > 3
+
+HasGrantMajorityFor(n, e) ==
+    HasExactGrantMajority(n, n, e)
 
 \* Grant-backed 2-of-3 quorum lease (Catch 2 & #33):
 \* While owning a pod at epoch e, >= 2 live anchors must actively advertise (self, >= e).
@@ -376,6 +395,7 @@ Init ==
     /\ autoUnevict      = [n \in Nodes |-> FALSE]
     /\ evictEpoch       = [n \in Nodes |-> 0]
     /\ evictPaused      = [n \in Nodes |-> FALSE]
+    /\ evictWasOwner    = [n \in Nodes |-> FALSE]
     /\ localPhase       = [n \in Nodes |-> PH_STOPPED]
     /\ localEpoch       = [n \in Nodes |-> 0]
     /\ myClaimEpoch     = [n \in Nodes |-> IF INIT_SPLIT3 THEN 1 ELSE 0]
@@ -430,7 +450,7 @@ ReconcileStartFence(n) ==
           /\ pinElapsed'   = IF n \in Anchors THEN [pinElapsed EXCEPT ![n] = 0] ELSE pinElapsed
           /\ inHold'       = IF n \in Anchors THEN [inHold EXCEPT ![n] = FALSE] ELSE inHold
           /\ holdElapsed'  = IF n \in Anchors THEN [holdElapsed EXCEPT ![n] = 0] ELSE holdElapsed
-    /\ UNCHANGED <<physVars, memVars, drained, masked, autoUnevict, evictEpoch, evictPaused,
+    /\ UNCHANGED <<physVars, memVars, drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner,
                    leaseElapsed, bootCooldown>>
 
 \* -------------------------------------------------------------------------
@@ -446,7 +466,7 @@ FinishFence(n) ==
           /\ advOwn'     = [advOwn     EXCEPT ![n] = newO]
           /\ ribOwn'     = [ribOwn     EXCEPT ![n][n] = newO]
     /\ UNCHANGED <<physVars, advPeer, advGrt, memVars, ribPeer, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused, myClaimEpoch, tmrVars>>
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, myClaimEpoch, tmrVars>>
 
 \* -------------------------------------------------------------------------
 \* Action 4a: AnchorDoEor (Fix B: 1-peer-anchor BMP EOR or fallback timeout)
@@ -504,9 +524,43 @@ AnchorCanAdv(a, gSlot, gEpoch, maxSpl, spl3, spl2) ==
     \/ (spl2 /\ AllSplitSlotsReleased(a, gSlot, gEpoch))
     \/ (advGrt[a] = NO_GRT /\ inHold[a] /\ holdElapsed[a] >= TAKEOVER_HOLD)
 
-AnchorDoRestore(a, gSlot, gEpoch, gDown, spl2, canAdv) ==
+CanAdoptActiveOwner(a, gEpoch, maxSpl) ==
+    \E w \in Nodes :
+        /\ ribPeer[a][w][1] = HOST_READY
+        /\ ribPeer[a][w][3] = 0
+        /\ ribOwn[a][w][1] # W_NONE
+        /\ ribOwn[a][w][2] > 0
+        /\ ribOwn[a][w][3] < ribOwn[a][w][2]
+        /\ gEpoch < ribOwn[a][w][2]
+        /\ ribOwn[a][w][2] > maxSpl
+        /\ HasExactGrantMajority(a, w, ribOwn[a][w][2])
+        /\ ~\E x \in Anchors : ribPeer[a][x][1] # HOST_NONE /\ ribGrt[a][x][2] > ribOwn[a][w][2]
+
+AnchorDoAdoptActiveOwner(a, gEpoch, maxSpl) ==
+    \E w \in Nodes :
+        /\ ribPeer[a][w][1] = HOST_READY
+        /\ ribPeer[a][w][3] = 0
+        /\ ribOwn[a][w][1] # W_NONE
+        /\ \E ownEp \in {ribOwn[a][w][2]}, newSv \in {Max(memSplit[a], maxSpl)} :
+             /\ ownEp > 0
+             /\ ribOwn[a][w][3] < ownEp
+             /\ gEpoch < ownEp
+             /\ ownEp > maxSpl
+             /\ HasExactGrantMajority(a, w, ownEp)
+             /\ ~\E x \in Anchors : ribPeer[a][x][1] # HOST_NONE /\ ribGrt[a][x][2] > ownEp
+             /\ advGrt'           = [advGrt           EXCEPT ![a] = <<w, ownEp, newSv>>]
+             /\ ribGrt'           = [ribGrt           EXCEPT ![a][a] = <<w, ownEp, newSv>>]
+             /\ memGrant'         = [memGrant         EXCEPT ![a] = <<w, ownEp>>]
+             /\ memSplit'         = [memSplit         EXCEPT ![a] = newSv]
+             /\ bootGrantHistory' = [bootGrantHistory EXCEPT ![a][ownEp] = w]
+             /\ pinElapsed'       = [pinElapsed       EXCEPT ![a] = 0]
+             /\ inHold'           = [inHold           EXCEPT ![a] = FALSE]
+             /\ holdElapsed'      = [holdElapsed      EXCEPT ![a] = 0]
+
+AnchorDoRestore(a, gSlot, gEpoch, maxSpl, gDown, spl2, canAdv) ==
     /\ gSlot > 0 /\ advGrt[a] = NO_GRT /\ ~canAdv
     /\ ~gDown /\ ~spl2 /\ ~inHold[a]
+    /\ ~CanAdoptActiveOwner(a, gEpoch, maxSpl)
     /\ advGrt'       = [advGrt       EXCEPT ![a] = <<gSlot, gEpoch, memSplit[a]>>]
     /\ ribGrt'       = [ribGrt       EXCEPT ![a][a] = <<gSlot, gEpoch, memSplit[a]>>]
     /\ pinElapsed'   = [pinElapsed   EXCEPT ![a] = 0]
@@ -591,7 +645,8 @@ AnchorDoSameSlotUpgrade(a, gSlot, gEpoch, actOwn, canAdv) ==
 
 AnchorReconcileDispatch(a, gSlot, gEpoch, maxSpl, actOwn, spl3, spl2, gDown) ==
     \E canAdv \in {AnchorCanAdv(a, gSlot, gEpoch, maxSpl, spl3, spl2)} :
-      \/ AnchorDoRestore(a, gSlot, gEpoch, gDown, spl2, canAdv)
+      \/ AnchorDoAdoptActiveOwner(a, gEpoch, maxSpl)
+      \/ AnchorDoRestore(a, gSlot, gEpoch, maxSpl, gDown, spl2, canAdv)
       \/ AnchorDoSplit3(a, gEpoch, maxSpl, actOwn, spl3)
       \/ AnchorDoSameSlotUpgrade(a, gSlot, gEpoch, actOwn, canAdv)
       \/ AnchorDoWithdraw(a, gSlot, actOwn, gDown, spl2, canAdv)
@@ -652,7 +707,7 @@ ClaimPod(n) ==
           /\ quorumActive' = [quorumActive EXCEPT ![n] = TRUE]
           /\ leaseElapsed' = [leaseElapsed EXCEPT ![n] = 0]
     /\ UNCHANGED <<physVars, advOwn, advGrt, memVars, ribOwn, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused, localPhase, localEpoch,
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, localPhase, localEpoch,
                    fenceTimer, pinElapsed, inHold, holdElapsed, bootCooldown>>
 
 \* -------------------------------------------------------------------------
@@ -683,13 +738,14 @@ PromotePod(n) ==
           /\ quorumActive' = [quorumActive EXCEPT ![n] = TRUE]
           /\ leaseElapsed' = [leaseElapsed EXCEPT ![n] = 0]
     /\ UNCHANGED <<physVars, advGrt, memVars, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused,
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner,
                    fenceTimer, pinElapsed, inHold, holdElapsed, bootCooldown>>
 
 \* -------------------------------------------------------------------------
 \* Action 7: YieldSplitOrReleaseStale (loser yields; stale self-grants released;
-\*           stale RELEASED(e_old) withdrawn once all anchors advance > e_old;
-\*           allowed even while bootCooldown > 0 per f65bdd1:2996-3004, 3462-3474)
+\*           stale RELEASED(e_old) withdrawn once all 3 anchors are live and
+\*           moved > e_old or hold a live grant for another host; allowed even
+\*           while bootCooldown > 0)
 \* -------------------------------------------------------------------------
 YieldSplitOrReleaseStale(n) ==
     /\ alive[n]
@@ -731,16 +787,21 @@ YieldSplitOrReleaseStale(n) ==
                IN /\ advOwn' = [advOwn EXCEPT ![n] = newO]
                   /\ ribOwn' = [ribOwn EXCEPT ![n][n] = newO]
                   /\ UNCHANGED <<myClaimEpoch, advPeer, ribPeer>> )
-       \/ \* Catch 4 RIB hygiene: withdraw stale RELEASED(e_old) once all anchors moved > e_old
+       \/ \* Catch 4 RIB hygiene + v0.4.1 epoch-reset GC: withdraw stale RELEASED(e_old)
+          \* once all 3 anchors are live and each has either moved > e_old or holds a
+          \* live grant (ep > 0) for a different host != n.
           ( /\ myClaimEpoch[n] = 0 /\ advOwn[n][1] = W_NONE /\ advOwn[n][3] > 0
-            /\ \A a \in Anchors : ribPeer[n][a][1] # HOST_NONE /\ ribGrt[n][a][2] > advOwn[n][3]
+            /\ \A a \in Anchors :
+                 /\ ribPeer[n][a][1] # HOST_NONE
+                 /\ ( ribGrt[n][a][2] > advOwn[n][3]
+                      \/ (ribGrt[n][a][2] > 0 /\ ribGrt[n][a][1] # n) )
             /\ advOwn' = [advOwn EXCEPT ![n] = NO_OWN]
             /\ ribOwn' = [ribOwn EXCEPT ![n][n] = NO_OWN]
             /\ UNCHANGED <<myClaimEpoch, advPeer, ribPeer>> )
     /\ quorumActive' = [quorumActive EXCEPT ![n] = TRUE]
     /\ leaseElapsed' = [leaseElapsed EXCEPT ![n] = 0]
     /\ UNCHANGED <<physVars, advGrt, memVars, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused, localPhase, localEpoch,
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, localPhase, localEpoch,
                    fenceTimer, pinElapsed, inHold, holdElapsed, bootCooldown>>
 
 \* -------------------------------------------------------------------------
@@ -754,7 +815,7 @@ PodStartComplete(n) ==
           /\ advOwn'     = [advOwn     EXCEPT ![n] = newO]
           /\ ribOwn'     = [ribOwn     EXCEPT ![n][n] = newO]
     /\ UNCHANGED <<physVars, advPeer, advGrt, memVars, ribPeer, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused, localEpoch, myClaimEpoch, tmrVars>>
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, localEpoch, myClaimEpoch, tmrVars>>
 
 PodBecomeReady(n) ==
     /\ alive[n]
@@ -764,7 +825,7 @@ PodBecomeReady(n) ==
           /\ advOwn'     = [advOwn     EXCEPT ![n] = newO]
           /\ ribOwn'     = [ribOwn     EXCEPT ![n][n] = newO]
     /\ UNCHANGED <<physVars, advPeer, advGrt, memVars, ribPeer, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused, localEpoch, myClaimEpoch, tmrVars>>
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, localEpoch, myClaimEpoch, tmrVars>>
 
 PodStopComplete(n) ==
     /\ alive[n]
@@ -775,7 +836,7 @@ PodStopComplete(n) ==
           /\ advOwn'     = [advOwn     EXCEPT ![n] = newO]
           /\ ribOwn'     = [ribOwn     EXCEPT ![n][n] = newO]
     /\ UNCHANGED <<physVars, advPeer, advGrt, memVars, ribPeer, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused, myClaimEpoch, tmrVars>>
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, myClaimEpoch, tmrVars>>
 
 ClusterRibConverged ==
     /\ \A o, s \in Nodes : (alive[o] /\ s \in reachable[o]) => (ribPeer[o][s] = advPeer[s] /\ ribOwn[o][s] = advOwn[s])
@@ -798,7 +859,7 @@ LazyPodWake(n) ==
           /\ advOwn'     = [advOwn     EXCEPT ![n] = newO]
           /\ ribOwn'     = [ribOwn     EXCEPT ![n][n] = newO]
     /\ UNCHANGED <<physVars, advPeer, advGrt, memVars, ribPeer, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused, localEpoch, myClaimEpoch, tmrVars>>
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, localEpoch, myClaimEpoch, tmrVars>>
 
 LazyPodIdleSleep(n) ==
     /\ PodStartup = "sleep"
@@ -813,10 +874,10 @@ LazyPodIdleSleep(n) ==
           /\ lazyCount'  = lazyCount + 1
     /\ UNCHANGED <<alive, reachable, isolated, partitionCount, crashCount, evictCount, drainCount,
                    advPeer, advGrt, memVars, ribPeer, ribGrt,
-                   drained, masked, autoUnevict, evictEpoch, evictPaused, localEpoch, myClaimEpoch, tmrVars>>
+                   drained, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, localEpoch, myClaimEpoch, tmrVars>>
 
 \* -------------------------------------------------------------------------
-\* Action 10: EvictPod & CausalAutoUnevict (Bug7, Bug8 & Fix C paused evict!)
+\* Action 10: EvictPod & CausalAutoUnevict (Bug7, Bug8, Fix C & v0.4.1)
 \* -------------------------------------------------------------------------
 EvictPod(n) ==
     /\ evictCount < MAX_EVICTS
@@ -829,17 +890,18 @@ EvictPod(n) ==
            isPaused == localPhase[n] = PH_PAUSED
            newPr    == <<advPeer[n][1], FALSE, evEp, advPeer[n][4]>>
            newO     == IF isPaused THEN <<W_NONE, 0, Max(advOwn[n][3], localEpoch[n])>> ELSE advOwn[n]
-       IN /\ masked'      = [masked      EXCEPT ![n] = TRUE]
-          /\ autoUnevict' = [autoUnevict EXCEPT ![n] = TRUE]
-          /\ evictEpoch'  = [evictEpoch  EXCEPT ![n] = evEp]
-          /\ evictPaused' = [evictPaused EXCEPT ![n] = isPaused]
-          /\ advPeer'     = [advPeer     EXCEPT ![n] = newPr]
-          /\ ribPeer'     = [ribPeer     EXCEPT ![n][n] = newPr]
-          /\ localPhase'  = [localPhase  EXCEPT ![n] = IF isPaused THEN PH_STOPPED ELSE PH_STOPPING]
-          /\ localEpoch'  = [localEpoch  EXCEPT ![n] = IF isPaused THEN 0 ELSE localEpoch[n]]
-          /\ advOwn'      = [advOwn      EXCEPT ![n] = newO]
-          /\ ribOwn'      = [ribOwn      EXCEPT ![n][n] = newO]
-          /\ evictCount'  = evictCount + 1
+       IN /\ masked'        = [masked        EXCEPT ![n] = TRUE]
+          /\ autoUnevict'   = [autoUnevict   EXCEPT ![n] = TRUE]
+          /\ evictEpoch'    = [evictEpoch    EXCEPT ![n] = evEp]
+          /\ evictPaused'   = [evictPaused   EXCEPT ![n] = isPaused]
+          /\ evictWasOwner' = [evictWasOwner EXCEPT ![n] = TRUE]
+          /\ advPeer'       = [advPeer       EXCEPT ![n] = newPr]
+          /\ ribPeer'       = [ribPeer       EXCEPT ![n][n] = newPr]
+          /\ localPhase'    = [localPhase    EXCEPT ![n] = IF isPaused THEN PH_STOPPED ELSE PH_STOPPING]
+          /\ localEpoch'    = [localEpoch    EXCEPT ![n] = IF isPaused THEN 0 ELSE localEpoch[n]]
+          /\ advOwn'        = [advOwn        EXCEPT ![n] = newO]
+          /\ ribOwn'        = [ribOwn        EXCEPT ![n][n] = newO]
+          /\ evictCount'    = evictCount + 1
     /\ UNCHANGED <<alive, reachable, isolated, partitionCount, crashCount, drainCount, lazyCount,
                    advGrt, memVars, ribGrt, drained, myClaimEpoch, tmrVars>>
 
@@ -849,21 +911,24 @@ CausalAutoUnevict(n) ==
     /\ ( \/ \E h \in Nodes \ {n} :
               /\ ribPeer[n][h][1] # HOST_NONE
               /\ ribOwn[n][h][1] = W_READY
-              /\ ribOwn[n][h][2] > evictEpoch[n]
               /\ ribOwn[n][h][3] < ribOwn[n][h][2]
+              /\ ( ribOwn[n][h][2] > evictEpoch[n]
+                   \/ (evictWasOwner[n] /\ HasExactGrantMajority(n, h, ribOwn[n][h][2])) )
          \/ /\ evictPaused[n]
             /\ \E h \in Nodes \ {n} :
                  /\ ribPeer[n][h][1] # HOST_NONE
                  /\ ribOwn[n][h][1] = W_PAUSED
-                 /\ ribOwn[n][h][2] > evictEpoch[n]
-                 /\ ribOwn[n][h][3] < ribOwn[n][h][2] )
+                 /\ ribOwn[n][h][3] < ribOwn[n][h][2]
+                 /\ ( ribOwn[n][h][2] > evictEpoch[n]
+                      \/ (evictWasOwner[n] /\ HasExactGrantMajority(n, h, ribOwn[n][h][2])) ) )
     /\ LET newPr == <<advPeer[n][1], TRUE, 0, advPeer[n][4]>>
-       IN /\ masked'      = [masked      EXCEPT ![n] = FALSE]
-          /\ autoUnevict' = [autoUnevict EXCEPT ![n] = FALSE]
-          /\ evictEpoch'  = [evictEpoch  EXCEPT ![n] = 0]
-          /\ evictPaused' = [evictPaused EXCEPT ![n] = FALSE]
-          /\ advPeer'     = [advPeer     EXCEPT ![n] = newPr]
-          /\ ribPeer'     = [ribPeer     EXCEPT ![n][n] = newPr]
+       IN /\ masked'        = [masked        EXCEPT ![n] = FALSE]
+          /\ autoUnevict'   = [autoUnevict   EXCEPT ![n] = FALSE]
+          /\ evictEpoch'    = [evictEpoch    EXCEPT ![n] = 0]
+          /\ evictPaused'   = [evictPaused   EXCEPT ![n] = FALSE]
+          /\ evictWasOwner' = [evictWasOwner EXCEPT ![n] = FALSE]
+          /\ advPeer'       = [advPeer       EXCEPT ![n] = newPr]
+          /\ ribPeer'       = [ribPeer       EXCEPT ![n][n] = newPr]
     /\ UNCHANGED <<physVars, advOwn, advGrt, memVars, ribOwn, ribGrt,
                    drained, localPhase, localEpoch, myClaimEpoch, tmrVars>>
 
@@ -896,7 +961,7 @@ DrainNode(n) ==
           /\ ribOwn'       = [ribOwn       EXCEPT ![n][n] = newO]
           /\ drainCount'   = drainCount + 1
     /\ UNCHANGED <<alive, reachable, isolated, partitionCount, crashCount, evictCount, lazyCount,
-                   advGrt, memVars, ribGrt, masked, autoUnevict, evictEpoch, evictPaused, tmrVars>>
+                   advGrt, memVars, ribGrt, masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, tmrVars>>
 
 UndrainNode(n) ==
     /\ alive[n] /\ drained[n] /\ localPhase[n] = PH_STOPPED
@@ -908,7 +973,7 @@ UndrainNode(n) ==
           /\ advPeer' = [advPeer EXCEPT ![n] = newPr]
           /\ ribPeer' = [ribPeer EXCEPT ![n][n] = newPr]
     /\ UNCHANGED <<physVars, advOwn, advGrt, memVars, ribOwn, ribGrt,
-                   masked, autoUnevict, evictEpoch, evictPaused, localPhase, localEpoch, myClaimEpoch, tmrVars>>
+                   masked, autoUnevict, evictEpoch, evictPaused, evictWasOwner, localPhase, localEpoch, myClaimEpoch, tmrVars>>
 
 \* -------------------------------------------------------------------------
 \* Action 12: Async per-observer BGP/BMP RIB snapshot sync (matches cmd_bmp
@@ -1022,6 +1087,7 @@ HostCrash(n) ==
           /\ autoUnevict'      = [autoUnevict      EXCEPT ![n] = FALSE]
           /\ evictEpoch'       = [evictEpoch       EXCEPT ![n] = 0]
           /\ evictPaused'      = [evictPaused      EXCEPT ![n] = FALSE]
+          /\ evictWasOwner'    = [evictWasOwner    EXCEPT ![n] = FALSE]
           /\ localPhase'       = [localPhase       EXCEPT ![n] = PH_STOPPED]
           /\ localEpoch'       = [localEpoch       EXCEPT ![n] = 0]
           /\ myClaimEpoch'     = [myClaimEpoch     EXCEPT ![n] = 0]
@@ -1261,6 +1327,7 @@ TypeOK ==
     /\ autoUnevict \in [Nodes -> BOOLEAN]
     /\ evictEpoch \in [Nodes -> Epochs]
     /\ evictPaused \in [Nodes -> BOOLEAN]
+    /\ evictWasOwner \in [Nodes -> BOOLEAN]
     /\ localPhase \in [Nodes -> AllPhases]
     /\ localEpoch \in [Nodes -> Epochs]
     /\ myClaimEpoch \in [Nodes -> Epochs]
@@ -1314,8 +1381,9 @@ SingleGrantPerAnchorPerBootEpoch ==
           )
       ]_vars
 
-\* Fix C causal auto-unevict safety: clearing eviction requires either peer W_READY(e' > evictEpoch),
-\* OR peer W_PAUSED(e' > evictEpoch) ONLY when evicted while PH_PAUSED (never on active/waking evict).
+\* Fix C + v0.4.1 epoch-reset causal auto-unevict safety: clearing eviction requires peer
+\* W_READY(e') (or peer W_PAUSED(e') ONLY when evicted while PH_PAUSED — never on active/waking
+\* evict) with EITHER e' > evictEpoch[n] OR (evictWasOwner[n] /\ HasExactGrantMajority(n, h, e')).
 CausalAutoUnevictOnlyOnNewerReadyOrPausedEvict ==
     [][ \A n \in Nodes :
           (alive[n] /\ alive'[n] /\ evictEpoch[n] > 0 /\ evictEpoch'[n] = 0)
@@ -1323,8 +1391,9 @@ CausalAutoUnevictOnlyOnNewerReadyOrPausedEvict ==
                /\ ribPeer[n][h][1] # HOST_NONE
                /\ (ribOwn[n][h][1] = W_READY
                    \/ (evictPaused[n] /\ ribOwn[n][h][1] = W_PAUSED))
-               /\ ribOwn[n][h][2] > evictEpoch[n]
                /\ ribOwn[n][h][3] < ribOwn[n][h][2]
+               /\ ( ribOwn[n][h][2] > evictEpoch[n]
+                    \/ (evictWasOwner[n] /\ HasExactGrantMajority(n, h, ribOwn[n][h][2])) )
       ]_vars
 
 \* -------------------------------------------------------------------------

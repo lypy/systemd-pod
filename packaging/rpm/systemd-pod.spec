@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.4.0
+Version:        0.4.1
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,11 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Wed Dec 23 2026 Elijah Charles <elijah.charles@gmail.com> - 0.4.1-1
+- Adopt active-owner CLAIM_GRANT(slot, epoch) in Pass 1.5 once a rebooted or stale-epoch anchor finishes cooldown and EOR and observes a live 2-of-3 grant majority for a non-vetoed, non-drained, non-released owner, restoring 3-of-3 redundancy across rolling anchor reboots
+- Record owner flag in auto-unevict state and allow evicted active owners to auto-unevict on exact-epoch 2-of-3 peer grants and GC stale RELEASED once all three live anchors grant another slot, preventing permanent masking after simultaneous 3-anchor amnesia epoch resets
+- Propagate paused and owner auto-unevict markers across all members of sleeping BindsTo bundles in cmd_evict() and compute_reconcile_plan()
+
 * Tue Dec 22 2026 Elijah Charles <elijah.charles@gmail.com> - 0.4.0-1
 - Implement stateless causal BGP leaderless protocol with per-boot anchor cooldown
 - Pack 31-bit monotonic epoch and 16-bit slot inside existing 54 B SAFI 133 FlowSpec NLRI (WAKING=9, RELEASED=10, SPLIT_VOID=11) and fix parse_frr_vtysh_stream key collision with order-independent max-epoch reduction
