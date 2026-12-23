@@ -1,18 +1,18 @@
 # Clustering and automatic pod failover
 
-`systemd-pod` includes an optional stateless leaderless scheduler (`pod-mesh-ctl`) for running mobile pods across a cluster of hosts. Each host exchanges node capacity, pod ownership, causal epochs, and anchor votes over its local FRR `bgpd` daemon using MP-BGP IPv6 FlowSpec, keeping all local runtime state under `/run/systemd-pod-mesh/` with no external consensus store or persistent disk database.
+`systemd-pod` can automatically place and fail over mobile pods across a cluster of three or more hosts. Hosts coordinate over their local FRR BGP daemon (`pod-bgp.service`), with no external database and no persistent cluster state on disk to back up or manage.
 
-Every host runs the same deterministic placement solver against its local BGP routing table. Voluntary drains and evictions hand over in **0 ms** via explicit `RELEASED(e)` messages, and ungraceful host crashes or partitions are protected by a grant-backed 2-of-3 owner lease and withdrawal-anchored takeover hold-down with BGP Graceful Restart disabled on SAFI 133.
+Every host runs the same placement rules against its local BGP routing table. Planned moves and host drains hand over immediately once a pod stops, while unexpected host failures wait a short safety window before failing over so a pod never runs on two hosts at once.
 
-For the BGP topology, 31-bit bit-packed NLRI layout, fencing inequality, environment variables, and wire-protocol states (`1..11`), see [docs/clustering-protocol.md](clustering-protocol.md).
+For the BGP architecture, scaling design, safety timing budget, and full `POD_MESH_*` reference, see [docs/clustering-protocol.md](clustering-protocol.md).
 
-## Quickstart: 3-node cluster setup
+## Quickstart: 3-node cluster
 
-In a 3-node cluster (`2001:db8::1`, `2001:db8::2`, and `2001:db8::3`), all three hosts act as root quorum anchors (`T_0`) and peer laterally with each other via `mesh-lateral`.
+In a 3-node cluster (`2001:db8::1`, `2001:db8::2`, and `2001:db8::3`), all three hosts act as quorum anchors. The cluster stays active whenever at least two of the three anchors can reach each other.
 
-### 1. Run `pod-bgp.service` with clustering enabled
+### 1. Start `pod-bgp.service` with clustering enabled
 
-Each cluster host runs a host-networked FRR BGP pod (`pod-bgp.service`) with its IPv6 loopback (`POD_MESH_SELF_V6`), the identical ordered cluster node list (`POD_MESH_NODES`), and the `mesh-bootstrap` post-start hook:
+Configure `pod-bgp.service` on each host with its own IPv6 loopback address (`POD_MESH_SELF_V6`), the identical ordered list of cluster hosts (`POD_MESH_NODES`), and the `mesh-bootstrap` post-start command:
 
 ```ini
 # /etc/systemd/system/pod-bgp.service (example for Host 1: 2001:db8::1)
@@ -51,7 +51,7 @@ Mount=volume=conf,target=/etc/frr
 Exec=/usr/lib/frr/bgpd -A 127.0.0.1 -f /dev/null
 ```
 
-Reload and restart `pod-bgp.service` on all three hosts so `pod-runtime` composes the mesh peerings (with `graceful-restart-disable` on mesh peer groups), opens TCP port 179 for cluster peers, initializes `/run/systemd-pod-mesh/`, and starts the local mesh sockets:
+Reload `systemd` and restart `pod-bgp.service` on all three hosts. `pod-runtime` automatically configures the FRR mesh peerings, opens TCP port 179 for cluster peers, and starts the local clustering services:
 
 ```sh
 sudo systemctl daemon-reload
@@ -60,7 +60,7 @@ sudo systemctl restart pod-bgp.service
 
 ### 2. Deploy a mobile pod unit
 
-Install mobile pod units in `/usr/local/lib/systemd/system/` with the `pod-mesh-` prefix on every eligible host. Each unit declares a unique IPv6 identifier (`POD_MESH_V6`), resource budgets (`MemoryMax=` and `CPUQuota=`), and optional health checks. Omit `[Install]` because `mesh-elect@pod-mesh-<name>.target` controls activation:
+Install mobile pod units in `/usr/local/lib/systemd/system/` using the `pod-mesh-` prefix on every host allowed to run the pod. Give each pod a unique IPv6 identifier (`POD_MESH_V6`), resource budgets (`MemoryMax=` and `CPUQuota=`), and optional health checks. Omit `[Install]` because the cluster starts and stops the unit automatically:
 
 ```ini
 # /usr/local/lib/systemd/system/pod-mesh-redis.service (installed on all 3 hosts)
@@ -94,7 +94,7 @@ App=bgpd=frr-amd64-v3
 App=redis=redis-alpine
 ```
 
-Reload `systemd` on each host so the reconciler discovers the unit:
+Reload `systemd` on each host so the cluster discovers the unit and places it on a host:
 
 ```sh
 sudo systemctl daemon-reload
@@ -117,20 +117,23 @@ PODS:
   2001:db8::30:1         2001:db8::3        ready        1        2001:db8::1,2001:db8::2  -
 ```
 
-`mesh-status --json` also reports per-pod `waking_on`, `grants`, `split_void`, and `released_by`, plus `timers` (`fencing_safe` and `fencing_min_takeover_hold_ms`).
+For scripting and monitoring, `mesh-status --json` outputs the full cluster state as JSON, including waking hosts, anchor grants, and timer safety checks.
 
-## Adding or decommissioning nodes
+## Adding and removing hosts
 
-To expand a 3-node cluster with two additional hosts (`2001:db8::4` and `2001:db8::5`), append them to the identical `POD_MESH_NODES` list on every host:
+The first three hosts in `POD_MESH_NODES` are the quorum anchors; every additional host joins as a worker and scales automatically into a multi-tier mesh for larger clusters.
+
+To add two hosts (`2001:db8::4` and `2001:db8::5`), append them to `POD_MESH_NODES` in the exact same order on every host:
 
 ```ini
+# /etc/systemd/system/pod-bgp.service (example for new Host 4: 2001:db8::4)
 [Service]
 Environment=POD_MESH_SELF_V6=2001:db8::4
 Environment=POD_MESH_NODES=2001:db8::1,2001:db8::2,2001:db8::3,2001:db8::4,2001:db8::5
 ExecStartPost=/usr/lib/systemd/pod-runtime mesh-bootstrap
 ```
 
-Apply the updated peer list on existing hosts without restarting `pod-bgp.service`:
+Start `pod-bgp.service` on the new hosts. On existing hosts, apply the updated peer list without restarting `pod-bgp.service`:
 
 ```sh
 sudo systemctl daemon-reload
@@ -138,20 +141,20 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 sudo /usr/lib/systemd/pod-runtime mesh-reload-frr
 ```
 
-When removing a non-tail node permanently, replace its slot with `-` (for example `2001:db8::1,2001:db8::2,2001:db8::3,-,2001:db8::5`) so remaining hosts keep their slot indices and tree assignments.
+When retiring a host permanently, if it is not the last entry in `POD_MESH_NODES`, replace its address with `-` (for example `2001:db8::1,2001:db8::2,2001:db8::3,-,2001:db8::5`) and reload existing hosts as above. Leaving a `-` placeholder keeps all remaining hosts at their existing positions in the cluster topology.
 
-## Placement rules, capacity reserves, and affinity
+## Placement rules and affinity
 
-| Feature | How to configure | Solver behaviour |
+| Control | How to configure | Cluster behaviour |
 | --- | --- | --- |
-| Static pod reserve deduction | Automatic by default, or override with `POD_MESH_RESERVE_MEM_MB` and `POD_MESH_RESERVE_CPU_PCT` on `pod-bgp.service` | Subtracts a base OS floor (`1024 MiB` RAM, `50%` CPU) plus `MemoryMax=` and `CPUQuota=` of all unmasked non-mesh `pod-*.service` units from host totals |
-| Host eligibility per pod | Install `pod-mesh-<name>.service` on eligible hosts, or run `systemctl mask` on ineligible hosts | Only hosts advertising `ELIGIBLE` without `VETOED` are considered; 1-host and 2-host pods are eligible whenever a 2-of-3 anchor quorum is live |
-| Co-location bundles | Add `BindsTo=pod-mesh-<parent>.service` to a child pod unit | Groups parent and child into one atomic bundle, sums their `MemoryMax=` and `CPUQuota=`, places them together, and emits `RELEASED(root, e)` only once all members stop |
-| Anti-affinity | Add `Conflicts=pod-mesh-<peer>.service` to a pod unit | Symmetrises the conflict and prevents placing both pods on the same host |
+| Host capacity reserves | Automatic by default, or override with `POD_MESH_RESERVE_MEM_MB` and `POD_MESH_RESERVE_CPU_PCT` on `pod-bgp.service` | Reserves a base OS floor (`1024 MiB` RAM, `50%` CPU) plus the `MemoryMax=` and `CPUQuota=` of all unmasked static `pod-*.service` units before advertising free host capacity |
+| Host eligibility | Install `pod-mesh-<name>.service` only on eligible hosts, or run `systemctl mask` on hosts that should not run it | Places the pod only on unmasked, non-vetoed hosts where the unit is installed; pods limited to one or two hosts still run normally whenever two of the three anchor hosts are online |
+| Co-location (pod bundles) | Add `BindsTo=pod-mesh-<parent>.service` to a child pod unit | Groups parent and child into a single bundle, sums their `MemoryMax=` and `CPUQuota=`, places them on the same host, and hands over only once every pod in the bundle has stopped |
+| Anti-affinity (separation) | Add `Conflicts=pod-mesh-<peer>.service` to a pod unit | Automatically symmetrises the rule so the two pods are never placed on the same host |
 
-## Socket-activated lazy pods
+## On-demand (sleeping) pods
 
-Mobile pods can reserve capacity and hold cluster ownership without keeping the Stage 1/Stage 2 container running when idle. Configure the unit with `POD_MESH_STARTUP=sleep`, optional `POD_MESH_WAKE_VIPS` (defaults to `<POD_MESH_V6>/128` when omitted), optional `POD_MESH_WAKE_PORTS`, `IdleExitPod=yes`, and `Restart=on-failure`:
+Mobile pods can reserve host capacity and hold cluster ownership without keeping containers running while idle. Configure the unit with `POD_MESH_STARTUP=sleep`, `IdleExitPod=yes`, and `Restart=on-failure`, plus optional `POD_MESH_WAKE_VIPS` (defaults to `<POD_MESH_V6>/128` when omitted) and `POD_MESH_WAKE_PORTS`:
 
 ```ini
 [Service]
@@ -167,93 +170,98 @@ App=app=my-idle-server
 IdleExitPod=yes
 ```
 
-Make-before-break wake and idle-sleep lifecycle:
+How an on-demand pod wakes and sleeps:
 
-1. When elected, the owner advertises `OWNED_PAUSED` (`state=7`), routes `POD_MESH_WAKE_VIPS` in kernel routing `table 196` (`metric 100`, matched by `ip rule pref 196`) to the `pod-wake0` dummy interface (falling back to `blackhole` if dummy creation fails), inserts `POD-MESH-WAKE` `NFLOG` group `133` rules in `raw PREROUTING` and `raw OUTPUT` (so both remote and same-host packets wake the pod), and automatically advertises `POD_MESH_WAKE_VIPS` over BGP unicast (`mesh-speak` -> `mesh-local`) with synthetic discard next-hops (`fd00::196` for IPv6, `192.0.2.196` for IPv4) and RFC 8092 Large Community `4294967295:196:10`.
-2. Matching traffic hitting `POD-MESH-WAKE` triggers `mesh-bmp.service` over netlink `NFLOG` group `133` (or you can trigger a wake manually with `sudo /usr/lib/systemd/pod-runtime mesh-notify wake pod-mesh-<name>`). `pod-mesh-ctl` atomically renames the state file from `paused/` to `waking/` to deduplicate packet bursts, clears `POD-MESH-WAKE` for that pod, starts `mesh-elect@pod-mesh-<name>.target`, and advertises `WAKING` (`state=9`) on the wire while keeping `table 196` wake routes and BGP unicast wake routes advertised.
-3. Only when the pod reaches `READY` (`state=2`) and its inner service/BGP routes are live does `pod-mesh-ctl` withdraw the `table 196` wake routes and BGP unicast wake routes (make-before-break).
-4. When the application exits cleanly after an idle timeout, `IdleExitPod=yes` sets `Unit.SuccessAction=exit` (`status=0`) so `systemd` stops the pod cleanly rather than restarting it (`Restart=on-failure`). The `ExecStopPost` hook (`unready` -> `mesh-pre-withdraw` -> `withdraw`, running wake route and firewall sync in the host netns via `nsenter --net=/proc/1/ns/net`) intercepts `SERVICE_RESULT=success` and transitions back to `OWNED_PAUSED` (`state=7`), re-arming `table 196`, `POD-MESH-WAKE`, and the BGP unicast wake routes.
-5. If a waking or running lazy pod is drained, stopped, or evicted, `pod-mesh-ctl` removes both `paused/` and `waking/` state files, tears down wake routes, and emits `RELEASED(root, e)` (`state=10`) after the container stops so another host takes over in **0 ms**.
+1. **Idle reservation**: When placed on a host, the pod reserves its memory and CPU without starting its containers. The host advertises the pod's wake addresses over BGP and watches for incoming traffic matching `POD_MESH_WAKE_VIPS` (and `POD_MESH_WAKE_PORTS`, if set).
+2. **Traffic wakes the pod**: As soon as matching traffic arrives — from the network or from the host itself — the host starts the pod automatically. You can also wake a sleeping pod manually with `sudo /usr/lib/systemd/pod-runtime mesh-notify wake pod-mesh-<name>`.
+3. **Traffic shifts once healthy**: While the pod starts up, the host keeps its temporary wake route advertised. Only after the pod passes its health checks and announces its live routes does the host withdraw the wake route.
+4. **Idle exit returns to sleep**: When the application exits with status 0 after an idle timeout, `IdleExitPod=yes` and `Restart=on-failure` stop the pod instead of restarting it. The host returns the pod to sleep and re-arms traffic wake-up. If a sleeping or waking pod is drained, evicted, or stopped instead, it is released immediately so another host can take over.
 
-`compose_frr_config` automatically injects the host-side BGP wake plumbing on `pod-bgp.service`: blackhole static routes (`ipv6 route fd00::196/128 blackhole` and `ip route 192.0.2.196/32 blackhole`), `bgp large-community-list standard lc-mesh-wake permit 4294967295:196:10`, `route-map rm-mesh-wake-in` (`set local-preference 10`), and `route-map rm-mesh-wake-out` (`deny 10`), activating `neighbor mesh-local` on `ipv6 unicast` (and `ipv4 unicast` when present in the base FRR config). On upstream switches or peers, match `4294967295:196:10` to rank active pod announcements above paused wake blackholes (`LP 100 > 80 > 10 > 5`).
+> **Upstream switches**: If your upstream switches or routers apply BGP route policy, match RFC 8092 Large Community `4294967295:196:10` to prioritise live pod announcements over sleeping wake routes. See [docs/clustering-protocol.md](clustering-protocol.md) for the routing and protocol details.
 
 ## Day-2 operations
 
-### Inspect cluster state and configuration
+### Check status and configuration
 
 ```sh
-# Human-readable cluster table (includes EPOCH column and timer safety check)
+# Human-readable cluster table (quorum, hosts, pods, and timer safety status)
 sudo /usr/lib/systemd/pod-runtime mesh-status
 
-# Machine-readable JSON output (includes grants, split_void, released_by, timers)
+# Machine-readable JSON output (includes waking state, anchor grants, and timers)
 sudo /usr/lib/systemd/pod-runtime mesh-status --json
 
-# Resolved local mesh configuration as JSON (includes fencing_safe)
+# Resolved local cluster configuration as JSON
 sudo /usr/lib/systemd/pod-runtime mesh-config
 ```
 
-### Move a pod off a host (`mesh-evict` and `mesh-unevict`)
+### Move a pod off a host
 
-By default, `mesh-evict` records `evict_epoch` in `/run/systemd-pod-mesh/auto-unevict/<unit>` and automatically unmasks and clears `VETOED` once another live owner reaches **`READY(e')` with `e' > evict_epoch`** (voluntary eviction of an already-paused sleeping pod marks the file with `paused` so it may also auto-unevict on peer `OWNED_PAUSED(e')` with `e' > evict_epoch`). Pass `--sticky` to keep the host evicted until you manually run `mesh-unevict`:
+`mesh-evict` stops the pod cleanly on the current host, hands ownership over to another eligible host immediately, and runtime-masks the unit locally so it does not restart there.
+
+By default, the evicted host automatically unmasks the pod and becomes eligible again as soon as another host is running the pod and reports it ready (or holds it asleep, if the pod was already sleeping when evicted). The pod stays on its new host and does not fail back automatically. Pass `--sticky` to keep the pod off this host until you manually run `mesh-unevict`.
 
 ```sh
-# Veto, stop mesh-elect@<unit>.target (running mesh-pre-withdraw and emitting RELEASED(e)),
-# then runtime-mask the pod locally (auto-unevicts once peer is READY at a newer epoch)
+# Move the pod off this host (automatically becomes eligible again once a peer takes over)
 sudo /usr/lib/systemd/pod-runtime mesh-evict pod-mesh-redis
 
-# Same, but opt out of auto-unevict so the pod stays off this host until mesh-unevict
+# Move the pod off this host and keep it barred until you run mesh-unevict
 sudo /usr/lib/systemd/pod-runtime mesh-evict --sticky pod-mesh-redis
 
-# Clear the local runtime mask, auto-unevict marker, veto, and failed state
-# (the pod stays on its current owner without failing back)
+# Re-enable this host for future failovers and clear any local veto or failed state
+# (leaves the pod running on its current host)
 sudo /usr/lib/systemd/pod-runtime mesh-unevict pod-mesh-redis
 ```
 
-`mesh-evict` stops `mesh-elect@<unit>.target` *before* applying `systemctl mask --runtime` (using a dynamic timeout of `min(300, max(45, (TimeoutStopSec or 30) + 30))` seconds) so `ExecStopPost` runs cleanly while the unit is still unmasked.
+### Stop or start a pod across the cluster
 
-### Stop or start a pod across the whole cluster
+Use `stop-cluster` to stop a mobile pod everywhere and prevent failover, and `start-cluster` to resume automatic placement. Include the pod's IPv6 address only if the unit file is not installed on the host where you run the command:
 
 ```sh
 # Stop the pod on all hosts and prevent failover
-# (pass the IPv6 address if the unit file is not installed on this host)
 sudo /usr/lib/systemd/pod-runtime mesh-notify stop-cluster pod-mesh-redis [2001:db8::30:1]
 
-# Clear the cluster stop and resume election
+# Clear the cluster-wide stop and resume automatic placement
 sudo /usr/lib/systemd/pod-runtime mesh-notify start-cluster pod-mesh-redis [2001:db8::30:1]
 ```
 
 ### Drain a host for maintenance and restart `pod-bgp.service`
 
+Draining a host moves all of its mobile pods to peer hosts immediately while keeping the host online for quorum:
+
 ```sh
-# Evacuate all mobile pods from this host (0 ms RELEASED(e) handover) while keeping anchor quorum intact
+# Move all mobile pods off this host immediately without dropping quorum
 sudo /usr/lib/systemd/pod-runtime mesh-notify drain-node local
 
-# Restore capacity and allow new placements
+# Allow mobile pods to be placed on this host again
 sudo /usr/lib/systemd/pod-runtime mesh-notify undrain-node local
 
-# Recompute static pod reserves and publish updated capacity without dropping quorum
+# Recalculate static pod reserves and publish updated host capacity
 sudo /usr/lib/systemd/pod-runtime mesh-notify refresh-capacity local
 ```
 
-- **Default (`POD_MESH_GRANT_PIN_GRACE_MS=0`)**: drain the host before restarting `pod-bgp.service` so owned pods release cleanly at 0 ms. If `pod-bgp.service` restarts un-drained, anchors revoke its grants immediately and wait `POD_MESH_TAKEOVER_HOLD_MS` (`18 s` in 2-level / `26 s` in 3-level) before failing over.
-- **Optional grant pin grace (`POD_MESH_GRANT_PIN_GRACE_MS > 0`, for example `6000`–`8000`)**: anchors hold `CLAIM_GRANT` briefly across a transient `pod-bgp.service` restart before revoking and starting `POD_MESH_TAKEOVER_HOLD_MS`.
-- **`mesh-bmp.service` restarts**: active ownership epochs, current-boot anchor grants, split-voids, and the per-boot anchor cooldown marker (`anchor-boot-ready`) live under `/run/systemd-pod-mesh/`, so restarting `mesh-bmp.service` alone is hitless, skips the boot cooldown, and preserves active pods without self-fencing.
+When restarting cluster services:
 
-### Anchor reboots and stateless recovery
+- **Restarting `pod-bgp.service` (default)**: Run `drain-node local` first so mobile pods hand over immediately, restart `pod-bgp.service`, then run `undrain-node local`. If `pod-bgp.service` restarts without draining, peer hosts wait one failover window (18 seconds by default for up to 99 hosts, or 26 seconds for 100 or more hosts) before taking over its pods.
+- **Riding out brief `pod-bgp.service` restarts**: Optionally set `POD_MESH_GRANT_PIN_GRACE_MS` (for example `6000`–`8000` ms) on `pod-bgp.service`. Anchors then briefly hold existing pod ownership across short BGP restarts before triggering failover.
+- **Restarting `mesh-bmp.service`**: Restarting `mesh-bmp.service` on its own is hitless and keeps running pods online without interruption.
 
-Root anchors require no persistent disk database. On each boot (whenever `/run/systemd-pod-mesh/anchor-boot-ready` is absent), a root anchor enforces a one-time cooldown equal to `POD_MESH_TAKEOVER_HOLD_MS` (`18 s` in 2-level / `26 s` in 3-level spillover) **and** waits for BMP `EOR` from a peer anchor (ignoring `mesh-local` EOR, with a fallback deadline of `max(2000, bgp_hold_sec * 1000)` + `takeover_hold_ms` armed when the BMP client connects) before casting `CLAIM_GRANT` or `SPLIT_VOID`. Any pre-reboot owner that relied on the rebooted anchor's grant has already fenced before the anchor casts a new vote, so rebuilt or freshly provisioned anchors are safe automatically.
+### Reboot an anchor host
 
-### Reload host FRR configuration and firewall rules
+Anchor hosts keep no persistent cluster state on disk, so rebooting, reinstalling, or replacing an anchor requires no special backup or rebuild steps.
+
+After booting, an anchor automatically waits one failover window (18 seconds by default for up to 99 hosts, or 26 seconds for 100 or more hosts) and synchronises with a peer anchor before casting votes. Any pod that relied on the anchor before the reboot will already have stopped or moved on, so reboots cannot trigger duplicate pods.
+
+### Reload FRR configuration and firewall rules
 
 ```sh
-# Re-compose /run/systemd-pod-mesh-frr/frr.conf and validate syntax
+# Regenerate the composed FRR configuration and validate its syntax without applying it
 sudo /usr/lib/systemd/pod-runtime mesh-reload-frr --test
 
-# Apply FRR configuration changes live inside pod-bgp via frr-reload.py
+# Apply FRR configuration changes live inside pod-bgp.service
 sudo /usr/lib/systemd/pod-runtime mesh-reload-frr
 
-# Re-populate the ip6tables POD-MESH-BGP TCP/179 allowlist chain
+# Refresh host ip6tables firewall rules for cluster BGP peers (TCP port 179) and sleeping pods
 sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 ```
 
-Continue to [docs/clustering-protocol.md](clustering-protocol.md) for the topology maths, NLRI bit layout, fencing inequality, and full `POD_MESH_*` reference, or return to [README.md](../README.md).
+Continue to [docs/clustering-protocol.md](clustering-protocol.md) for the scaling architecture, wire protocol, safety timing budget, and full `POD_MESH_*` reference, or return to [README.md](../README.md).

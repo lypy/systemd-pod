@@ -19,7 +19,7 @@ sudo install -m 0644 host/etc/systemd/system/pod-.service.d/10-defaults.conf \
 sudo systemctl daemon-reload
 ```
 
-Packaged installations place `10-defaults.conf` in `/usr/lib/systemd/system/pod-.service.d/10-defaults.conf`. Reserve the `pod-*.service` prefix on the host for pods so unrelated units do not inherit `10-defaults.conf`. When clustering is enabled, all scheduler state is kept ephemerally under `/run/systemd-pod-mesh/`; see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md) for all `mesh-*` subcommands and `POD_MESH_*` variables.
+Packaged installations place `10-defaults.conf` in `/usr/lib/systemd/system/pod-.service.d/10-defaults.conf`. Reserve the `pod-*.service` prefix on the host for pods so unrelated units do not inherit `10-defaults.conf`. For multi-host clustering setup, `pod-mesh-ctl` commands, and `POD_MESH_*` settings, see [docs/clustering.md](clustering.md) and [docs/clustering-protocol.md](clustering-protocol.md).
 
 ## Image commands
 
@@ -41,9 +41,9 @@ Supported flags:
 | `--include=<pkg1,pkg2,...>` | none | Extra Debian packages to install into Stage 1 |
 | `--arch=<arch>` | host architecture | Target Debian architecture |
 | `--version=<tag>` | timestamp | Explicit store version tag |
-| `--builder=<mode>` | `auto` | Bootstrap tool selection (`auto`, `mmdebstrap`, or `debootstrap`) |
+| `--builder=<mode>` | `auto` | Bootstrap tool to use (`auto`, `mmdebstrap`, or `debootstrap`) |
 
-When `Stage1=` (`--stage1=`) is omitted, `pod-runtime execute` looks up `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` entry in `/var/lib/machines/`.
+When `Stage1=` (`--stage1=`) is omitted, `pod-runtime execute` looks up `stage1-default`, `stage1-debian`, or the latest versioned `stage1-<arch>-*` (or `stage1-*`) entry in `/var/lib/machines/`.
 
 To build a Stage 1 image without `init-stage1`:
 
@@ -124,7 +124,7 @@ In `[X-Pod]` unit sections, pod-level keys must appear before the first `App=` l
 | `Stage1=` | `--stage1=<image>` | Pod | auto-resolved `stage1-*` | Stage 1 supervisor image name |
 | `Hostname=` | `--hostname=<name>` | Pod | pod `INVOCATION_ID` | Set and preserve hostname across Stage 1 and Stage 2 |
 | `Net=` | `--net=<val>`, `-n` | Pod | `host` | `host`, `private` (`-n`), or `<id>:<k=v,...>` for an 802.1Q VLAN (`kind=vlan` only) |
-| `Publish=` | `--publish=<spec>` | Pod or App | none | Forward TCP ports from host to pod loopback (`auto`/`exposed`, `<port>`, `<hport>:<cport>`, `<ip>:<hport>:<cport>`, `[<ipv6>]:<hport>:<cport>`, optional `/tcp`; implies private net; UDP unsupported) |
+| `Publish=` | `--publish=<spec>` | Pod or App | none | Forward TCP ports from the host to pod loopback (`auto`/`exposed`, `<port>`, `<hport>:<cport>`, `<ip>:<hport>:<cport>`, `[<ipv6>]:<hport>:<cport>`, optional `/tcp`; implies private networking; UDP is unsupported) |
 | `DNS=` | `--dns=<ip1,ip2>` | Pod | host `/etc/resolv.conf` | Comma-separated DNS servers for `/etc/resolv.conf` |
 | `Sysctl=` | `--sysctl=<k=v,...>` | Pod | none | Kernel sysctls applied in the private network namespace (repeatable) |
 | `Caps=` | `--caps=<cap1,cap2>` | Pod | standard nspawn set | Bounding capability set for the pod |
@@ -151,14 +151,14 @@ In `[X-Pod]` unit sections, pod-level keys must appear before the first `App=` l
 | `User=` | `--user=<user>` | App | image default | Override `User=` |
 | `Group=` | `--group=<group>` | App | image default | Override `Group=` |
 | `WorkingDirectory=` | `--working-dir=<path>` | App | image default | Override `WorkingDirectory=` |
-| `Exec=` | `--exec=<cmd>` or `-- <cmd> <args...>` | App | image default | Override `ExecStart=` (literal `$` in `Exec=` uses `$$`; `--` escapes both `%` and `$`) |
+| `Exec=` | `--exec=<cmd>` or `-- <cmd> <args...>` | App | image default | Override `ExecStart=` (escape literal `$` as `$$` in `Exec=`; `--` escapes both `%` and `$`) |
 | `Args=` | `--args=<arg...>` | App | none | Append arguments to `user.pod.entrypoint` (mutually exclusive with `Exec=`/`--exec=`/`--`) |
 | `AppCaps=` | `--app-caps=<cap1,cap2\|none>` | App | pod capability set | Set `CapabilityBoundingSet=` and `AmbientCapabilities=` (`none` or empty clears both) |
 | `Env=` | `--env=<KEY=VAL>` | App | image default | Add an `Environment=` assignment |
 | `Directive=` | `--directive=<[Unit.\|Service.]Key=Value>` | App | none | Append a native `[Service]` (default) or `[Unit]` (`Unit.` prefix) directive |
 | `ReadOnly=` | `--read-only` | App | off | Boolean (`yes\|true\|1\|on`) setting `ProtectSystem=strict`, `ProtectHome=read-only`, `/tmp` tmpfs, and `ReadWritePaths=` for OCI `VOLUME` targets |
-| `FailPod=` | `--fail-pod` | App | off | Boolean (`yes\|true\|1\|on`) propagating Stage 2 exit failure to the host pod unit (`Restart=no`, `FailureAction=exit`, `FailureActionExitStatus=1`) |
+| `FailPod=` | `--fail-pod` | App | off | Boolean (`yes\|true\|1\|on`) propagating Stage 2 exit failure to the host pod unit (`Restart=no`, `Unit.FailureAction=exit`, `Unit.FailureActionExitStatus=1`) |
 | `IdleExitPod=` | `--idle-exit-pod` | App | off | Boolean (`yes\|true\|1\|on`) exiting the pod cleanly when the Stage 2 app exits with status `0` (`Restart=on-failure`, `Unit.SuccessAction=exit`, `Unit.SuccessActionExitStatus=0`) |
 | — | `---` | Delimiter | none | Close the current application block on the CLI |
 
-Return to [README.md](../README.md) or read [docs/architecture.md](architecture.md) for runtime internals.
+Return to [README.md](../README.md) or read [docs/architecture.md](architecture.md) for architecture details.
