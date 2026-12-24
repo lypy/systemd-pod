@@ -253,21 +253,10 @@ def test_encode_safi133_nlri_54b_pod_record_roundtrip(state: ctl.PodWireState, i
     assert nlri[0] == 53
 
     upd_ibgp = ctl.build_safi133_update(
-        is_withdraw, ctl.ServiceKind.POD_RECORD, POD_V6, N0, state, mem_16m=99, cpu_pct=88, is_ibgp=True
+        is_withdraw, ctl.ServiceKind.POD_RECORD, POD_V6, N0, state, mem_16m=99, cpu_pct=88
     )
     decoded = _extract_safi133_tuples(upd_ibgp)
     assert decoded == [(is_withdraw, POD_V6, N0, int(state), 1, 0, 0)]
-
-    upd_ebgp = ctl.build_safi133_update(
-        is_withdraw,
-        ctl.ServiceKind.POD_RECORD,
-        POD_V6,
-        N0,
-        state,
-        local_asn=4200000100,
-        is_ibgp=False,
-    )
-    assert _extract_safi133_tuples(upd_ebgp) == [(is_withdraw, POD_V6, N0, int(state), 1, 0, 0)]
 
 
 def test_encode_safi133_nlri_54b_host_capacity_roundtrip():
@@ -413,7 +402,7 @@ def test_build_notify_packet_and_initial_speak_updates_facts_only(
         "run",
         lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="", stderr=""),
     )
-    init_pkts = ctl._build_initial_speak_updates(N0, 512, 400, local_asn=65001, is_ibgp=True)
+    init_pkts = ctl._build_initial_speak_updates(N0, 512, 400)
     safi_tuples = _extract_safi133_tuples(init_pkts)
     assert (False, N0, N0, int(ctl.PodWireState.READY), 0, 512, 400) in safi_tuples
     assert (False, POD_V6, N0, int(ctl.PodWireState.ELIGIBLE), 1, 0, 0) in safi_tuples
@@ -497,36 +486,22 @@ def test_load_mesh_config_nodes_peers_core_rr_and_legacy_anchors(
     assert cfg_rr["peers"] == []
     assert cfg_rr["rr_remote_as"] == "internal"
 
-    # 3. POD_MESH_CORE_RR alias + explicit POD_MESH_PEERS
+    # 3. Explicit POD_MESH_PEERS + POD_MESH_ROUTE_REFLECTORS + numeric RR ASN
     _setup_mesh_env(
-        tmp_path / "core_rr_alias",
+        tmp_path / "rr_and_peers",
         monkeypatch,
         [
             f"POD_MESH_SELF_V6={N0}",
             f"POD_MESH_NODES={N0},{N1},{N2}",
             f"POD_MESH_PEERS={N1},{N2}",
-            f"POD_MESH_CORE_RR={RR0},{RR1}",
+            f"POD_MESH_ROUTE_REFLECTORS={RR0},{RR1}",
             "POD_MESH_RR_REMOTE_AS=65500",
         ],
     )
-    cfg_alias = ctl.load_mesh_config()
-    assert cfg_alias["route_reflectors"] == [str(RR0), str(RR1)]
-    assert cfg_alias["peers"] == [str(N1), str(N2)]
-    assert cfg_alias["rr_remote_as"] == "65500"
-
-    # 4. Graceful legacy POD_MESH_ANCHORS folding + tombstone ignoring
-    _setup_mesh_env(
-        tmp_path / "legacy_anchors",
-        monkeypatch,
-        [
-            f"POD_MESH_SELF_V6={N0}",
-            f"POD_MESH_ANCHORS={N0},-,{N1},none,null,tombstone,{N2}",
-        ],
-    )
-    cfg_leg = ctl.load_mesh_config()
-    assert cfg_leg["cluster_nodes"] == [str(N0), str(N1), str(N2)]
-    assert cfg_leg["peers"] == [str(N1), str(N2)]
-    assert cfg_leg["route_reflectors"] == []
+    cfg_both = ctl.load_mesh_config()
+    assert cfg_both["route_reflectors"] == [str(RR0), str(RR1)]
+    assert cfg_both["peers"] == [str(N1), str(N2)]
+    assert cfg_both["rr_remote_as"] == "65500"
 
     # 5. Invalid POD_MESH_RR_REMOTE_AS rejected cleanly
     _setup_mesh_env(
@@ -639,7 +614,6 @@ def test_compose_frr_config_core_rr_peers_gr_disable_and_wake_lcomm(rr_as: str):
         "local_speaker_v6": "fd00::2",
         "local_speaker_port": 1791,
         "bmp_listen": "127.0.0.1:1790",
-        "self_announce_unicast": True,
     }
     out = ctl.compose_frr_config(base_frr, cfg)
 
@@ -669,6 +643,9 @@ def test_compose_frr_config_core_rr_peers_gr_disable_and_wake_lcomm(rr_as: str):
     assert "route-map rm-mesh-wake-in permit 10\n match large-community lc-mesh-wake\n set local-preference 10\n" in out
     assert "  neighbor mesh-local route-map rm-mesh-wake-in in\n" in out
     assert " address-family ipv4 unicast\n  neighbor mesh-local activate\n" in out
+    assert "  no neighbor mesh-rr activate\n" in out
+    assert "  no neighbor mesh-peers activate\n" in out
+    assert "rm-mesh-u6" not in out
 
     # Zero legacy v0.4 anchor/spillover peer-groups
     for legacy_pg in ("mesh-up", "mesh-down", "mesh-lateral", "rm-mesh-fs-relay"):
@@ -765,7 +742,7 @@ def test_silent_settle_wakeup_and_direct_promotion(
 
 @pytest.mark.parametrize(
     "interruption",
-    ["better_host_undrains", "peer_owned_arrives", "real_vip_appears", "quorum_drops"],
+    ["better_host_undrains", "peer_owned_arrives", "quorum_drops"],
 )
 def test_silent_settle_continuity_resets_immediately(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str
@@ -801,18 +778,6 @@ def test_silent_settle_continuity_resets_immediately(
         int_rules = base_rules + [_pod_rule(POD_V6, N1, ctl.PodWireState.OWNED_PAUSED)]
         p_int = ctl.compute_reconcile_plan(
             N0, CLUSTER, int_rules, [pod], st, 2_600, timing, active_units=set()
-        )
-    elif interruption == "real_vip_appears":
-        p_int = ctl.compute_reconcile_plan(
-            N0,
-            CLUSTER,
-            base_rules,
-            [pod],
-            st,
-            2_600,
-            timing,
-            real_vip_bundles={"pod-mesh-app"},
-            active_units=set(),
         )
     else:  # quorum_drops (within lease grace!)
         iso_rules = [_host_ready(N0, 256, 200)] + _eligible(POD_V6, [N0])
@@ -1057,60 +1022,6 @@ def test_dynamic_host3_join_no_preemption_and_auto_levelling(
     assert p_rebal.notify_actions == [("announce", "pod-mesh-a")]
 
 
-def test_colocated_bindsto_bundle_capacity_deduction_and_placement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    _setup_mesh_env(
-        tmp_path,
-        monkeypatch,
-        [f"POD_MESH_SELF_V6={N1}", f"POD_MESH_NODES={N0},{N1},{N2}"],
-    )
-    root = _pod("pod-mesh-root", POD_V6, req_mem_16m=32, req_cpu_pct=100, weight=100)
-    child = _pod(
-        "pod-mesh-child",
-        CHILD_V6,
-        req_mem_16m=32,
-        req_cpu_pct=100,
-        weight=150,
-        colocate="pod-mesh-root",
-    )
-    bundles = ctl.build_pod_bundles([root, child])
-    assert len(bundles) == 1
-    assert bundles[0].bundle_id == "pod-mesh-root"
-    assert bundles[0].total_mem_16m == 64
-    assert bundles[0].total_cpu_pct == 200
-    assert bundles[0].weight == 150
-
-    timing = ctl.TimingConfig(settle_ms=2_000)
-    # N2 has 48/150 (fits each member individually, NOT the 64/200 bundle!) -> N1 (128/300) wins
-    hosts = [_host_ready(N0, 64, 200), _host_ready(N1, 128, 300), _host_ready(N2, 48, 150)]
-    elig = _eligible(POD_V6, CLUSTER) + _eligible(CHILD_V6, CLUSTER)
-
-    st_n2 = ctl.ReconcilerState()
-    ctl.compute_reconcile_plan(N2, CLUSTER, hosts + elig, [root, child], st_n2, 1_000, timing, active_units=set())
-    assert st_n2.settle_since_ms == {}
-
-    st_n1 = ctl.ReconcilerState()
-    ctl.compute_reconcile_plan(N1, CLUSTER, hosts + elig, [root, child], st_n1, 1_000, timing, active_units=set())
-    assert st_n1.settle_since_ms == {"pod-mesh-root": 1_000}
-    p_go = ctl.compute_reconcile_plan(N1, CLUSTER, hosts + elig, [root, child], st_n1, 3_000, timing, active_units=set())
-    assert p_go.notify_actions == [("announce", "pod-mesh-root"), ("announce", "pod-mesh-child")]
-    sd = {u: a for a, u in p_go.systemd_actions}
-    assert sd["mesh-elect@pod-mesh-root.target"] == "start"
-    assert sd["mesh-elect@pod-mesh-child.target"] == "start"
-
-    # Partial eligibility: if N1 lacks ELIGIBLE on child, N1 cannot win -> N0 wins
-    elig_partial = _eligible(POD_V6, CLUSTER) + _eligible(CHILD_V6, [N0, N2])
-    st_n1_part = ctl.ReconcilerState()
-    ctl.compute_reconcile_plan(N1, CLUSTER, hosts + elig_partial, [root, child], st_n1_part, 4_000, timing, active_units=set())
-    assert st_n1_part.settle_since_ms == {}
-
-
-# ---------------------------------------------------------------------------
-# 5. Orthogonal Ownership & All 4 Socket-Activation Administrator Details
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "owned_state",
     [
@@ -1163,115 +1074,6 @@ def test_orthogonal_ownership_all_four_substates_identical(
     ctl.compute_reconcile_plan(N2, CLUSTER, rules, [nat0, nat1, pod_cap], st_n2, 1_000, timing, active_units=set())
     assert "pod-mesh-nat64-0" not in st_n2.settle_since_ms
     assert set(st_n2.settle_since_ms) == {"pod-mesh-nat64-1"}
-
-
-def test_admin_detail1_safi1_real_vip_interlock_vs_wake_vip(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    _setup_mesh_env(
-        tmp_path,
-        monkeypatch,
-        [f"POD_MESH_SELF_V6={N1}", f"POD_MESH_NODES={N0},{N1},{N2}"],
-    )
-    # 1. parse_safi1_real_vips handles all FRR large-community JSON formats, IPv6 & IPv4
-    safi1_docs = [
-        # Untagged valid IPv6 REAL_VIP (uncompressed form -> canonicalized)
-        {"prefix": "2001:0db8:0030::10/128", "paths": [{"valid": True, "locPrf": 100}]},
-        # Valid IPv6 WAKE_VIP (dict string format) -> MUST be ignored
-        {
-            "prefix": "2001:db8:30::20/128",
-            "paths": [{"valid": True, "locPrf": 10, "largeCommunity": {"string": ctl.WAKE_LCOMM}}],
-        },
-        # Valid IPv6 WAKE_VIP (dict list format) -> MUST be ignored
-        {
-            "prefix": "2001:db8:30::21/128",
-            "paths": [{"valid": True, "largeCommunities": {"list": ["65000:1:2", ctl.WAKE_LCOMM]}}],
-        },
-        # Valid IPv6 WAKE_VIP (raw string & raw list formats) -> MUST be ignored
-        {
-            "prefix": "2001:db8:30::22/128",
-            "paths": [
-                {"valid": True, "largeCommunity": f"65000:1:1 {ctl.WAKE_LCOMM}"},
-                {"valid": True, "largeCommunities": [ctl.WAKE_LCOMM]},
-                {"valid": False},  # invalid untagged path must not count!
-            ],
-        },
-        # Mixed prefix: has BOTH WAKE_VIP (LP 10) AND valid untagged REAL_VIP (LP 100) -> MUST be detected!
-        {
-            "prefix": "198.51.100.10/32",
-            "paths": [
-                {"valid": True, "locPrf": 10, "largeCommunity": {"list": [ctl.WAKE_LCOMM]}},
-                {"valid": True, "locPrf": 100},
-            ],
-        },
-        # Table-style {"routes": ...} doc
-        {
-            "routes": {
-                "198.51.100.11/32": [{"valid": True, "largeCommunity": ctl.WAKE_LCOMM}],
-                "198.51.100.12/32": [{"valid": True}],
-            }
-        },
-    ]
-    raw_stream = "\n".join(json.dumps(d) for d in safi1_docs)
-    real_vips = ctl.parse_safi1_real_vips(raw_stream)
-    assert real_vips == {"2001:db8:30::10/128", "198.51.100.10/32", "198.51.100.12/32"}
-
-    # 2. real_vip_bundles_from_vips maps primary v6 AND IPv4/IPv6 wake_vips (including child members)
-    root = _pod("pod-mesh-root", IPv6Address("2001:db8:30::99"), wake_vips=("198.51.100.10/32",))
-    child = _pod("pod-mesh-child", POD_V6, colocate="pod-mesh-root")
-    other = _pod("pod-mesh-other", IPv6Address("2001:db8:30::20"), wake_vips=("2001:db8:30::20/128",))
-    bundles = ctl.build_pod_bundles([root, child, other])
-    assert ctl.real_vip_bundles_from_vips({"2001:db8:30::10/128"}, bundles) == {"pod-mesh-root"}
-    assert ctl.real_vip_bundles_from_vips({"198.51.100.10/32"}, bundles) == {"pod-mesh-root"}
-    assert ctl.real_vip_bundles_from_vips({"2001:db8:30::20/128"}, bundles) == {"pod-mesh-other"}
-
-    # 3. BmpCrash interlock: SAFI 133 OWNED vanished, but untagged REAL_VIP persists -> blocks N1 forever
-    pod = _pod("pod-mesh-app", POD_V6, startup="sleep", wake_vips=(f"{POD_V6}/128",))
-    timing = ctl.TimingConfig(settle_ms=2_000, takeover_hold_ms=24_000)
-    st = ctl.ReconcilerState()
-    rules_no_owner = _base_hosts([N1, N2]) + _eligible(POD_V6, [N1, N2])
-
-    for ts in (1_000, 26_000, 50_000):
-        p_blk = ctl.compute_reconcile_plan(
-            N1,
-            CLUSTER,
-            rules_no_owner,
-            [pod],
-            st,
-            ts,
-            timing,
-            real_vip_bundles=ctl.real_vip_bundles_from_vips(
-                ctl.parse_safi1_real_vips({"prefix": f"{POD_V6}/128", "paths": [{"valid": True}]}),
-                ctl.build_pod_bundles([pod]),
-            ),
-            active_units=set(),
-        )
-        assert p_blk.notify_actions == []
-        assert st.settle_since_ms == {}
-
-    # Contrast: stale WAKE_VIP (with WAKE_LCOMM) NEVER blocks failover!
-    stale_wake_vips = ctl.parse_safi1_real_vips(
-        {"prefix": f"{POD_V6}/128", "paths": [{"valid": True, "largeCommunity": {"list": [ctl.WAKE_LCOMM]}}]}
-    )
-    assert stale_wake_vips == set()
-    rv_bundles = ctl.real_vip_bundles_from_vips(stale_wake_vips, ctl.build_pod_bundles([pod]))
-    assert rv_bundles == set()
-    ctl.compute_reconcile_plan(N1, CLUSTER, rules_no_owner, [pod], st, 51_000, timing, real_vip_bundles=rv_bundles, active_units=set())
-    p_failover = ctl.compute_reconcile_plan(N1, CLUSTER, rules_no_owner, [pod], st, 53_000, timing, real_vip_bundles=rv_bundles, active_units=set())
-    assert p_failover.notify_actions == [("pause", "pod-mesh-app")]
-
-    # 4. _fetch_bgpd_outputs primary and fallback paths extract real_vips cleanly
-    mock_out = "\n".join([
-        json.dumps({"routes": {f"{N1}/128": [{"valid": True}]}}),
-        json.dumps([
-            {"to": f"{N1}/128", "from": f"{N1}/128", "proto": "= 2", "dstp": "= 0", "srcp": "= 256", "pktlen": "= 200"}
-        ]),
-        json.dumps({"prefix": f"{POD_V6}/128", "paths": [{"valid": True}]}),
-    ])
-    monkeypatch.setattr(ctl, "query_bgpd_vty_socket", lambda *_a, **_kw: mock_out)
-    _, rules_f, rv_f = ctl._fetch_bgpd_outputs("pod-bgp", pods=[pod])
-    assert len(rules_f) == 1
-    assert rv_f == {f"{POD_V6}/128"}
 
 
 def test_admin_detail2_make_before_break_pause_and_ready_ordering(
@@ -1458,40 +1260,11 @@ def test_admin_detail2_drain_node_from_paused_and_mid_waking(
     assert f"dgram:withdraw pod-mesh-paused {POD_V6}" in events
     assert f"dgram:withdraw pod-mesh-waking {wake_v6}" in events
 
-    # Regression check for #152/#153 mid-WAKING safety:
-    # drain-node < withdraw(paused) < blocking stop(waking) < withdraw(waking)
     drain_idx = events.index("dgram:drain-node local")
-    paused_w_idx = events.index(f"dgram:withdraw pod-mesh-paused {POD_V6}")
-    waking_w_idx = events.index(f"dgram:withdraw pod-mesh-waking {wake_v6}")
-    stop_idx = next(
-        i for i, e in enumerate(events)
-        if e.startswith("subproc:/bin/systemctl stop ") and "mesh-elect@pod-mesh-waking.target" in e
-    )
-    assert "--no-block" not in events[stop_idx]
-    assert "pod-mesh-waking.service" in events[stop_idx]
-    assert drain_idx < paused_w_idx < stop_idx < waking_w_idx
-
-    # SIGKILL fallback when blocking stop times out during mid-WAKING drain-node
-    events.clear()
-    (state_dir / "waking" / "pod-mesh-waking").write_text(str(wake_v6), encoding="utf-8")
-    (state_dir / "ready" / "pod-mesh-waking").write_text(str(wake_v6), encoding="utf-8")
-    first_stop = {"done": False}
-
-    def _timeout_once_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-        events.append(f"subproc:{' '.join(cmd)}")
-        if cmd[:2] == ["/bin/systemctl", "stop"] and not first_stop["done"]:
-            first_stop["done"] = True
-            raise subprocess.TimeoutExpired(cmd, 45)
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(ctl.subprocess, "run", _timeout_once_run)
-    ctl.cmd_notify("drain-node", "local")
-    kill_idx = next(
-        i for i, e in enumerate(events)
-        if e.startswith("subproc:/bin/systemctl kill --signal=SIGKILL") and "pod-mesh-waking.service" in e
-    )
-    assert not (state_dir / "ready" / "pod-mesh-waking").exists()
-    assert kill_idx < events.index(f"dgram:withdraw pod-mesh-waking {wake_v6}")
+    assert drain_idx < events.index(f"dgram:withdraw pod-mesh-paused {POD_V6}")
+    assert drain_idx < events.index(f"dgram:withdraw pod-mesh-waking {wake_v6}")
+    assert not any(e.startswith("subproc:/bin/systemctl stop ") for e in events)
+    assert not any(e.startswith("subproc:/bin/systemctl kill ") for e in events)
 
 
 def test_admin_detail2_fence_local_pods_flushes_wake_routes_even_when_paused_or_waking(
@@ -1868,7 +1641,7 @@ def test_admin_detail4_health_veto_clears_on_peer_ready_and_reconcile_once_and_c
     # 2. End-to-end reconcile_once unmasks, deletes veto_kind + vetoed, emits unveto + eligible
     notifies: list[tuple[str, str]] = []
     subprocs: list[list[str]] = []
-    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ({}, rules_peer_ready, set()))
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ({}, rules_peer_ready))
     monkeypatch.setattr(ctl, "discover_all_mesh_pods", lambda: [pod_vetoed])
     monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: set())
     monkeypatch.setattr(ctl, "cmd_notify", lambda act, unit, *_a, **_kw: notifies.append((act, unit)))
@@ -2095,7 +1868,6 @@ def test_cleanup_stale_wake_routes_for_ready_units_and_hitless_bmp_adoption(
         ctl.ReconcilerState(),
         1_000,
         ctl.TimingConfig(),
-        real_vip_bundles={"pod-mesh-lazy"},
         active_units={"pod-mesh-lazy"},
     )
     assert {u: a for a, u in p_adopt.systemd_actions}["mesh-elect@pod-mesh-lazy.target"] == "start"
@@ -2153,7 +1925,7 @@ def test_defensive_dual_owned_tie_break_yield(tmp_path: Path, monkeypatch: pytes
     assert p_n1_wins.fence_units == []
     assert {u: a for a, u in p_n1_wins.systemd_actions}["mesh-elect@pod-mesh-app.target"] == "start"
 
-    # Case 3: Dual-OWNED loser in OWNED_PAUSED withdraws cleanly without container fence
+    # Case 3 (Option A): Dual-OWNED loser in OWNED_PAUSED unconditionally fences
     rules_both_paused = (
         _base_hosts([N0, N1, N2])
         + _eligible(POD_V6, [N0, N1, N2])
@@ -2165,8 +1937,7 @@ def test_defensive_dual_owned_tie_break_yield(tmp_path: Path, monkeypatch: pytes
     p_paused_loser = ctl.compute_reconcile_plan(
         N1, CLUSTER, rules_both_paused, [pod], ctl.ReconcilerState(), 1_000, timing, active_units=set()
     )
-    assert p_paused_loser.fence_units == []
-    assert ("withdraw", "pod-mesh-app") in p_paused_loser.notify_actions
+    assert p_paused_loser.fence_units == ["pod-mesh-app"]
 
 
 def test_marshal_cluster_status_and_cli_subcommands(
@@ -2200,13 +1971,13 @@ def test_marshal_cluster_status_and_cli_subcommands(
         N0,
         CLUSTER,
         rules,
-        real_vips={f"{p_ready}/128", f"{p_rvip}/128"},
         timers={"settle_ms": 2_000, "fencing_safe": True},
     )
     assert report["observer"] == str(N0)
     assert report["quorum"] is True
     assert report["live_hosts"] == 2
     assert report["total_hosts"] == 3
+    assert "real_vip_ok" not in report
     hosts_by_addr = {h["host"]: h for h in report["hosts"]}
     assert hosts_by_addr[str(N0)] == {"host": str(N0), "status": "ready", "mem_mb": 8192, "cpu_pct": 400}
     assert hosts_by_addr[str(N1)] == {"host": str(N1), "status": "drained", "mem_mb": 0, "cpu_pct": 0}
@@ -2214,14 +1985,13 @@ def test_marshal_cluster_status_and_cli_subcommands(
 
     pods_by_v6 = {p["v6"]: p for p in report["pods"]}
     assert pods_by_v6[str(p_ready)]["phase"] == "ready"
-    assert pods_by_v6[str(p_ready)]["real_vip"] is True
     assert pods_by_v6[str(p_paused)]["phase"] == "paused"
     assert pods_by_v6[str(p_waking)]["phase"] == "waking"
-    assert pods_by_v6[str(p_rvip)]["phase"] == "real-vip-held"
-    assert pods_by_v6[str(p_rvip)]["real_vip"] is True
+    assert pods_by_v6[str(p_rvip)]["phase"] == "unowned"
     assert pods_by_v6[str(p_rvip)]["owner"] == "-"
     assert pods_by_v6[str(p_unowned)]["phase"] == "unowned"
-    assert pods_by_v6[str(p_unowned)]["real_vip"] is False
+    for entry in report["pods"]:
+        assert "real_vip" not in entry
 
     # CLI main() parsing for evict (--reason health|voluntary, --sticky) & fence-watchdog (--force)
     calls: list[tuple[Any, ...]] = []
@@ -2255,70 +2025,6 @@ def test_marshal_cluster_status_and_cli_subcommands(
 # ---------------------------------------------------------------------------
 
 
-def test_regression_fetch_bgpd_outputs_fallback_no_wake_vip_poisoning_and_non_json_tolerance(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    pod_wake = _pod("pod-mesh-wake", POD_V6, startup="sleep", wake_vips=(f"{POD_V6}/128",))
-    pod_live = _pod("pod-mesh-live", CHILD_V6, startup="sleep", wake_vips=(f"{CHILD_V6}/128", "198.51.100.10/32"))
-
-    # 1. Direct parse_safi1_real_vips tolerates non-JSON FRR diagnostics (`% Network not in table`)
-    #    and honours include_routes=False.
-    mixed_diag = "\n".join([
-        "% Network not in table",
-        json.dumps({"prefix": f"{POD_V6}/128", "paths": [{"valid": True, "largeCommunity": {"list": [ctl.WAKE_LCOMM]}}]}),
-        "% Unknown command: show bgp ipv4 unicast 198.51.100.10/32 json",
-        json.dumps({"prefix": f"{CHILD_V6}/128", "paths": [{"valid": True, "locPrf": 100}]}),
-        json.dumps({"routes": {f"{POD_V6}/128": [{"valid": True}]}}),
-    ])
-    assert ctl.parse_safi1_real_vips(mixed_diag, include_routes=False) == {f"{CHILD_V6}/128"}
-    assert ctl.parse_safi1_real_vips(mixed_diag, include_routes=True) == {f"{POD_V6}/128", f"{CHILD_V6}/128"}
-
-    # 2. _fetch_bgpd_outputs fallback: `show bgp ipv6 unicast json` omits largeCommunity for WAKE_VIP!
-    #    Fallback MUST NOT treat summary `routes` doc as REAL_VIP, and VIP query uses ignore_cmd_errors=True
-    #    while tolerating `% Network not in table` without wiping SAFI 133 rules.
-    vty_calls: list[tuple[list[str], bool]] = []
-    fs_json = json.dumps([
-        {"to": f"{N0}/128", "from": f"{N0}/128", "proto": "= 2", "dstp": "= 0", "srcp": "= 256", "pktlen": "= 200"},
-    ])
-    # Summary table lists POD_V6 WITHOUT largeCommunity (exact FRR bgpd behavior!)
-    summary_u6 = json.dumps({
-        "routes": {
-            f"{N0}/128": [{"valid": True}],
-            f"{POD_V6}/128": [{"valid": True}],
-        }
-    })
-
-    def _mock_vty(_pod: str, cmds: list[str], *, ignore_cmd_errors: bool = False, **_kw: Any) -> str:
-        vty_calls.append((list(cmds), ignore_cmd_errors))
-        if cmds[0].startswith("show bgp ipv6 unicast prefix-list"):
-            raise OSError("prefix-list not configured")
-        if cmds[0] == "show bgp ipv6 unicast json":
-            return f"{summary_u6}\n{fs_json}"
-        # Per-prefix VIP query: POD_V6 carries WAKE_LCOMM, 198.51.100.10 returns FRR diagnostic, CHILD_V6 is REAL_VIP
-        return "\n".join([
-            json.dumps({"prefix": f"{POD_V6}/128", "paths": [{"valid": True, "largeCommunity": {"list": [ctl.WAKE_LCOMM]}}]}),
-            json.dumps({"prefix": f"{CHILD_V6}/128", "paths": [{"valid": True, "locPrf": 100}]}),
-            "% Network not in table",
-        ])
-
-    monkeypatch.setattr(ctl, "query_bgpd_vty_socket", _mock_vty)
-    _, rules, real_vips = ctl._fetch_bgpd_outputs("pod-bgp", pods=[pod_wake, pod_live])
-    assert len(rules) == 1 and rules[0].src == N0
-    assert real_vips == {f"{CHILD_V6}/128"}  # WAKE_VIP NOT poisoned by summary table!
-    assert vty_calls[-1][1] is True  # vip_cmds queried with ignore_cmd_errors=True
-
-    # 3. VIP query raising OSError/ValueError MUST NEVER wipe SAFI 133 rules (no spurious quorum loss!)
-    def _mock_vty_vip_fail(_pod: str, cmds: list[str], *, ignore_cmd_errors: bool = False, **_kw: Any) -> str:
-        if ignore_cmd_errors:
-            raise OSError("vtysh VIP query failed")
-        return f"{summary_u6}\n{fs_json}"
-
-    monkeypatch.setattr(ctl, "query_bgpd_vty_socket", _mock_vty_vip_fail)
-    _, rules2, real_vips2 = ctl._fetch_bgpd_outputs("pod-bgp", pods=[pod_wake])
-    assert len(rules2) == 1 and rules2[0].src == N0
-    assert real_vips2 is None
-
-
 def test_regression_withdraw_preserves_already_armed_make_before_break_pause(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -2348,8 +2054,7 @@ def test_regression_withdraw_preserves_already_armed_make_before_break_pause(
     assert (state_dir / "paused" / "pod-mesh-lazy").is_file()
     (state_dir / "ready" / "pod-mesh-lazy").write_text(str(POD_V6), encoding="utf-8")
 
-    # ExecStopPost then runs `mesh-notify withdraw` with SERVICE_RESULT=success while mesh-elect@ is stopping
-    # (so _targets_active_without_stop_job is True ONLY for ("mesh-quorum.target",), False when mesh-elect@ included!).
+    # With already-paused short-circuit removed, withdraw while mesh-elect@ is stopping tears down paused state
     events.clear()
     monkeypatch.setenv("SERVICE_RESULT", "success")
     monkeypatch.setenv("EXIT_CODE", "exited")
@@ -2360,19 +2065,21 @@ def test_regression_withdraw_preserves_already_armed_make_before_break_pause(
     )
 
     ctl.cmd_notify("withdraw", "pod-mesh-lazy")
-    assert (state_dir / "paused" / "pod-mesh-lazy").is_file()
-    assert not (state_dir / "ready" / "pod-mesh-lazy").exists()
-    assert events == []  # Did NOT remove table 196 or withdraw OWNED_PAUSED / WAKE_VIP!
-
-    # Negative control 1: allow_idle_pause=False tears down paused state & withdraws
-    ctl.cmd_notify("withdraw", "pod-mesh-lazy", allow_idle_pause=False)
     assert not (state_dir / "paused" / "pod-mesh-lazy").exists()
+    assert not (state_dir / "ready" / "pod-mesh-lazy").exists()
     assert "routes:False:pod-mesh-lazy" in events
     assert f"dgram:withdraw pod-mesh-lazy {POD_V6}" in events
 
-    # Negative control 2: quorum lost -> withdraw tears down paused state even on SERVICE_RESULT=success
+    # Normal clean stop on active sleep pod (both quorum and mesh-elect@ active) transitions into pause
     events.clear()
-    (state_dir / "paused" / "pod-mesh-lazy").write_text(str(POD_V6), encoding="utf-8")
+    monkeypatch.setattr(ctl, "_targets_active_without_stop_job", lambda *_targets: True)
+    ctl.cmd_notify("withdraw", "pod-mesh-lazy")
+    assert (state_dir / "paused" / "pod-mesh-lazy").is_file()
+    assert "routes:True:pod-mesh-lazy" in events
+    assert f"dgram:pause pod-mesh-lazy {POD_V6}" in events
+
+    # Negative control: quorum lost -> withdraw tears down paused state even on SERVICE_RESULT=success
+    events.clear()
     monkeypatch.setattr(ctl, "_targets_active_without_stop_job", lambda *_targets: False)
     ctl.cmd_notify("withdraw", "pod-mesh-lazy")
     assert not (state_dir / "paused" / "pod-mesh-lazy").exists()
@@ -2517,148 +2224,6 @@ def test_regression_compose_frr_numeric_ibgp_rr_asn_omits_ebgp_multihop():
     assert " neighbor mesh-rr remote-as 65500\n" in out_diff
     assert " neighbor mesh-rr ebgp-multihop 4\n" in out_diff
 
-
-
-def test_real_vip_fail_closed_on_vty_error_or_budget_exhaustion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    _setup_mesh_env(
-        tmp_path,
-        monkeypatch,
-        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
-    )
-    pod = _pod("pod-mesh-app", POD_V6, wake_vips=(f"{POD_V6}/128", "198.51.100.55/32"))
-    base_stream = "\n".join([
-        json.dumps({"routes": {f"{N0}/128": [{"valid": True}]}}),
-        json.dumps([
-            {"to": f"{N0}/128", "from": f"{N0}/128", "proto": "= 2", "dstp": "= 0", "srcp": "= 256", "pktlen": "= 200"}
-        ]),
-    ])
-
-    # 1. TimeoutError/OSError on VIP query returns real_vips=None (not empty set)
-    for exc in (TimeoutError("vip timeout"), OSError("vty closed")):
-        def _query(_pod: str, cmds: list[str], **_kw: Any) -> str:
-            if any("show bgp " in c and " unicast " in c and "json" in c and "prefix-list" not in c for c in cmds):
-                raise exc
-            return base_stream
-
-        monkeypatch.setattr(ctl, "query_bgpd_vty_socket", _query)
-        _, rules_out, rv_out = ctl._fetch_bgpd_outputs("pod-bgp", pods=[pod], timeout=5.0)
-        assert len(rules_out) == 1
-        assert rv_out is None
-
-    # 2. Exhausted remaining timeout budget returns real_vips=None without querying VIPs
-    clock = [0.0]
-    vip_called = []
-
-    def _monotonic() -> float:
-        return clock[0]
-
-    def _slow_query(_pod: str, cmds: list[str], **_kw: Any) -> str:
-        if any("flowspec" in c for c in cmds):
-            clock[0] = 4.98
-            return base_stream
-        vip_called.append(cmds)
-        return ""
-
-    monkeypatch.setattr(ctl.time, "monotonic", _monotonic)
-    monkeypatch.setattr(ctl, "query_bgpd_vty_socket", _slow_query)
-    _, rules_budget, rv_budget = ctl._fetch_bgpd_outputs("pod-bgp", pods=[pod], timeout=5.0)
-    assert len(rules_budget) == 1
-    assert rv_budget is None
-    assert vip_called == []
-
-    # 3. compute_reconcile_plan fails closed on unowned bundles when real_vip_ok=False,
-    #    clears settle_since_ms, and still runs Pass 0 self-fencing past lease_ms.
-    timing = ctl.TimingConfig(settle_ms=2_000, lease_ms=6_000, takeover_hold_ms=24_000)
-    st = ctl.ReconcilerState()
-    rules_q = _base_hosts([N0, N1, N2]) + _eligible(POD_V6, [N0, N1, N2])
-    st.settle_since_ms["pod-mesh-app"] = 1_000
-    plan_hold = ctl.compute_reconcile_plan(
-        N0,
-        CLUSTER,
-        rules_q,
-        [pod],
-        st,
-        10_000,
-        timing,
-        real_vip_bundles=set(),
-        real_vip_ok=False,
-        active_units=set(),
-    )
-    assert plan_hold.notify_actions == []
-    assert "pod-mesh-app" not in st.settle_since_ms
-    assert plan_hold.fence_units == []
-
-    # Pass 0 still self-fences when quorum is lost beyond lease_ms even with real_vip_ok=False
-    st.quorum_active = True
-    st.last_confirmed_quorum_ms = 10_000
-    plan_fence = ctl.compute_reconcile_plan(
-        N0,
-        CLUSTER,
-        [],
-        [pod],
-        st,
-        17_000,
-        timing,
-        real_vip_bundles=set(),
-        real_vip_ok=False,
-        active_units=set(),
-    )
-    assert plan_fence.fence_units == ["*"]
-    assert ("stop", "mesh-quorum.target") in plan_fence.systemd_actions
-
-
-def test_marshal_cluster_status_wake_vips_and_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    _setup_mesh_env(
-        tmp_path,
-        monkeypatch,
-        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
-    )
-    p_main = IPv6Address("2001:db8:30::40")
-    p_child = IPv6Address("2001:db8:30::41")
-    p_other = IPv6Address("2001:db8:30::42")
-    root = _pod("pod-mesh-root", p_main, wake_vips=("198.51.100.40/32",))
-    child = _pod("pod-mesh-child", p_child, colocate="pod-mesh-root")
-    other = _pod("pod-mesh-other", p_other, wake_vips=(f"{p_other}/128",))
-
-    rules = [
-        _host_ready(N0, 512, 400),
-        _host_ready(N1, 512, 400),
-        *_eligible(p_main, [N0, N1]),
-        *_eligible(p_child, [N0, N1]),
-        *_eligible(p_other, [N0, N1]),
-    ]
-    report = ctl.marshal_cluster_status(
-        N0,
-        CLUSTER,
-        rules,
-        real_vips={"198.51.100.40/32"},
-        pods=[root, child, other],
-    )
-    assert report["real_vip_ok"] is True
-    by_v6 = {p["v6"]: p for p in report["pods"]}
-    assert by_v6[str(p_main)]["real_vip"] is True
-    assert by_v6[str(p_main)]["phase"] == "real-vip-held"
-    assert by_v6[str(p_child)]["real_vip"] is True
-    assert by_v6[str(p_child)]["phase"] == "real-vip-held"
-    assert by_v6[str(p_other)]["real_vip"] is False
-    assert by_v6[str(p_other)]["phase"] == "unowned"
-
-    report_unavail = ctl.marshal_cluster_status(
-        N0,
-        CLUSTER,
-        rules,
-        real_vips=None,
-        pods=[root, child, other],
-    )
-    assert report_unavail["real_vip_ok"] is False
-    by_v6_u = {p["v6"]: p for p in report_unavail["pods"]}
-    assert by_v6_u[str(p_main)]["real_vip"] is None
-    assert by_v6_u[str(p_main)]["phase"] == "real-vip-unavailable"
-    assert by_v6_u[str(p_other)]["phase"] == "real-vip-unavailable"
 
 
 def test_cmd_unevict_calls_daemon_reload(
@@ -2835,3 +2400,359 @@ def test_pod_runtime_cleanup_network_noop_in_init_net():
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == ''
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 2 Option A, 6 live bug fixes, transition logging & idle caching tests
+# ---------------------------------------------------------------------------
+
+
+def test_cmd_fence_watchdog_exit_code_triggers_fence_while_success_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    fenced: list[list[str] | None] = []
+    monkeypatch.setattr(ctl, "fence_local_pods", lambda units, _ms=5000: fenced.append(units))
+
+    assert "exit-code" in ctl._UNCLEAN_SERVICE_RESULTS
+    for res in sorted(ctl._UNCLEAN_SERVICE_RESULTS):
+        fenced.clear()
+        monkeypatch.setenv("SERVICE_RESULT", res)
+        assert ctl.cmd_fence_watchdog() is True
+        assert fenced == [["*"]]
+
+    fenced.clear()
+    monkeypatch.setenv("SERVICE_RESULT", "success")
+    assert ctl.cmd_fence_watchdog() is False
+    assert fenced == []
+
+
+def test_compose_frr_config_disables_ipv4_unicast_on_mesh_peers_and_rr():
+    base_frr = (
+        "router bgp 4200000100\n"
+        " bgp router-id 185.169.244.20\n"
+        " address-family ipv4 unicast\n"
+        "  redistribute connected\n"
+        " exit-address-family\n"
+        "exit\n"
+    )
+    cfg = {
+        "self_v6": str(N0),
+        "cluster_nodes": [str(N0), str(N1), str(N2)],
+        "route_reflectors": [str(RR0)],
+        "peers": [str(N1), str(N2)],
+        "rr_remote_as": "external",
+    }
+    out = ctl.compose_frr_config(base_frr, cfg)
+    blocks = out.split(" address-family ipv4 unicast\n")
+    assert len(blocks) == 3  # base block + mesh block
+    mesh_v4_block = blocks[2].split(" exit-address-family\n")[0]
+    assert "  neighbor mesh-local activate\n" in mesh_v4_block
+    assert "  no neighbor mesh-rr activate\n" in mesh_v4_block
+    assert "  no neighbor mesh-peers activate\n" in mesh_v4_block
+
+
+def test_cmd_health_boot_poll_steady_poll_strips_notify_socket_and_no_busctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    etc_dir, _, state_dir = _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    _write_lazy_pod_unit(etc_dir, "pod-mesh-ca", POD_V6, wake_vips=f"{POD_V6}/128", extra_service="Environment=POD_MESH_HEALTH_APPS=bgpd")
+    ctl._ensure_state_dirs()
+
+    fake_sock = str(tmp_path / "sd.sock")
+    monkeypatch.setenv("NOTIFY_SOCKET", fake_sock)
+
+    sd_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        ctl,
+        "_sd_notify",
+        lambda payload: sd_calls.append((payload, ctl._NOTIFY_SOCKET_OVERRIDE or "")),
+    )
+    monkeypatch.setattr(ctl, "cmd_notify", lambda *_a, **_kw: None)
+
+    popen_cmds: list[Any] = []
+    orig_popen = ctl.subprocess.Popen
+
+    def _spy_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        popen_cmds.append(cmd)
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ctl.subprocess, "Popen", _spy_popen)
+
+    probe_env_seen: list[bool] = []
+    # Boot fail -> Boot ok (becomes ready) -> Steady ok -> Stop
+    results = iter([False, True, True])
+    waits: list[float] = []
+
+    class _SeqEvent:
+        def __init__(self) -> None:
+            self._set = False
+
+        def is_set(self) -> bool:
+            return self._set
+
+        def set(self) -> None:
+            self._set = True
+
+        def wait(self, timeout: float | None = None) -> bool:
+            waits.append(float(timeout or 0.0))
+            if len(waits) >= 3:
+                self._set = True
+            return self._set
+
+    def _fake_probe(*_a: Any, **_kw: Any) -> bool:
+        probe_env_seen.append("NOTIFY_SOCKET" in os.environ)
+        return next(results)
+
+    monkeypatch.setattr(ctl, "run_health_probe", _fake_probe)
+    monkeypatch.setattr(ctl, "_is_clean_idle_shutdown", lambda *_a: False)
+    monkeypatch.setattr(ctl.threading, "Event", _SeqEvent)
+
+    ctl.cmd_health("pod-mesh-ca")
+
+    # Boot poll is 0.5s while not yet ready, then 5.0s steady state once ready
+    assert waits == [0.5, 5.0, 5.0]
+    # NOTIFY_SOCKET stripped from child env on every probe, yet preserved for _sd_notify
+    assert probe_env_seen == [False, False, False]
+    assert sd_calls[0][0].startswith("READY=1\nWATCHDOG_USEC=")
+    assert all(sock == fake_sock for _, sock in sd_calls)
+    # Zero busctl subprocesses ever spawned
+    assert popen_cmds == []
+    assert not hasattr(ctl, "_dbus_pump")
+
+
+def test_has_local_owned_or_wake_fails_closed_when_list_active_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    ctl._ensure_state_dirs()
+
+    monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: None)
+    assert ctl.has_local_owned_or_wake() is True
+
+    monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: set())
+    assert ctl.has_local_owned_or_wake() is False
+
+    monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: {"pod-mesh-app"})
+    assert ctl.has_local_owned_or_wake() is True
+
+
+def test_transition_only_logging_reconcile_and_notify_dgram_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    _, _, state_dir = _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    ctl._ensure_state_dirs()
+    pod = _pod("pod-mesh-app", POD_V6)
+    timing = ctl.TimingConfig(settle_ms=1_000, lease_ms=6_000, takeover_hold_ms=2_000)
+    st = ctl.ReconcilerState()
+    rules_q = _base_hosts([N0, N1, N2]) + _eligible(POD_V6, [N0, N1, N2])
+
+    # 1. Quorum gained -> logged
+    ctl.compute_reconcile_plan(N0, CLUSTER, rules_q, [pod], st, 1_000, timing, active_units=set())
+    err1 = capsys.readouterr().err
+    assert "quorum gained" in err1
+
+    # 2. Steady-state repeat (still settling) -> ZERO output
+    ctl.compute_reconcile_plan(N0, CLUSTER, rules_q, [pod], st, 1_500, timing, active_units=set())
+    assert capsys.readouterr().err == ""
+
+    # 3. Promotion -> logged
+    ctl.compute_reconcile_plan(N0, CLUSTER, rules_q, [pod], st, 2_100, timing, active_units=set())
+    assert "promoting pod-mesh-app" in capsys.readouterr().err
+
+    # 4. Quorum loss -> grace lease logged once, silent during grace, then hard loss logged
+    iso = [_host_ready(N0)] + _eligible(POD_V6, [N0])
+    ctl.compute_reconcile_plan(N0, CLUSTER, iso, [pod], st, 3_000, timing, active_units=set())
+    assert "grace lease started" in capsys.readouterr().err
+    ctl.compute_reconcile_plan(N0, CLUSTER, iso, [pod], st, 4_000, timing, active_units=set())
+    assert capsys.readouterr().err == ""
+    ctl.compute_reconcile_plan(N0, CLUSTER, iso, [pod], st, 10_000, timing, active_units=set())
+    assert "hard quorum loss" in capsys.readouterr().err
+
+    # 5. TAKEOVER_HOLD started (owner vanished) -> silent while held -> cleared on expiry
+    st2 = ctl.ReconcilerState(quorum_active=True, raw_quorum=True, last_confirmed_quorum_ms=1_000)
+    rules_n2_owns = _base_hosts([N0, N1, N2]) + _eligible(POD_V6, [N0, N1, N2]) + [
+        _pod_rule(POD_V6, N2, ctl.PodWireState.OWNED_RUNNING)
+    ]
+    ctl.compute_reconcile_plan(N0, CLUSTER, rules_n2_owns, [pod], st2, 1_000, timing, active_units=set())
+    capsys.readouterr()
+    rules_n2_gone = _base_hosts([N0, N1]) + _eligible(POD_V6, [N0, N1])
+    ctl.compute_reconcile_plan(N0, CLUSTER, rules_n2_gone, [pod], st2, 2_000, timing, active_units=set())
+    assert "takeover hold started for pod-mesh-app" in capsys.readouterr().err
+    ctl.compute_reconcile_plan(N0, CLUSTER, rules_n2_gone, [pod], st2, 2_500, timing, active_units=set())
+    assert capsys.readouterr().err == ""
+    ctl.compute_reconcile_plan(N0, CLUSTER, rules_n2_gone, [pod], st2, 4_500, timing, active_units=set())
+    assert "takeover hold cleared for pod-mesh-app" in capsys.readouterr().err
+
+    # 6. _send_notify_dgram logs OSError instead of silently passing
+    sock_path = state_dir / "notify.sock"
+    sock_path.write_text("not-a-socket", encoding="utf-8")
+    ctl._send_notify_dgram("eligible pod-mesh-app")
+    assert "notify dgram send failed" in capsys.readouterr().err
+
+
+def test_reconcile_cache_skips_redundant_systemd_actions_and_state_saves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    ctl._ensure_state_dirs()
+    pod = _pod("pod-mesh-app", POD_V6)
+    rules = _base_hosts([N0, N1, N2]) + _eligible(POD_V6, [N0, N1, N2]) + [
+        _pod_rule(POD_V6, N0, ctl.PodWireState.READY),
+    ]
+
+    discover_calls = 0
+    save_calls = 0
+    systemctl_calls: list[list[str]] = []
+    now_clock = {"ms": 10_000}
+
+    monkeypatch.setattr(ctl, "mono_ms", lambda: now_clock["ms"])
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ({}, rules))
+    monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: {"pod-mesh-app"})
+    monkeypatch.setattr(ctl, "_batch_failed_mesh_units", lambda: set())
+    monkeypatch.setattr(ctl, "is_unit_masked_locally", lambda _u: False)
+    monkeypatch.setattr(ctl, "is_unit_persistent_masked_locally", lambda _u: False)
+
+    def _spy_discover() -> list[ctl.PodSpec]:
+        nonlocal discover_calls
+        discover_calls += 1
+        return [pod]
+
+    def _spy_save(_st: ctl.ReconcilerState) -> None:
+        nonlocal save_calls
+        save_calls += 1
+
+    def _spy_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "/bin/systemctl":
+            systemctl_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ctl, "discover_all_mesh_pods", _spy_discover)
+    monkeypatch.setattr(ctl, "save_reconciler_state", _spy_save)
+    monkeypatch.setattr(ctl.subprocess, "run", _spy_run)
+
+    cache = ctl.ReconcileCache()
+    st = ctl.ReconcilerState()
+
+    # Tick 1: populates cache, saves state, executes systemctl --no-block
+    ctl.reconcile_once(st, cache=cache)
+    assert discover_calls == 1
+    assert save_calls == 1
+    assert len(systemctl_calls) == 1
+
+    # Tick 2 (+2s, unchanged): skips discover, skips save, skips systemctl
+    now_clock["ms"] = 12_000
+    ctl.reconcile_once(st, cache=cache)
+    assert discover_calls == 1
+    assert save_calls == 1
+    assert len(systemctl_calls) == 1
+
+    # Tick 3 (+31s, unchanged semantic state): periodic save fires, systemctl still skipped
+    now_clock["ms"] = 41_000
+    ctl.reconcile_once(st, cache=cache)
+    assert discover_calls == 1
+    assert save_calls == 2
+    assert len(systemctl_calls) == 1
+
+    # Event resets last_systemd_actions -> systemctl fires again
+    cache.last_systemd_actions = None
+    now_clock["ms"] = 42_000
+    ctl.reconcile_once(st, cache=cache)
+    assert discover_calls == 1
+    assert len(systemctl_calls) == 2
+
+    # Unit dir inotify invalidates static_pods -> discover fires again
+    cache.static_pods = None
+    now_clock["ms"] = 43_000
+    ctl.reconcile_once(st, cache=cache)
+    assert discover_calls == 2
+
+
+def test_bmp_hardening_fd3_pre_withdraw_timeout_fence_flush_and_consume_bool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. _open_bmp_listen_socket uses socket.socket(fileno=3), NOT socket.fromfd
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    ctl._ensure_state_dirs()
+    monkeypatch.setenv("LISTEN_FDS", "1")
+    monkeypatch.setenv("LISTEN_PID", str(os.getpid()))
+    created: list[dict[str, Any]] = []
+
+    class _FakeSock:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            created.append({"args": args, "kwargs": kwargs})
+            self.nonblock = False
+
+        def setblocking(self, flag: bool) -> None:
+            self.nonblock = not flag
+
+    monkeypatch.setattr(ctl.socket, "socket", _FakeSock)
+    s = ctl._open_bmp_listen_socket("127.0.0.1:1790")
+    assert created == [{"args": (), "kwargs": {"fileno": 3}}]
+    assert s.nonblock is True
+    assert not hasattr(ctl, "consume_bmp_buffer")
+
+    # 2. cmd_pre_withdraw passes timeout=30 and handles TimeoutExpired cleanly
+    hook = tmp_path / "hook.sh"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+    monkeypatch.setenv("POD_MESH_PRE_WITHDRAW_HOOK", str(hook))
+    seen_timeouts: list[Any] = []
+
+    def _timeout_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append(kw.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd, 30)
+
+    monkeypatch.setattr(ctl.subprocess, "run", _timeout_run)
+    ctl.cmd_pre_withdraw("pod-mesh-app")
+    assert seen_timeouts == [30]
+
+    # 3. fence_local_pods survives TimeoutExpired/OSError on ip route flush table 196
+    monkeypatch.setattr(ctl, "discover_all_mesh_pods", lambda: [])
+    monkeypatch.setattr(ctl, "sync_wake_firewall", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ctl, "_send_notify_dgram", lambda *_a: None)
+    stop_cmds: list[list[str]] = []
+
+    def _flush_err_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if "flush" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 5)
+        stop_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ctl.subprocess, "run", _flush_err_run)
+    ctl.fence_local_pods(["*"], 2_000)
+    assert any(c[:2] == ["/bin/systemctl", "stop"] for c in stop_cmds)
+
+    # 4. consume_bmp_events returns bool (True on PEER_UP, False on STATISTICS_REPORT)
+    buf = bytearray()
+    peer_up = struct.pack("!BIB", 3, 6, int(ctl.BmpMessageType.PEER_UP))
+    stats = struct.pack("!BIB", 3, 6, int(ctl.BmpMessageType.STATISTICS_REPORT))
+    buf.extend(stats)
+    assert ctl.consume_bmp_events(buf) is False
+    buf.extend(peer_up)
+    assert ctl.consume_bmp_events(buf) is True
+    assert len(buf) == 0
