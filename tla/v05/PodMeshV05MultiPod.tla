@@ -16,9 +16,8 @@
 (*     drained flag), factual pod eligibility (ELIGIBLE), factual local    *)
 (*     ownership/execution sub-states {OWNED_PAUSED, WAKING,               *)
 (*     OWNED_RUNNING, READY}, and factual VETOED (zero epochs).            *)
-(*   - SAFI 1 carries ONLY factual WAKE_VIP (implicit on OWNED_PAUSED /    *)
-(*     WAKING, never blocks failover) and factual REAL_VIP (untagged       *)
-(*     container route on READY, blocks takeover).                         *)
+(*   - SAFI 1 carries WAKE_VIP (4294967295:196:10, LP 10) for sleeping   *)
+(*     pods; zero SAFI 1 REAL_VIP interlock in ownership solver.           *)
 (*   - NO W_CLAIMING wire state: zero BGP announce/withdraw churn during   *)
 (*     the purely local silent SETTLE_TICKS (> 2 * PROP_DELAY) window.     *)
 (*                                                                         *)
@@ -34,8 +33,8 @@
 (*        SETTLE_TICKS.                                                    *)
 (*   2. Strict Priority-Ordered Deterministic Local place() Solver         *)
 (*      (PLACE_SEQUENTIAL_DEDUCT ablation toggle):                         *)
-(*      - Pass 1 reserves existing OWNED (all 4 sub-states) & SAFI 1       *)
-(*        REAL_VIP owners with strict no-pre-emption.                      *)
+(*      - Pass 1 reserves existing OWNED (all 4 sub-states) owners with    *)
+(*        strict no-pre-emption.                                           *)
 (*      - Pass 2 folds unowned pods in strict priority order 1..NumPods    *)
 (*        purely locally (zero wire coordination): excludes Conflicts=     *)
 (*        forbidden hosts, VETOED, drained, uninstalled, and               *)
@@ -236,11 +235,9 @@ VARIABLES
 
     advHost,        \* [Hosts -> HostDomain]          SAFI 133 factual HOST_CAPACITY
     advPod,         \* [Hosts -> [Pods -> PodDomain]] SAFI 133 factual POD_RECORD (NO W_CLAIMING!)
-    advRealVip,     \* [Hosts -> [Pods -> BOOLEAN]]   SAFI 1 factual container REAL_VIP
 
     ribHost,        \* [Hosts -> [Hosts -> HostDomain]]
     ribPod,         \* [Hosts -> [Hosts -> [Pods -> PodDomain]]]
-    ribRealVip,     \* [Hosts -> [Hosts -> [Pods -> BOOLEAN]]]
     ribAge,         \* [Hosts -> 0..PROP_DELAY] (per-observer core-RR RIB age)
 
     localPhase,     \* [Hosts -> [Pods -> AllLocalPhases]]
@@ -256,8 +253,8 @@ VARIABLES
 
 physVars == <<alive, reachable, isolated, drained, jittered, eligAnnounced,
               wakeCount, drainCount, crashCount, partitionCount, jitterCount>>
-advVars  == <<advHost, advPod, advRealVip>>
-ribVars  == <<ribHost, ribPod, ribRealVip, ribAge>>
+advVars  == <<advHost, advPod>>
+ribVars  == <<ribHost, ribPod, ribAge>>
 locVars  == <<localPhase, vetoKind>>
 tmrVars  == <<settling, settleTimer, leaseElapsed, fenceTimer, lastOwner, inHold, holdTimer>>
 vars     == <<physVars, advVars, ribVars, locVars, tmrVars>>
@@ -276,16 +273,12 @@ RawQuorum(h) ==
 OwnedPeers(h, p) ==
     { s \in Hosts : ribHost[h][s][1] # HOST_NONE /\ ribPod[h][s][p][2] \in OwnedWireStates }
 
-RealVipPeers(h, p) ==
-    { s \in Hosts : ribRealVip[h][s][p] }
-
 AllOwnerPeers(h, p) ==
-    OwnedPeers(h, p) \cup RealVipPeers(h, p)
+    OwnedPeers(h, p)
 
 PeerStale(o, s) ==
     \/ ribHost[o][s] # advHost[s]
     \/ ribPod[o][s] # advPod[s]
-    \/ ribRealVip[o][s] # advRealVip[s]
 
 ObserverStale(o) ==
     alive[o] /\ \E s \in reachable[o] \ {o} : PeerStale(o, s)
@@ -307,7 +300,7 @@ FaultAllowed ==
     ~FAULTS_AFTER_OWNED \/ (ClusterRibConverged /\ BothPodsOwned /\ NoSettlingOrFencingOrHolds)
 
 \* -------------------------------------------------------------------------
-\* Pass 1 Helpers (OWNED across all 4 sub-states + SAFI 1 REAL_VIP + local fencing)
+\* Pass 1 Helpers (OWNED across all 4 sub-states + local fencing)
 \* -------------------------------------------------------------------------
 Pass1Owner(h, p) ==
     LET ow == AllOwnerPeers(h, p)
@@ -421,7 +414,7 @@ Pass2Unowned(h, p, maxMem, remMem, remCpu, bOwner, aPod, lPhase, sFlag, sTimer,
            Pass2UnownedHold(h, p, maxMem, remMem, remCpu, bOwner, aPod, lPhase, sFlag, sTimer,
                             lOwner, inH, hTimer, vKind, fTimer, NO_OWNER, FALSE, 0)
        ELSE IF ribHost[h][lo][1] # HOST_NONE THEN
-           \* Old owner is still live and withdrew OWNED/REAL_VIP cleanly -> 0 ms hold
+           \* Old owner is still live and withdrew OWNED cleanly -> 0 ms hold
            Pass2UnownedHold(h, p, maxMem, remMem, remCpu, bOwner, aPod, lPhase, sFlag, sTimer,
                             lOwner, inH, hTimer, vKind, fTimer, NO_OWNER, FALSE, 0)
        ELSE IF ~inH[p] THEN
@@ -445,7 +438,7 @@ Pass2Owned(h, p, maxMem, remMem, remCpu, bOwner, aPod, lPhase, sFlag, sTimer,
         clearVol == vKind[p] = VETO_VOLUNTARY /\ w # h /\ w \in OwnedPeers(h, p)
     IN Pass2Fold(
            h, p + 1, maxMem, remMem, remCpu, bOwner,
-           IF clearVol THEN [aPod EXCEPT ![p] = <<@[1], W_NONE>>] ELSE aPod,
+           IF clearVol \/ tieLose THEN [aPod EXCEPT ![p] = <<@[1], W_NONE>>] ELSE aPod,
            IF tieLose  THEN [lPhase EXCEPT ![p] = PH_FENCING]     ELSE lPhase,
            IF sFlag[p]      THEN [sFlag  EXCEPT ![p] = FALSE] ELSE sFlag,
            IF sTimer[p] > 0 THEN [sTimer EXCEPT ![p] = 0]     ELSE sTimer,
@@ -499,7 +492,6 @@ Init ==
                            IF h \in InitLiveHosts
                            THEN <<(h \in InstalledOn[p] /\ InitElig[p]), W_NONE>>
                            ELSE NO_POD]]
-    /\ advRealVip     = [h \in Hosts |-> [p \in Pods |-> FALSE]]
 
     /\ ribHost        = [o \in Hosts |-> [s \in Hosts |->
                            IF o \in InitLiveHosts /\ s \in InitLiveHosts
@@ -509,7 +501,6 @@ Init ==
                            IF o \in InitLiveHosts /\ s \in InitLiveHosts
                            THEN <<(s \in InstalledOn[p] /\ InitElig[p]), W_NONE>>
                            ELSE NO_POD]]]
-    /\ ribRealVip     = [o \in Hosts |-> [s \in Hosts |-> [p \in Pods |-> FALSE]]]
     /\ ribAge         = [o \in Hosts |-> 0]
 
     /\ localPhase     = [h \in Hosts |-> [p \in Pods |-> PH_STOPPED]]
@@ -540,7 +531,7 @@ AnnounceEligible(p) ==
                     ELSE ribPod[o][s][k]]]]
     /\ UNCHANGED <<alive, reachable, isolated, drained, jittered,
                    wakeCount, drainCount, crashCount, partitionCount, jitterCount,
-                   advHost, advRealVip, ribHost, ribRealVip, ribAge, locVars, tmrVars>>
+                   advHost, ribHost, ribAge, locVars, tmrVars>>
 
 \* -------------------------------------------------------------------------
 \* Action 2: ReconcileHost (atomic Pass 1 + Pass 2 pure local deterministic solver)
@@ -580,7 +571,7 @@ ReconcileHost(h) ==
                /\ lastOwner'    = [lastOwner    EXCEPT ![h] = res.lOwner]
                /\ inHold'       = [inHold       EXCEPT ![h] = res.inH]
                /\ holdTimer'    = [holdTimer    EXCEPT ![h] = res.hTimer]
-    /\ UNCHANGED <<physVars, advHost, advRealVip, ribHost, ribRealVip, ribAge>>
+    /\ UNCHANGED <<physVars, advHost, ribHost, ribAge>>
 
 \* -------------------------------------------------------------------------
 \* Actions 3-6: Local Execution Lifecycle on Owner (Orthogonal to Ownership!)
@@ -601,7 +592,7 @@ LocalSocketWake(h, p) ==
     /\ wakeCount'  = wakeCount + 1
     /\ UNCHANGED <<alive, reachable, isolated, drained, jittered, eligAnnounced,
                    drainCount, crashCount, partitionCount, jitterCount,
-                   advHost, advRealVip, ribHost, ribRealVip, ribAge, vetoKind, tmrVars>>
+                   advHost, ribHost, ribAge, vetoKind, tmrVars>>
 
 LocalWakeStarted(h, p) ==
     /\ alive[h] /\ ~drained[h]
@@ -611,7 +602,7 @@ LocalWakeStarted(h, p) ==
     /\ localPhase' = [localPhase EXCEPT ![h][p] = PH_OWNED_RUNNING]
     /\ advPod'     = [advPod     EXCEPT ![h][p] = <<@[1], W_OWNED_RUNNING>>]
     /\ ribPod'     = [ribPod     EXCEPT ![h][h][p] = <<@[1], W_OWNED_RUNNING>>]
-    /\ UNCHANGED <<physVars, advHost, advRealVip, ribHost, ribRealVip, ribAge, vetoKind, tmrVars>>
+    /\ UNCHANGED <<physVars, advHost, ribHost, ribAge, vetoKind, tmrVars>>
 
 LocalPodReady(h, p) ==
     /\ alive[h] /\ ~drained[h]
@@ -621,8 +612,6 @@ LocalPodReady(h, p) ==
     /\ localPhase' = [localPhase EXCEPT ![h][p] = PH_READY]
     /\ advPod'     = [advPod     EXCEPT ![h][p] = <<@[1], W_READY>>]
     /\ ribPod'     = [ribPod     EXCEPT ![h][h][p] = <<@[1], W_READY>>]
-    /\ advRealVip' = [advRealVip EXCEPT ![h][p] = TRUE]
-    /\ ribRealVip' = [ribRealVip EXCEPT ![h][h][p] = TRUE]
     /\ UNCHANGED <<physVars, advHost, ribHost, ribAge, vetoKind, tmrVars>>
 
 LocalIdlePause(h, p) ==
@@ -630,13 +619,11 @@ LocalIdlePause(h, p) ==
     /\ alive[h] /\ ~drained[h]
     /\ RawQuorum(h)
     /\ localPhase[h][p] = PH_READY
-    /\ \A o \in reachable[h] : ribPod[o][h][p] = advPod[h][p] /\ ribRealVip[o][h][p] = advRealVip[h][p]
-    \* Clean idle exit stays OWNED_PAUSED and withdraws REAL_VIP (zero election, zero SETTLE_TICKS!)
+    /\ \A o \in reachable[h] : ribPod[o][h][p] = advPod[h][p]
+    \* Clean idle exit stays OWNED_PAUSED (zero election, zero SETTLE_TICKS)
     /\ localPhase' = [localPhase EXCEPT ![h][p] = PH_OWNED_PAUSED]
     /\ advPod'     = [advPod     EXCEPT ![h][p] = <<@[1], W_OWNED_PAUSED>>]
     /\ ribPod'     = [ribPod     EXCEPT ![h][h][p] = <<@[1], W_OWNED_PAUSED>>]
-    /\ advRealVip' = [advRealVip EXCEPT ![h][p] = FALSE]
-    /\ ribRealVip' = [ribRealVip EXCEPT ![h][h][p] = FALSE]
     /\ UNCHANGED <<physVars, advHost, ribHost, ribAge, vetoKind, tmrVars>>
 
 \* -------------------------------------------------------------------------
@@ -663,7 +650,7 @@ ReconcileStartFence(h) ==
     /\ UNCHANGED <<physVars, advVars, ribVars, vetoKind, leaseElapsed, lastOwner>>
 
 \* -------------------------------------------------------------------------
-\* Action 8: FinishFence (SIGKILL + wake-route flush -> PH_STOPPED, withdraw OWNED & REAL_VIP)
+\* Action 8: FinishFence (SIGKILL + wake-route flush -> PH_STOPPED, withdraw OWNED)
 \* -------------------------------------------------------------------------
 FinishFence(h, p) ==
     /\ alive[h]
@@ -673,8 +660,6 @@ FinishFence(h, p) ==
     /\ leaseElapsed' = [leaseElapsed EXCEPT ![h][p] = 0]
     /\ advPod'       = [advPod       EXCEPT ![h][p] = <<@[1], W_NONE>>]
     /\ ribPod'       = [ribPod       EXCEPT ![h][h][p] = <<@[1], W_NONE>>]
-    /\ advRealVip'   = [advRealVip   EXCEPT ![h][p] = FALSE]
-    /\ ribRealVip'   = [ribRealVip   EXCEPT ![h][h][p] = FALSE]
     /\ UNCHANGED <<physVars, advHost, ribHost, ribAge, vetoKind,
                    settling, settleTimer, fenceTimer, lastOwner, inHold, holdTimer>>
 
@@ -688,13 +673,10 @@ BgpSyncObserver(o) ==
                         IF s \in reachable[o] \ {o} THEN advHost[s] ELSE ribHost[o][s]]]
     /\ ribPod'     = [ribPod     EXCEPT ![o] = [s \in Hosts |->
                         IF s \in reachable[o] \ {o} THEN advPod[s]  ELSE ribPod[o][s]]]
-    /\ ribRealVip' = [ribRealVip EXCEPT ![o] = [s \in Hosts |->
-                        IF s \in reachable[o] \ {o} THEN advRealVip[s] ELSE ribRealVip[o][s]]]
     /\ ribAge'     = [ribAge     EXCEPT ![o] = 0]
     /\ lastOwner'  = [lastOwner  EXCEPT ![o] = [p \in Pods |->
                         LET ow == { s \in reachable[o] \ {o} :
-                                    (advHost[s][1] # HOST_NONE /\ advPod[s][p][2] \in OwnedWireStates)
-                                    \/ advRealVip[s][p] }
+                                    advHost[s][1] # HOST_NONE /\ advPod[s][p][2] \in OwnedWireStates }
                         IN IF ow # {} THEN MinInt(ow) ELSE lastOwner[o][p]]]
     /\ UNCHANGED <<physVars, advVars, locVars, settling, settleTimer, leaseElapsed, fenceTimer, inHold, holdTimer>>
 
@@ -710,17 +692,14 @@ BgpSyncHostOnly(o) ==
                      IF \A s \in reachable[o] \ {o} :
                           (ribHost[o][s][1] # HOST_NONE \/ ribHost[o][s] = advHost[s])
                           /\ ribPod[o][s] = advPod[s]
-                          /\ ribRealVip[o][s] = advRealVip[s]
                      THEN 0 ELSE ribAge[o]]
-    /\ UNCHANGED <<physVars, advVars, ribPod, ribRealVip, locVars, tmrVars>>
+    /\ UNCHANGED <<physVars, advVars, ribPod, locVars, tmrVars>>
 
 ClearUnreachableRib(newReach) ==
     /\ ribHost'    = [o \in Hosts |-> [s \in Hosts |->
                         IF s \in newReach[o] THEN ribHost[o][s] ELSE NO_HOST]]
     /\ ribPod'     = [o \in Hosts |-> [s \in Hosts |->
                         IF s \in newReach[o] THEN ribPod[o][s]  ELSE [p \in Pods |-> NO_POD]]]
-    /\ ribRealVip' = [o \in Hosts |-> [s \in Hosts |->
-                        IF s \in newReach[o] THEN ribRealVip[o][s] ELSE [p \in Pods |-> FALSE]]]
     /\ ribAge'     = [o \in Hosts |->
                         IF \E s \in newReach[o] \ {o} : PeerStale(o, s) THEN ribAge[o] ELSE 0]
 
@@ -743,15 +722,12 @@ DrainNode(h) ==
     /\ \E p \in Pods : localPhase[h][p] \in OwnedPhases
     /\ \A p \in Pods : localPhase[h][p] # PH_FENCING
     /\ \E newH  \in {<<HOST_STOPPED, 0>>},
-          newPd \in {[p \in Pods |-> <<advPod[h][p][1], W_NONE>>]},
-          newRv \in {[p \in Pods |-> FALSE]} :
+          newPd \in {[p \in Pods |-> <<advPod[h][p][1], W_NONE>>]} :
          /\ drained'      = [drained      EXCEPT ![h] = TRUE]
          /\ advHost'      = [advHost      EXCEPT ![h] = newH]
          /\ ribHost'      = [ribHost      EXCEPT ![h][h] = newH]
          /\ advPod'       = [advPod       EXCEPT ![h] = newPd]
          /\ ribPod'       = [ribPod       EXCEPT ![h][h] = newPd]
-         /\ advRealVip'   = [advRealVip   EXCEPT ![h] = newRv]
-         /\ ribRealVip'   = [ribRealVip   EXCEPT ![h][h] = newRv]
          /\ localPhase'   = [localPhase   EXCEPT ![h] = [p \in Pods |-> PH_STOPPED]]
          /\ vetoKind'     = [vetoKind     EXCEPT ![h] = [p \in Pods |-> VETO_NONE]]
          /\ settling'     = [settling     EXCEPT ![h] = [p \in Pods |-> FALSE]]
@@ -781,7 +757,7 @@ UndrainNode(h) ==
          /\ ribHost' = [ribHost EXCEPT ![h][h] = newH]
     /\ UNCHANGED <<alive, reachable, isolated, jittered, eligAnnounced,
                    wakeCount, drainCount, crashCount, partitionCount, jitterCount,
-                   advPod, advRealVip, ribPod, ribRealVip, ribAge, locVars, tmrVars>>
+                   advPod, ribPod, ribAge, locVars, tmrVars>>
 
 EvictPod(h, p) ==
     /\ drainCount < MAX_DRAINS
@@ -795,8 +771,6 @@ EvictPod(h, p) ==
     /\ vetoKind'     = [vetoKind     EXCEPT ![h][p] = VETO_VOLUNTARY]
     /\ advPod'       = [advPod       EXCEPT ![h][p] = <<@[1], W_VETOED>>]
     /\ ribPod'       = [ribPod       EXCEPT ![h][h][p] = <<@[1], W_VETOED>>]
-    /\ advRealVip'   = [advRealVip   EXCEPT ![h][p] = FALSE]
-    /\ ribRealVip'   = [ribRealVip   EXCEPT ![h][h][p] = FALSE]
     /\ settling'     = [settling     EXCEPT ![h][p] = FALSE]
     /\ settleTimer'  = [settleTimer  EXCEPT ![h][p] = 0]
     /\ leaseElapsed' = [leaseElapsed EXCEPT ![h][p] = 0]
@@ -824,7 +798,7 @@ CapacityJitter(h) ==
          /\ jitterCount' = jitterCount + 1
     /\ UNCHANGED <<alive, reachable, isolated, drained, eligAnnounced,
                    wakeCount, drainCount, crashCount, partitionCount,
-                   advPod, advRealVip, ribPod, ribRealVip, ribAge, locVars, tmrVars>>
+                   advPod, ribPod, ribAge, locVars, tmrVars>>
 
 CapacityRestore(h) ==
     /\ ALLOW_CAPACITY_JITTER
@@ -836,7 +810,7 @@ CapacityRestore(h) ==
          /\ ribHost'  = [ribHost  EXCEPT ![h][h] = newH]
     /\ UNCHANGED <<alive, reachable, isolated, drained, eligAnnounced,
                    wakeCount, drainCount, crashCount, partitionCount, jitterCount,
-                   advPod, advRealVip, ribPod, ribRealVip, ribAge, locVars, tmrVars>>
+                   advPod, ribPod, ribAge, locVars, tmrVars>>
 
 \* -------------------------------------------------------------------------
 \* Actions 16-19: Symmetric Partition (Core RR), Heal, HostCrash & HostRecover/Join
@@ -886,7 +860,6 @@ HostCrash(h) ==
          /\ jittered'     = [jittered     EXCEPT ![h] = FALSE]
          /\ advHost'      = [advHost      EXCEPT ![h] = NO_HOST]
          /\ advPod'       = [advPod       EXCEPT ![h] = [p \in Pods |-> NO_POD]]
-         /\ advRealVip'   = [advRealVip   EXCEPT ![h] = [p \in Pods |-> FALSE]]
          /\ localPhase'   = [localPhase   EXCEPT ![h] = [p \in Pods |-> PH_STOPPED]]
          /\ vetoKind'     = [vetoKind     EXCEPT ![h] = [p \in Pods |-> VETO_NONE]]
          /\ settling'     = [settling     EXCEPT ![h] = [p \in Pods |-> FALSE]]
@@ -915,10 +888,8 @@ HostRecover(h) ==
                                            ELSE reachable[x]]
          /\ advHost'    = [advHost    EXCEPT ![h] = newH]
          /\ advPod'     = [advPod     EXCEPT ![h] = newPd]
-         /\ advRealVip' = [advRealVip EXCEPT ![h] = [p \in Pods |-> FALSE]]
          /\ ribHost'    = [ribHost    EXCEPT ![h] = [s \in Hosts |-> IF s = h THEN newH ELSE NO_HOST]]
          /\ ribPod'     = [ribPod     EXCEPT ![h] = [s \in Hosts |-> IF s = h THEN newPd ELSE [p \in Pods |-> NO_POD]]]
-         /\ ribRealVip' = [ribRealVip EXCEPT ![h] = [s \in Hosts |-> [p \in Pods |-> FALSE]]]
          /\ ribAge'     = [ribAge     EXCEPT ![h] = 0]
     /\ UNCHANGED <<isolated, drained, jittered, eligAnnounced,
                    wakeCount, drainCount, crashCount, partitionCount, jitterCount,
@@ -966,7 +937,7 @@ Tick ==
                           IF ObserverStale(o) /\ ribAge[o] < PROP_DELAY
                           THEN ribAge[o] + 1
                           ELSE IF ~ObserverStale(o) THEN 0 ELSE ribAge[o]]
-    /\ UNCHANGED <<physVars, advVars, ribHost, ribPod, ribRealVip, locVars, settling, lastOwner, inHold>>
+    /\ UNCHANGED <<physVars, advVars, ribHost, ribPod, locVars, settling, lastOwner, inHold>>
 
 \* -------------------------------------------------------------------------
 \* Action 21: QuiescentDone (healthy converged terminal state; FALSE if any
@@ -1048,8 +1019,6 @@ TypeOK ==
     /\ \A h \in Hosts : advHost[h] \in HostDomain
     /\ DOMAIN advPod = Hosts
     /\ \A h \in Hosts : DOMAIN advPod[h] = Pods /\ \A p \in Pods : advPod[h][p] \in PodDomain
-    /\ DOMAIN advRealVip = Hosts
-    /\ \A h \in Hosts : DOMAIN advRealVip[h] = Pods /\ \A p \in Pods : advRealVip[h][p] \in BOOLEAN
     /\ ribAge \in [Hosts -> 0..PROP_DELAY]
     /\ DOMAIN localPhase = Hosts
     /\ \A h \in Hosts : DOMAIN localPhase[h] = Pods /\ \A p \in Pods : localPhase[h][p] \in AllLocalPhases

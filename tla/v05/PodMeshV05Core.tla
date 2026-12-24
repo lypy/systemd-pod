@@ -1,26 +1,24 @@
 --------------------------- MODULE PodMeshV05Core ---------------------------
 (***************************************************************************)
 (* systemd-pod v0.5.0 Anchorless Deterministic Leaderless Protocol         *)
-(* (100% Facts-Only Wire + Pure Local Silent SETTLE_TICKS +                *)
-(*  Socket Activation + Dual-RIB Interlock + Fault Fencing)                *)
+(* (100% Facts-Only SAFI 133 + Pure Local Silent SETTLE_TICKS +            *)
+(*  Socket Activation + Unconditional Watchdog/BMP Local Fencing)          *)
 (*                                                                         *)
 (* Completely self-contained (EXTENDS Integers, FiniteSets only).          *)
 (* Determinism over coordination:                                          *)
 (*   Zero anchors, zero CLAIM_GRANT, zero W_CLAIMING on the wire, zero     *)
-(*   epochs, zero SPLIT_VOID, zero boot cooldown, zero disk-persisted      *)
-(*   votes, zero periodic idle BGP ticks.                                  *)
+(*   epochs, zero SPLIT_VOID, zero boot cooldown, zero SAFI 1 REAL_VIP     *)
+(*   interlock, zero periodic idle BGP ticks.                              *)
 (*                                                                         *)
 (* Architecture modeled:                                                   *)
-(*   1. 100% Facts-Only Dual-RIB Fabric & Core Route Reflectors            *)
-(*      (USE_CORE_RR):                                                     *)
-(*      - Hosts dual-homed to dumb core switches (cr-00/cr-01) reflecting  *)
+(*   1. Facts-Only SAFI 133 Fabric & Core Route Reflectors (USE_CORE_RR):  *)
+(*      - Hosts dual-homed to core switches (cr-00/cr-01) reflecting       *)
 (*        SAFI 133 (factual HOST_CAPACITY/drained + factual pod states     *)
-(*        {NONE, OWNED_PAUSED, WAKING, OWNED_RUNNING, READY, VETOED}) and  *)
-(*        SAFI 1 Unicast VIPs with BGP Graceful Restart DISABLED.          *)
-(*      - Distinguishes WAKE_VIP (host-originated, Large Community         *)
-(*        4294967295:196:10, LOCAL_PREF 10) from REAL_VIP (container-      *)
-(*        originated untagged /128, LOCAL_PREF 100, survives mesh-bmp      *)
-(*        crash while container inner bgpd stays alive).                   *)
+(*        {NONE, OWNED_PAUSED, WAKING, OWNED_RUNNING, READY, VETOED}) with *)
+(*        BGP Graceful Restart DISABLED.                                   *)
+(*      - Socket-activated pods maintain SAFI 1 WAKE_VIP (4294967295:196:10*)
+(*        LOCAL_PREF 10) + kernel table-196 wake route while PAUSED/WAKING *)
+(*        and during idle exit; WAKE_VIP never blocks failover.            *)
 (*      - Bounded asynchronous BGP propagation (PROP_DELAY ticks).         *)
 (*      - USE_CORE_RR = TRUE structurally forbids non-transitive lateral   *)
 (*        splits; USE_CORE_RR = FALSE /\ ALLOW_LATERAL_SPLIT = TRUE        *)
@@ -30,51 +28,44 @@
 (*        identically as OWNED (no pre-emption, tie-break).                *)
 (*      - Socket-activated lifecycle (OWNED_PAUSED <-> WAKING <->          *)
 (*        OWNED_RUNNING <-> READY) runs locally on owner with zero         *)
-(*        election/settle and strict make-before-break VIP/table-196       *)
+(*        election/settle and strict make-before-break wake/table-196      *)
 (*        handoffs in both directions.                                     *)
-(*   3. SAFI 1 VIP Interlock (Admin Detail 1):                             *)
-(*      - REAL_VIP in SAFI 1 always blocks promotion/failover              *)
-(*        (REAL_VIP_INTERLOCK = TRUE).                                     *)
-(*      - WAKE_VIP never blocks failover (WAKE_VIP_BLOCKS_INTERLOCK =      *)
-(*        FALSE), even under STALE_WAKE_VIP_FAULT = TRUE.                  *)
-(*   4. Pure Local Silent SETTLE_TICKS (> 2 * PROP_DELAY) + No Pre-emption:*)
-(*      - Zero BGP wire messages during settle! Each host runs a purely    *)
+(*   3. Pure Local Silent SETTLE_TICKS (> 2 * PROP_DELAY) + No Pre-emption:*)
+(*      - Zero BGP wire messages during settle. Each host runs a purely    *)
 (*        local silent settleTimer whenever deterministic place()          *)
 (*        continuously selects self (quorum held, eligible, ~drained,      *)
-(*        ~vetoed, no peer OWNED, no REAL_VIP, uniform TAKEOVER_HOLD       *)
-(*        elapsed, BestHost = self).                                       *)
+(*        ~vetoed, no peer OWNED, uniform TAKEOVER_HOLD elapsed,           *)
+(*        BestHost = self).                                                *)
 (*      - Any observed fact change where place() no longer selects self    *)
 (*        silently resets settleTimer := 0 (zero wire churn).              *)
 (*      - At settleTimer = SETTLE_TICKS continuously, host promotes        *)
 (*        directly from W_NONE -> W_OWNED_PAUSED (lazy) or                 *)
 (*        W_OWNED_RUNNING (active).                                        *)
-(*      - Deterministic DualOwnedTieBreakYield retained purely as a        *)
-(*        defensive safety valve for out-of-spec stalls.                   *)
-(*   5. Drain / Evict / Self-Fence / Watchdog / BMP Crash from ALL 4       *)
-(*      Sub-States (Admin Detail 2):                                       *)
+(*      - Simplified DualOwnedTieBreakYield withdraws advPod/advWakeVip/   *)
+(*        hasWakeRoute immediately and fences locally if ever dual-owned.  *)
+(*   4. Drain / Evict / Self-Fence / Watchdog / BMP Crash from ALL 4       *)
+(*      Sub-States:                                                        *)
 (*      - Voluntary drain/evict cancels mid-WAKING cleanly when            *)
 (*        CLEAN_MIDWAKE_CANCEL = TRUE (FALSE reproduces orphaned BUG).     *)
-(*      - Quorum-loss self-fence and systemd WatchdogSec fence             *)
-(*        (WATCHDOG_FENCE_ENABLED = TRUE) stop containers, withdraw VIPs   *)
-(*        and OWNED, and flush table-196 wake route from all sub-states    *)
-(*        (including PAUSED/WAKING).                                       *)
-(*   6. Uniform Ungraceful TAKEOVER_HOLD on PAUSED & Silent Promote        *)
-(*      (Admin Detail 3):                                                  *)
+(*      - Quorum-loss self-fence, systemd WatchdogSec fence, and           *)
+(*        mesh-bmp crash (~bmpAlive / exit-code) unconditionally fence all *)
+(*        owned sub-states including PH_READY, flushing table-196 wake     *)
+(*        route and withdrawing WAKE_VIP.                                  *)
+(*   5. Uniform Ungraceful TAKEOVER_HOLD on PAUSED & Silent Promote:       *)
 (*      - Same TAKEOVER_HOLD applies whenever an observed OWNED peer       *)
-(*        disappears ungracefully — including OWNED_PAUSED (HOLD_ON_PAUSED *)
-(*        = TRUE; FALSE tests split-brain when NFLOG wake races partition) *)
-(*        — AND whenever any live eligible peer disappears ungracefully    *)
-(*        while the pod is unowned (sealing the <PROP_DELAY silent-promote *)
-(*        then partition window without any W_CLAIMING wire state!).       *)
+(*        disappears ungracefully (including OWNED_PAUSED when             *)
+(*        HOLD_ON_PAUSED = TRUE) AND whenever any live eligible peer       *)
+(*        disappears ungracefully while the pod is unowned (sealing the    *)
+(*        <PROP_DELAY silent-promote-then-partition window).               *)
 (*      - Fencing inequality:                                              *)
 (*          DETECT_LAG + Max(LEASE_TICKS, WATCHDOG_TICKS) + FENCE_TICKS    *)
 (*            < TAKEOVER_HOLD                                              *)
-(*   7. Epochless Health-Failure vs Voluntary-Roll Auto-Unevict            *)
-(*      (Admin Detail 4):                                                  *)
+(*   6. Epochless Veto Kinds (HEALTH vs VOLUNTARY vs STICKY):              *)
 (*      - Wire advertises VETOED (zero epochs); local vetoKind distinguishes*)
-(*        "HEALTH" (clears ONLY when a peer reaches READY; never on        *)
-(*        OWNED_PAUSED unless UNSAFE_HEALTH_UNEVICT_ON_PAUSED = TRUE) vs   *)
-(*        "VOLUNTARY" (safely clears on any peer OWNED sub-state).         *)
+(*        "HEALTH" (runtime mask; clears ONLY when a peer reaches READY),  *)
+(*        "VOLUNTARY" (runtime mask; clears on any peer OWNED sub-state),  *)
+(*        and "STICKY" (persistent /etc mask; survives reboot and never    *)
+(*        auto-unevicts).                                                  *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -91,15 +82,13 @@ CONSTANTS
     TAKEOVER_HOLD,                   \* Ungraceful disappearance hold-down ticks (>= 0)
     HOLD_ON_PAUSED,                  \* TRUE: uniform hold even if last seen OWNED_PAUSED
     WATCHDOG_FENCE_ENABLED,          \* TRUE: systemd WatchdogSec fences hung reconciler
-    REAL_VIP_INTERLOCK,              \* TRUE: SAFI 1 REAL_VIP blocks promotion/failover
-    WAKE_VIP_BLOCKS_INTERLOCK,       \* FALSE: SAFI 1 WAKE_VIP never blocks failover
-    STALE_WAKE_VIP_FAULT,            \* TRUE: leaked/stale WAKE_VIP can linger after crash
     UNSAFE_HEALTH_UNEVICT_ON_PAUSED, \* FALSE: HEALTH veto never clears on peer OWNED_PAUSED
     CLEAN_MIDWAKE_CANCEL,            \* TRUE: mid-WAKING drain/evict cleans OWNED/WAKE_VIP/route
     ALLOW_LATERAL_SPLIT,             \* TRUE (with ~USE_CORE_RR): non-transitive lateral split
     ALLOW_RECONCILER_HANG,           \* TRUE: inject mesh-bmp reconciler hang faults
     ALLOW_BMP_CRASH,                 \* TRUE: inject mesh-bmp daemon crash faults
     ALLOW_HEALTH_FAIL,               \* TRUE: inject container health failure (mesh-stepdown@)
+    ALLOW_STICKY_VETO,               \* TRUE: inject persistent /etc mask (STICKY veto)
     POD_ALWAYS_UNHEALTHY,            \* TRUE: broken pod never reaches READY (tests no ping-pong)
     MAX_FAULTS,                      \* Fault budget (partitions, crashes, hangs, bmp, health)
     MAX_DRAINS,                      \* Voluntary drain + voluntary evict budget
@@ -120,15 +109,13 @@ ASSUME /\ Hosts # {}
        /\ TAKEOVER_HOLD \in Int /\ TAKEOVER_HOLD >= 0
        /\ HOLD_ON_PAUSED \in BOOLEAN
        /\ WATCHDOG_FENCE_ENABLED \in BOOLEAN
-       /\ REAL_VIP_INTERLOCK \in BOOLEAN
-       /\ WAKE_VIP_BLOCKS_INTERLOCK \in BOOLEAN
-       /\ STALE_WAKE_VIP_FAULT \in BOOLEAN
        /\ UNSAFE_HEALTH_UNEVICT_ON_PAUSED \in BOOLEAN
        /\ CLEAN_MIDWAKE_CANCEL \in BOOLEAN
        /\ ALLOW_LATERAL_SPLIT \in BOOLEAN
        /\ ALLOW_RECONCILER_HANG \in BOOLEAN
        /\ ALLOW_BMP_CRASH \in BOOLEAN
        /\ ALLOW_HEALTH_FAIL \in BOOLEAN
+       /\ ALLOW_STICKY_VETO \in BOOLEAN
        /\ POD_ALWAYS_UNHEALTHY \in BOOLEAN
        /\ MAX_FAULTS \in Int /\ MAX_FAULTS >= 0
        /\ MAX_DRAINS \in Int /\ MAX_DRAINS >= 0
@@ -171,7 +158,7 @@ AllPhases             == {
 OwnedPhases           == {PH_PAUSED, PH_WAKING, PH_RUNNING, PH_READY}
 ActiveContainerPhases == {PH_WAKING, PH_RUNNING, PH_READY, PH_STOPPING, PH_FENCING}
 
-VetoKinds == {"NONE", "HEALTH", "VOLUNTARY"}
+VetoKinds == {"NONE", "HEALTH", "VOLUNTARY", "STICKY"}
 
 \* Combined fencing deadlines
 LeaseDeadline    == DETECT_LAG + LEASE_TICKS
@@ -223,23 +210,20 @@ VARIABLES
     drainCount,       \* 0..MAX_DRAINS
     wakeCount,        \* 0..MAX_WAKES
 
-    \* Originated facts-only advertisements (SAFI 133 + SAFI 1 VIPs + fabric stale WAKE_VIP)
+    \* Originated facts-only advertisements (SAFI 133 + SAFI 1 WAKE_VIP)
     advHost,          \* [Hosts -> HostStates]    SAFI 133 HOST_CAPACITY
     advPod,           \* [Hosts -> PodWireStates] SAFI 133 POD_RECORD (NO W_CLAIMING!)
     advWakeVip,       \* [Hosts -> BOOLEAN]       SAFI 1 WAKE_VIP (4294967295:196:10, LP 10)
-    advRealVip,       \* [Hosts -> BOOLEAN]       SAFI 1 REAL_VIP (untagged /128, LP 100)
-    staleWakeVip,     \* [Hosts -> BOOLEAN]       leaked/stale WAKE_VIP lingering in fabric
 
-    \* Per-observer asynchronous Dual-RIB views + bounded propagation age
+    \* Per-observer asynchronous RIB views + bounded propagation age
     ribHost,          \* [Hosts -> [Hosts -> HostStates]]
     ribPod,           \* [Hosts -> [Hosts -> PodWireStates]]
     ribWakeVip,       \* [Hosts -> [Hosts -> BOOLEAN]]
-    ribRealVip,       \* [Hosts -> [Hosts -> BOOLEAN]]
     dirtyAge,         \* [Hosts -> [Hosts -> 0..PROP_DELAY]]
 
     \* Local execution, wake route (table 196), drain & epochless veto state
     drained,          \* [Hosts -> BOOLEAN]
-    vetoKind,         \* [Hosts -> VetoKinds] ("NONE" | "HEALTH" | "VOLUNTARY")
+    vetoKind,         \* [Hosts -> VetoKinds] ("NONE" | "HEALTH" | "VOLUNTARY" | "STICKY")
     failedSinceReady, \* [Hosts -> BOOLEAN] ghost tracker for HealthVetoNoPingPong
     localPhase,       \* [Hosts -> AllPhases]
     hasWakeRoute,     \* [Hosts -> BOOLEAN] kernel table 196 -> pod-wake0/NFLOG
@@ -256,8 +240,8 @@ VARIABLES
 
 physVars == <<alive, bmpAlive, reconcilerHung, reachable, isolated,
               faultCount, drainCount, wakeCount>>
-advVars  == <<advHost, advPod, advWakeVip, advRealVip, staleWakeVip>>
-ribVars  == <<ribHost, ribPod, ribWakeVip, ribRealVip, dirtyAge>>
+advVars  == <<advHost, advPod, advWakeVip>>
+ribVars  == <<ribHost, ribPod, ribWakeVip, dirtyAge>>
 locVars  == <<drained, vetoKind, failedSinceReady, localPhase, hasWakeRoute, idleExiting>>
 tmrVars  == <<quorumActive, settleTimer, leaseTimer, watchdogTimer,
               fenceTimer, inHold, holdTimer>>
@@ -266,26 +250,22 @@ vars     == <<physVars, advVars, ribVars, locVars, tmrVars>>
 \* -------------------------------------------------------------------------
 \* View, quorum, interlock, deterministic place() & propagation helpers
 \* -------------------------------------------------------------------------
-EffectiveAdvWakeVip(s) == advWakeVip[s] \/ staleWakeVip[s]
-
 PeerDirty(o, s) ==
     \/ ribHost[o][s]    # advHost[s]
     \/ ribPod[o][s]     # advPod[s]
-    \/ ribWakeVip[o][s] # EffectiveAdvWakeVip(s)
-    \/ ribRealVip[o][s] # advRealVip[s]
+    \/ ribWakeVip[o][s] # advWakeVip[s]
 
-DirtyAfter(o, s, rH, rP, rW, rR, aH, aP, aW, aR, stW, reach) ==
+DirtyAfter(o, s, rH, rP, rW, aH, aP, aW, reach) ==
     /\ o # s
     /\ s \in reach[o]
     /\ ( \/ rH[o][s] # aH[s]
          \/ rP[o][s] # aP[s]
-         \/ rW[o][s] # (aW[s] \/ stW[s])
-         \/ rR[o][s] # aR[s] )
+         \/ rW[o][s] # aW[s] )
 
-CleanDirtyAge(rH, rP, rW, rR, aH, aP, aW, aR, stW, reach) ==
+CleanDirtyAge(rH, rP, rW, aH, aP, aW, reach) ==
     IF PROP_DELAY = 0 THEN dirtyAge
     ELSE [o \in Hosts |-> [s \in Hosts |->
-        IF DirtyAfter(o, s, rH, rP, rW, rR, aH, aP, aW, aR, stW, reach)
+        IF DirtyAfter(o, s, rH, rP, rW, aH, aP, aW, reach)
         THEN dirtyAge[o][s]
         ELSE 0]]
 
@@ -308,18 +288,8 @@ ObservedOwners(h) ==
 
 HasObservedOwner(h) == ObservedOwners(h) # {}
 
-RealVipObserved(h) ==
-    \E s \in Hosts : ribRealVip[h][s]
-
-WakeVipObserved(h) ==
-    \E s \in Hosts : ribWakeVip[h][s]
-
-VipInterlockBlocked(h) ==
-    \/ (REAL_VIP_INTERLOCK /\ RealVipObserved(h))
-    \/ (WAKE_VIP_BLOCKS_INTERLOCK /\ WakeVipObserved(h))
-
 \* Pure local deterministic placement function evaluated on observed facts ONLY
-PlaceSelectsSelfWith(o, al, ba, rh, rH, rP, rW, rR, dr, vk, lp, ih) ==
+PlaceSelectsSelfWith(o, al, ba, rh, rH, rP, dr, vk, lp, ih) ==
     /\ al[o] /\ ba[o] /\ ~rh[o]
     /\ rH[o][o] \in {HOST_READY, HOST_STOPPED}
     /\ 2 * Cardinality({ s \in Hosts : rH[o][s] \in {HOST_READY, HOST_STOPPED} }) > Cardinality(Hosts)
@@ -327,23 +297,21 @@ PlaceSelectsSelfWith(o, al, ba, rh, rH, rP, rW, rR, dr, vk, lp, ih) ==
     /\ vk[o] = "NONE"
     /\ lp[o] = PH_STOPPED
     /\ ~\E s \in Hosts : rH[o][s] \in {HOST_READY, HOST_STOPPED} /\ rP[o][s] \in OwnedWireStates
-    /\ ~(REAL_VIP_INTERLOCK /\ \E s \in Hosts : rR[o][s])
-    /\ ~(WAKE_VIP_BLOCKS_INTERLOCK /\ \E s \in Hosts : rW[o][s])
     /\ ~ih[o]
     /\ LET elig == { s \in Hosts : rH[o][s] = HOST_READY /\ rP[o][s] # W_VETOED }
        IN o \in elig /\ BestEligibleHost(elig) = o
 
 PlaceSelectsSelf(h) ==
     PlaceSelectsSelfWith(h, alive, bmpAlive, reconcilerHung,
-                         ribHost, ribPod, ribWakeVip, ribRealVip,
+                         ribHost, ribPod,
                          drained, vetoKind, localPhase, inHold)
 
 \* Synchronous silent settleTimer reset whenever observed facts change so
 \* place() no longer selects self (zero wire traffic; guarantees continuous settle!)
-SyncSettleTimers(al, ba, rh, rH, rP, rW, rR, dr, vk, lp, ih) ==
+SyncSettleTimers(al, ba, rh, rH, rP, dr, vk, lp, ih) ==
     [o \in Hosts |->
         IF settleTimer[o] = 0 THEN 0
-        ELSE IF PlaceSelectsSelfWith(o, al, ba, rh, rH, rP, rW, rR, dr, vk, lp, ih)
+        ELSE IF PlaceSelectsSelfWith(o, al, ba, rh, rH, rP, dr, vk, lp, ih)
              THEN settleTimer[o]
              ELSE 0]
 
@@ -364,7 +332,8 @@ NeedsHoldOnLoss(o, lostSet) ==
 \* WatchdogSec armed whenever reconciler is hung, quorum is lost while owning
 \* (runs in parallel with leaseTimer so partition-then-hang stays within
 \* DETECT_LAG + Max(LEASE_TICKS, WATCHDOG_TICKS) + FENCE_TICKS), or mesh-bmp
-\* crashed without a core-connected REAL_VIP container protecting it.
+\* exited/crashed (~bmpAlive, e.g. exit-code) while owning any sub-state
+\* including PH_READY.
 WatchdogArmed(h) ==
     /\ alive[h]
     /\ WATCHDOG_FENCE_ENABLED
@@ -373,8 +342,7 @@ WatchdogArmed(h) ==
          \/ (bmpAlive[h] /\ quorumActive[h] /\ ~HasQuorum(h)
              /\ localPhase[h] \in (OwnedPhases \cup {PH_STOPPING}))
          \/ (~bmpAlive[h]
-             /\ (localPhase[h] \in {PH_PAUSED, PH_WAKING, PH_RUNNING, PH_STOPPING}
-                 \/ (localPhase[h] = PH_READY /\ ~ConnectedToCore(h)))) )
+             /\ localPhase[h] \in (OwnedPhases \cup {PH_STOPPING})) )
 
 CanTickSettle(h) ==
     /\ PlaceSelectsSelf(h)
@@ -426,14 +394,11 @@ Init ==
     /\ advHost          = [h \in Hosts |-> HOST_READY]
     /\ advPod           = [h \in Hosts |-> W_NONE]
     /\ advWakeVip       = [h \in Hosts |-> FALSE]
-    /\ advRealVip       = [h \in Hosts |-> FALSE]
-    /\ staleWakeVip     = [h \in Hosts |-> FALSE]
 
     /\ ribHost          = [o \in Hosts |-> [s \in Hosts |->
                              IF ~ASYNC_BOOT \/ o = s THEN HOST_READY ELSE HOST_NONE]]
     /\ ribPod           = [o \in Hosts |-> [s \in Hosts |-> W_NONE]]
     /\ ribWakeVip       = [o \in Hosts |-> [s \in Hosts |-> FALSE]]
-    /\ ribRealVip       = [o \in Hosts |-> [s \in Hosts |-> FALSE]]
     /\ dirtyAge         = [o \in Hosts |-> [s \in Hosts |-> 0]]
 
     /\ drained          = [h \in Hosts |-> FALSE]
@@ -477,21 +442,20 @@ PromotePod(h) ==
            newAdvP  == [advPod     EXCEPT ![h] = newWire]
            newRibP  == [ribPod     EXCEPT ![h][h] = newWire]
            newAdvW  == [advWakeVip EXCEPT ![h] = newWake]
-           newRibW  == [ribWakeVip EXCEPT ![h][h] = (newWake \/ staleWakeVip[h])]
+           newRibW  == [ribWakeVip EXCEPT ![h][h] = newWake]
        IN /\ localPhase'   = [localPhase   EXCEPT ![h] = newPhase]
           /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = newWake]
           /\ advPod'       = newAdvP
           /\ ribPod'       = newRibP
           /\ advWakeVip'   = newAdvW
           /\ ribWakeVip'   = newRibW
-          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW, ribRealVip,
-                                           advHost, newAdvP, newAdvW, advRealVip,
-                                           staleWakeVip, reachable)
+          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW,
+                                           advHost, newAdvP, newAdvW, reachable)
           /\ settleTimer'  = [settleTimer  EXCEPT ![h] = 0]
           /\ quorumActive' = [quorumActive EXCEPT ![h] = TRUE]
           /\ leaseTimer'   = [leaseTimer   EXCEPT ![h] = 0]
           /\ watchdogTimer'= [watchdogTimer EXCEPT ![h] = 0]
-    /\ UNCHANGED <<physVars, advHost, advRealVip, staleWakeVip, ribHost, ribRealVip,
+    /\ UNCHANGED <<physVars, advHost, ribHost,
                    drained, vetoKind, failedSinceReady, idleExiting, fenceTimer, inHold, holdTimer>>
 
 DualOwnedTieBreakYield(h) ==
@@ -501,15 +465,12 @@ DualOwnedTieBreakYield(h) ==
          /\ ribPod[h][p] \in OwnedWireStates
          /\ HostBetterId(p, h)
     /\ LET isPaused == localPhase[h] = PH_PAUSED
-           newPhase == IF isPaused THEN PH_STOPPED ELSE PH_STOPPING
-           newW     == IF isPaused THEN (IF vetoKind[h] # "NONE" THEN W_VETOED ELSE W_NONE)
-                       ELSE W_OWNED_RUNNING
+           newPhase == IF isPaused THEN PH_STOPPED ELSE PH_FENCING
+           newW     == IF vetoKind[h] # "NONE" THEN W_VETOED ELSE W_NONE
            newAdvP  == [advPod     EXCEPT ![h] = newW]
            newRibP  == [ribPod     EXCEPT ![h][h] = newW]
            newAdvW  == [advWakeVip EXCEPT ![h] = FALSE]
-           newRibW  == [ribWakeVip EXCEPT ![h][h] = staleWakeVip[h]]
-           newAdvR  == [advRealVip EXCEPT ![h] = FALSE]
-           newRibR  == [ribRealVip EXCEPT ![h][h] = FALSE]
+           newRibW  == [ribWakeVip EXCEPT ![h][h] = FALSE]
        IN /\ localPhase'   = [localPhase   EXCEPT ![h] = newPhase]
           /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = FALSE]
           /\ idleExiting'  = [idleExiting  EXCEPT ![h] = FALSE]
@@ -517,13 +478,12 @@ DualOwnedTieBreakYield(h) ==
           /\ ribPod'       = newRibP
           /\ advWakeVip'   = newAdvW
           /\ ribWakeVip'   = newRibW
-          /\ advRealVip'   = newAdvR
-          /\ ribRealVip'   = newRibR
-          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW, newRibR,
-                                           advHost, newAdvP, newAdvW, newAdvR,
-                                           staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, staleWakeVip, ribHost,
-                   drained, vetoKind, failedSinceReady, tmrVars>>
+          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW,
+                                           advHost, newAdvP, newAdvW, reachable)
+          /\ fenceTimer'   = [fenceTimer   EXCEPT ![h] = IF isPaused THEN fenceTimer[h] ELSE FENCE_TICKS]
+    /\ UNCHANGED <<physVars, advHost, ribHost,
+                   drained, vetoKind, failedSinceReady,
+                   quorumActive, settleTimer, leaseTimer, watchdogTimer, inHold, holdTimer>>
 
 ReconcileOwnership(h) ==
     /\ alive[h] /\ bmpAlive[h] /\ ~reconcilerHung[h]
@@ -545,12 +505,11 @@ NflogWake(h) ==
        IN /\ localPhase' = [localPhase EXCEPT ![h] = PH_WAKING]
           /\ advPod'     = newAdvP
           /\ ribPod'     = newRibP
-          /\ dirtyAge'   = CleanDirtyAge(ribHost, newRibP, ribWakeVip, ribRealVip,
-                                         advHost, newAdvP, advWakeVip, advRealVip,
-                                         staleWakeVip, reachable)
+          /\ dirtyAge'   = CleanDirtyAge(ribHost, newRibP, ribWakeVip,
+                                         advHost, newAdvP, advWakeVip, reachable)
           /\ wakeCount'  = wakeCount + 1
     /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, reachable, isolated, faultCount, drainCount,
-                   advHost, advWakeVip, advRealVip, staleWakeVip, ribHost, ribWakeVip, ribRealVip,
+                   advHost, advWakeVip, ribHost, ribWakeVip,
                    drained, vetoKind, failedSinceReady, hasWakeRoute, idleExiting, tmrVars>>
 
 ContainerStarted(h) ==
@@ -562,66 +521,57 @@ ContainerStarted(h) ==
        IN /\ localPhase' = [localPhase EXCEPT ![h] = PH_RUNNING]
           /\ advPod'     = newAdvP
           /\ ribPod'     = newRibP
-          /\ dirtyAge'   = CleanDirtyAge(ribHost, newRibP, ribWakeVip, ribRealVip,
-                                         advHost, newAdvP, advWakeVip, advRealVip,
-                                         staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, advWakeVip, advRealVip, staleWakeVip,
-                   ribHost, ribWakeVip, ribRealVip,
+          /\ dirtyAge'   = CleanDirtyAge(ribHost, newRibP, ribWakeVip,
+                                         advHost, newAdvP, advWakeVip, reachable)
+    /\ UNCHANGED <<physVars, advHost, advWakeVip,
+                   ribHost, ribWakeVip,
                    drained, vetoKind, failedSinceReady, hasWakeRoute, idleExiting, tmrVars>>
 
-\* Make-before-break Step 1 (WAKING/RUNNING -> READY):
-\* Advertise REAL_VIP (LP 100) FIRST while WAKE_VIP & table-196 remain active.
+\* Make-before-break Step 1 (RUNNING -> READY):
+\* Enter PH_READY / W_READY FIRST while WAKE_VIP & table-196 remain active.
 ContainerBecomeReady(h) ==
     /\ ~POD_ALWAYS_UNHEALTHY
     /\ alive[h] /\ bmpAlive[h] /\ ~reconcilerHung[h]
     /\ localPhase[h] = PH_RUNNING
     /\ ~drained[h] /\ vetoKind[h] = "NONE"
-    /\ LET newAdvP == [advPod     EXCEPT ![h] = W_READY]
-           newRibP == [ribPod     EXCEPT ![h][h] = W_READY]
-           newAdvR == [advRealVip EXCEPT ![h] = TRUE]
-           newRibR == [ribRealVip EXCEPT ![h][h] = TRUE]
+    /\ LET newAdvP == [advPod EXCEPT ![h] = W_READY]
+           newRibP == [ribPod EXCEPT ![h][h] = W_READY]
        IN /\ localPhase'       = [localPhase EXCEPT ![h] = PH_READY]
           /\ advPod'           = newAdvP
           /\ ribPod'           = newRibP
-          /\ advRealVip'       = newAdvR
-          /\ ribRealVip'       = newRibR
-          /\ dirtyAge'         = CleanDirtyAge(ribHost, newRibP, ribWakeVip, newRibR,
-                                               advHost, newAdvP, advWakeVip, newAdvR,
-                                               staleWakeVip, reachable)
+          /\ dirtyAge'         = CleanDirtyAge(ribHost, newRibP, ribWakeVip,
+                                               advHost, newAdvP, advWakeVip, reachable)
           /\ failedSinceReady' = [x \in Hosts |-> IF x = h THEN failedSinceReady[x] ELSE FALSE]
-    /\ UNCHANGED <<physVars, advHost, advWakeVip, staleWakeVip, ribHost, ribWakeVip,
+    /\ UNCHANGED <<physVars, advHost, advWakeVip, ribHost, ribWakeVip,
                    drained, vetoKind, hasWakeRoute, idleExiting, tmrVars>>
 
 \* Make-before-break Step 2 (READY):
-\* ONLY AFTER REAL_VIP is active, withdraw WAKE_VIP and flush table-196 route.
+\* ONLY AFTER container is PH_READY, withdraw WAKE_VIP and flush table-196 route.
 DropWakeAfterReady(h) ==
     /\ IS_LAZY
     /\ alive[h] /\ bmpAlive[h] /\ ~reconcilerHung[h]
     /\ localPhase[h] = PH_READY
     /\ ~idleExiting[h]
-    /\ advRealVip[h]
     /\ (advWakeVip[h] \/ hasWakeRoute[h])
     /\ LET newAdvW == [advWakeVip EXCEPT ![h] = FALSE]
-           newRibW == [ribWakeVip EXCEPT ![h][h] = staleWakeVip[h]]
+           newRibW == [ribWakeVip EXCEPT ![h][h] = FALSE]
        IN /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = FALSE]
           /\ advWakeVip'   = newAdvW
           /\ ribWakeVip'   = newRibW
-          /\ dirtyAge'     = CleanDirtyAge(ribHost, ribPod, newRibW, ribRealVip,
-                                           advHost, advPod, newAdvW, advRealVip,
-                                           staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, advPod, advRealVip, staleWakeVip,
-                   ribHost, ribPod, ribRealVip,
+          /\ dirtyAge'     = CleanDirtyAge(ribHost, ribPod, newRibW,
+                                           advHost, advPod, newAdvW, reachable)
+    /\ UNCHANGED <<physVars, advHost, advPod, ribHost, ribPod,
                    drained, vetoKind, failedSinceReady, localPhase, idleExiting, tmrVars>>
 
 \* Make-before-break Clean Idle Exit Step 1 (READY -> preparing PAUSED):
-\* Install table-196 wake route + advertise WAKE_VIP FIRST while REAL_VIP stays up.
+\* Install table-196 wake route + advertise WAKE_VIP FIRST while container stays READY.
 BeginIdleExit(h) ==
     /\ IS_LAZY
     /\ alive[h] /\ bmpAlive[h] /\ ~reconcilerHung[h]
     /\ quorumActive[h] /\ ~drained[h] /\ vetoKind[h] = "NONE"
     /\ localPhase[h] = PH_READY
     /\ ~idleExiting[h]
-    /\ advRealVip[h] /\ ~advWakeVip[h] /\ ~hasWakeRoute[h]
+    /\ ~advWakeVip[h] /\ ~hasWakeRoute[h]
     /\ \A o \in reachable[h] \ {h} :
          (alive[o] /\ bmpAlive[o] /\ ~reconcilerHung[o]) => ~PeerDirty(o, h)
     /\ LET newAdvW == [advWakeVip EXCEPT ![h] = TRUE]
@@ -630,35 +580,28 @@ BeginIdleExit(h) ==
           /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = TRUE]
           /\ advWakeVip'   = newAdvW
           /\ ribWakeVip'   = newRibW
-          /\ dirtyAge'     = CleanDirtyAge(ribHost, ribPod, newRibW, ribRealVip,
-                                           advHost, advPod, newAdvW, advRealVip,
-                                           staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, advPod, advRealVip, staleWakeVip,
-                   ribHost, ribPod, ribRealVip,
+          /\ dirtyAge'     = CleanDirtyAge(ribHost, ribPod, newRibW,
+                                           advHost, advPod, newAdvW, reachable)
+    /\ UNCHANGED <<physVars, advHost, advPod, ribHost, ribPod,
                    drained, vetoKind, failedSinceReady, localPhase, tmrVars>>
 
 \* Make-before-break Clean Idle Exit Step 2 (READY -> OWNED_PAUSED):
-\* Withdraw REAL_VIP and stop container; stays OWNED_PAUSED with zero election!
+\* Stop container while keeping WAKE_VIP + table 196; stays OWNED_PAUSED with zero election.
 FinishIdleExit(h) ==
     /\ IS_LAZY
     /\ alive[h] /\ bmpAlive[h] /\ ~reconcilerHung[h]
     /\ localPhase[h] = PH_READY
     /\ idleExiting[h]
     /\ hasWakeRoute[h] /\ advWakeVip[h]
-    /\ LET newAdvP == [advPod     EXCEPT ![h] = W_OWNED_PAUSED]
-           newRibP == [ribPod     EXCEPT ![h][h] = W_OWNED_PAUSED]
-           newAdvR == [advRealVip EXCEPT ![h] = FALSE]
-           newRibR == [ribRealVip EXCEPT ![h][h] = FALSE]
+    /\ LET newAdvP == [advPod EXCEPT ![h] = W_OWNED_PAUSED]
+           newRibP == [ribPod EXCEPT ![h][h] = W_OWNED_PAUSED]
        IN /\ localPhase'  = [localPhase  EXCEPT ![h] = PH_PAUSED]
           /\ idleExiting' = [idleExiting EXCEPT ![h] = FALSE]
           /\ advPod'      = newAdvP
           /\ ribPod'      = newRibP
-          /\ advRealVip'  = newAdvR
-          /\ ribRealVip'  = newRibR
-          /\ dirtyAge'    = CleanDirtyAge(ribHost, newRibP, ribWakeVip, newRibR,
-                                          advHost, newAdvP, advWakeVip, newAdvR,
-                                          staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, advWakeVip, staleWakeVip, ribHost, ribWakeVip,
+          /\ dirtyAge'    = CleanDirtyAge(ribHost, newRibP, ribWakeVip,
+                                          advHost, newAdvP, advWakeVip, reachable)
+    /\ UNCHANGED <<physVars, advHost, advWakeVip, ribHost, ribWakeVip,
                    drained, vetoKind, failedSinceReady, hasWakeRoute, tmrVars>>
 
 PodStopComplete(h) ==
@@ -668,9 +611,7 @@ PodStopComplete(h) ==
            newAdvP == [advPod     EXCEPT ![h] = newW]
            newRibP == [ribPod     EXCEPT ![h][h] = newW]
            newAdvW == [advWakeVip EXCEPT ![h] = FALSE]
-           newRibW == [ribWakeVip EXCEPT ![h][h] = staleWakeVip[h]]
-           newAdvR == [advRealVip EXCEPT ![h] = FALSE]
-           newRibR == [ribRealVip EXCEPT ![h][h] = FALSE]
+           newRibW == [ribWakeVip EXCEPT ![h][h] = FALSE]
        IN /\ localPhase'   = [localPhase   EXCEPT ![h] = PH_STOPPED]
           /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = FALSE]
           /\ idleExiting'  = [idleExiting  EXCEPT ![h] = FALSE]
@@ -678,12 +619,9 @@ PodStopComplete(h) ==
           /\ ribPod'       = newRibP
           /\ advWakeVip'   = newAdvW
           /\ ribWakeVip'   = newRibW
-          /\ advRealVip'   = newAdvR
-          /\ ribRealVip'   = newRibR
-          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW, newRibR,
-                                           advHost, newAdvP, newAdvW, newAdvR,
-                                           staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, staleWakeVip, ribHost,
+          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW,
+                                           advHost, newAdvP, newAdvW, reachable)
+    /\ UNCHANGED <<physVars, advHost, ribHost,
                    drained, vetoKind, failedSinceReady, tmrVars>>
 
 \* -------------------------------------------------------------------------
@@ -702,9 +640,7 @@ StartSelfFence(h) ==
            newAdvP   == [advPod     EXCEPT ![h] = newW]
            newRibP   == [ribPod     EXCEPT ![h][h] = newW]
            newAdvW   == [advWakeVip EXCEPT ![h] = FALSE]
-           newRibW   == [ribWakeVip EXCEPT ![h][h] = staleWakeVip[h]]
-           newAdvR   == IF needsKill THEN advRealVip ELSE [advRealVip EXCEPT ![h] = FALSE]
-           newRibR   == IF needsKill THEN ribRealVip ELSE [ribRealVip EXCEPT ![h][h] = FALSE]
+           newRibW   == [ribWakeVip EXCEPT ![h][h] = FALSE]
        IN /\ quorumActive'  = [quorumActive  EXCEPT ![h] = FALSE]
           /\ leaseTimer'    = [leaseTimer    EXCEPT ![h] = 0]
           /\ watchdogTimer' = [watchdogTimer EXCEPT ![h] = 0]
@@ -719,12 +655,9 @@ StartSelfFence(h) ==
           /\ ribPod'        = newRibP
           /\ advWakeVip'    = newAdvW
           /\ ribWakeVip'    = newRibW
-          /\ advRealVip'    = newAdvR
-          /\ ribRealVip'    = newRibR
-          /\ dirtyAge'      = CleanDirtyAge(ribHost, newRibP, newRibW, newRibR,
-                                            advHost, newAdvP, newAdvW, newAdvR,
-                                            staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, staleWakeVip, ribHost,
+          /\ dirtyAge'      = CleanDirtyAge(ribHost, newRibP, newRibW,
+                                            advHost, newAdvP, newAdvW, reachable)
+    /\ UNCHANGED <<physVars, advHost, ribHost,
                    drained, vetoKind, failedSinceReady>>
 
 WatchdogFence(h) ==
@@ -738,18 +671,12 @@ WatchdogFence(h) ==
            newAdvH   == [advHost        EXCEPT ![h] = HOST_NONE]
            newAdvP   == [advPod         EXCEPT ![h] = W_NONE]
            newAdvW   == [advWakeVip     EXCEPT ![h] = FALSE]
-           newAdvR   == IF needsKill THEN advRealVip ELSE [advRealVip EXCEPT ![h] = FALSE]
-           newStW    == [staleWakeVip   EXCEPT ![h] = staleWakeVip[h]
-                                                      \/ (STALE_WAKE_VIP_FAULT /\ advWakeVip[h])]
            newRibH   == [o \in Hosts |-> [s \in Hosts |->
                            IF s = h THEN HOST_NONE ELSE ribHost[o][s]]]
            newRibP   == [o \in Hosts |-> [s \in Hosts |->
                            IF s = h THEN W_NONE ELSE ribPod[o][s]]]
            newRibW   == [o \in Hosts |-> [s \in Hosts |->
-                           IF s = h THEN newStW[h] ELSE ribWakeVip[o][s]]]
-           newRibR   == IF needsKill THEN ribRealVip
-                        ELSE [o \in Hosts |-> [s \in Hosts |->
-                                IF s = h THEN FALSE ELSE ribRealVip[o][s]]]
+                           IF s = h THEN FALSE ELSE ribWakeVip[o][s]]]
            newInHold == [o \in Hosts |->
                            IF o = h THEN FALSE
                            ELSE IF alive[o] /\ bmpAlive[o] /\ ~reconcilerHung[o]
@@ -768,18 +695,14 @@ WatchdogFence(h) ==
           /\ advHost'        = newAdvH
           /\ advPod'         = newAdvP
           /\ advWakeVip'     = newAdvW
-          /\ advRealVip'     = newAdvR
-          /\ staleWakeVip'   = newStW
           /\ ribHost'        = newRibH
           /\ ribPod'         = newRibP
           /\ ribWakeVip'     = newRibW
-          /\ ribRealVip'     = newRibR
-          /\ dirtyAge'       = CleanDirtyAge(newRibH, newRibP, newRibW, newRibR,
-                                             newAdvH, newAdvP, newAdvW, newAdvR,
-                                             newStW, reachable)
+          /\ dirtyAge'       = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                             newAdvH, newAdvP, newAdvW, reachable)
           /\ quorumActive'   = [quorumActive   EXCEPT ![h] = FALSE]
           /\ settleTimer'    = SyncSettleTimers(alive, newBA, newRH, newRibH, newRibP,
-                                                newRibW, newRibR, drained, vetoKind,
+                                                drained, vetoKind,
                                                 newLP, newInHold)
           /\ leaseTimer'     = [leaseTimer     EXCEPT ![h] = 0]
           /\ watchdogTimer'  = [watchdogTimer  EXCEPT ![h] = 0]
@@ -798,9 +721,7 @@ FinishFence(h) ==
            newAdvP == [advPod     EXCEPT ![h] = newW]
            newRibP == [ribPod     EXCEPT ![h][h] = newW]
            newAdvW == [advWakeVip EXCEPT ![h] = FALSE]
-           newRibW == [ribWakeVip EXCEPT ![h][h] = staleWakeVip[h]]
-           newAdvR == [advRealVip EXCEPT ![h] = FALSE]
-           newRibR == [ribRealVip EXCEPT ![h][h] = FALSE]
+           newRibW == [ribWakeVip EXCEPT ![h][h] = FALSE]
        IN /\ localPhase'   = [localPhase   EXCEPT ![h] = PH_STOPPED]
           /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = FALSE]
           /\ idleExiting'  = [idleExiting  EXCEPT ![h] = FALSE]
@@ -808,12 +729,9 @@ FinishFence(h) ==
           /\ ribPod'       = newRibP
           /\ advWakeVip'   = newAdvW
           /\ ribWakeVip'   = newRibW
-          /\ advRealVip'   = newAdvR
-          /\ ribRealVip'   = newRibR
-          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW, newRibR,
-                                           advHost, newAdvP, newAdvW, newAdvR,
-                                           staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, staleWakeVip, ribHost,
+          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW,
+                                           advHost, newAdvP, newAdvW, reachable)
+    /\ UNCHANGED <<physVars, advHost, ribHost,
                    drained, vetoKind, failedSinceReady, tmrVars>>
 
 \* -------------------------------------------------------------------------
@@ -844,9 +762,7 @@ DrainHost(h) ==
            newAdvP     == [advPod     EXCEPT ![h] = newW]
            newRibP     == [ribPod     EXCEPT ![h][h] = newW]
            newAdvW     == [advWakeVip EXCEPT ![h] = newWakeV]
-           newRibW     == [ribWakeVip EXCEPT ![h][h] = (newWakeV \/ staleWakeVip[h])]
-           newAdvR     == [advRealVip EXCEPT ![h] = FALSE]
-           newRibR     == [ribRealVip EXCEPT ![h][h] = FALSE]
+           newRibW     == [ribWakeVip EXCEPT ![h][h] = newWakeV]
        IN /\ drained'      = [drained      EXCEPT ![h] = TRUE]
           /\ localPhase'   = [localPhase   EXCEPT ![h] = newPhase]
           /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = newWakeR]
@@ -857,15 +773,12 @@ DrainHost(h) ==
           /\ ribPod'       = newRibP
           /\ advWakeVip'   = newAdvW
           /\ ribWakeVip'   = newRibW
-          /\ advRealVip'   = newAdvR
-          /\ ribRealVip'   = newRibR
-          /\ dirtyAge'     = CleanDirtyAge(newRibH, newRibP, newRibW, newRibR,
-                                           newAdvH, newAdvP, newAdvW, newAdvR,
-                                           staleWakeVip, reachable)
+          /\ dirtyAge'     = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                           newAdvH, newAdvP, newAdvW, reachable)
           /\ settleTimer'  = [settleTimer  EXCEPT ![h] = 0]
           /\ drainCount'   = drainCount + 1
     /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, reachable, isolated, faultCount, wakeCount,
-                   staleWakeVip, vetoKind, failedSinceReady,
+                   vetoKind, failedSinceReady,
                    quorumActive, leaseTimer, watchdogTimer, fenceTimer, inHold, holdTimer>>
 
 UndrainHost(h) ==
@@ -877,11 +790,10 @@ UndrainHost(h) ==
        IN /\ drained'  = [drained  EXCEPT ![h] = FALSE]
           /\ advHost'  = newAdvH
           /\ ribHost'  = newRibH
-          /\ dirtyAge' = CleanDirtyAge(newRibH, ribPod, ribWakeVip, ribRealVip,
-                                       newAdvH, advPod, advWakeVip, advRealVip,
-                                       staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advPod, advWakeVip, advRealVip, staleWakeVip,
-                   ribPod, ribWakeVip, ribRealVip,
+          /\ dirtyAge' = CleanDirtyAge(newRibH, ribPod, ribWakeVip,
+                                       newAdvH, advPod, advWakeVip, reachable)
+    /\ UNCHANGED <<physVars, advPod, advWakeVip,
+                   ribPod, ribWakeVip,
                    vetoKind, failedSinceReady, localPhase, hasWakeRoute, idleExiting, tmrVars>>
 
 VoluntaryEvict(h) ==
@@ -906,9 +818,7 @@ VoluntaryEvict(h) ==
            newAdvP     == [advPod     EXCEPT ![h] = newW]
            newRibP     == [ribPod     EXCEPT ![h][h] = newW]
            newAdvW     == [advWakeVip EXCEPT ![h] = newWakeV]
-           newRibW     == [ribWakeVip EXCEPT ![h][h] = (newWakeV \/ staleWakeVip[h])]
-           newAdvR     == [advRealVip EXCEPT ![h] = FALSE]
-           newRibR     == [ribRealVip EXCEPT ![h][h] = FALSE]
+           newRibW     == [ribWakeVip EXCEPT ![h][h] = newWakeV]
        IN /\ vetoKind'     = [vetoKind     EXCEPT ![h] = "VOLUNTARY"]
           /\ localPhase'   = [localPhase   EXCEPT ![h] = newPhase]
           /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = newWakeR]
@@ -917,15 +827,54 @@ VoluntaryEvict(h) ==
           /\ ribPod'       = newRibP
           /\ advWakeVip'   = newAdvW
           /\ ribWakeVip'   = newRibW
-          /\ advRealVip'   = newAdvR
-          /\ ribRealVip'   = newRibR
-          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW, newRibR,
-                                           advHost, newAdvP, newAdvW, newAdvR,
-                                           staleWakeVip, reachable)
+          /\ dirtyAge'     = CleanDirtyAge(ribHost, newRibP, newRibW,
+                                           advHost, newAdvP, newAdvW, reachable)
           /\ settleTimer'  = [settleTimer  EXCEPT ![h] = 0]
           /\ drainCount'   = drainCount + 1
     /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, reachable, isolated, faultCount, wakeCount,
-                   advHost, staleWakeVip, ribHost, drained, failedSinceReady,
+                   advHost, ribHost, drained, failedSinceReady,
+                   quorumActive, leaseTimer, watchdogTimer, fenceTimer, inHold, holdTimer>>
+
+\* Persistent /etc mask (STICKY): survives HostCrash/HostRecover and never auto-unevicts.
+StickyEvict(h) ==
+    /\ ALLOW_STICKY_VETO
+    /\ drainCount < MAX_DRAINS
+    /\ alive[h] /\ bmpAlive[h] /\ ~reconcilerHung[h]
+    /\ ~drained[h]
+    /\ vetoKind[h] # "STICKY"
+    /\ localPhase[h] \in {PH_STOPPED, PH_PAUSED, PH_WAKING, PH_RUNNING, PH_READY}
+    /\ LET isPaused    == localPhase[h] = PH_PAUSED
+           isWaking    == localPhase[h] = PH_WAKING
+           skipMidWake == isWaking /\ ~CLEAN_MIDWAKE_CANCEL
+           isStoppable == (isWaking /\ CLEAN_MIDWAKE_CANCEL)
+                          \/ localPhase[h] \in {PH_RUNNING, PH_READY}
+           newPhase    == IF isPaused THEN PH_STOPPED
+                          ELSE IF isStoppable THEN PH_STOPPING
+                          ELSE localPhase[h]
+           newW        == IF skipMidWake THEN advPod[h]
+                          ELSE IF isStoppable THEN W_OWNED_RUNNING
+                          ELSE W_VETOED
+           newWakeV    == IF skipMidWake THEN advWakeVip[h] ELSE FALSE
+           newWakeR    == IF skipMidWake THEN hasWakeRoute[h] ELSE FALSE
+           newAdvP     == [advPod     EXCEPT ![h] = newW]
+           newRibP     == [ribPod     EXCEPT ![h][h] = newW]
+           newAdvW     == [advWakeVip EXCEPT ![h] = newWakeV]
+           newRibW     == [ribWakeVip EXCEPT ![h][h] = newWakeV]
+       IN /\ vetoKind'         = [vetoKind         EXCEPT ![h] = "STICKY"]
+          /\ failedSinceReady' = [failedSinceReady EXCEPT ![h] = FALSE]
+          /\ localPhase'       = [localPhase       EXCEPT ![h] = newPhase]
+          /\ hasWakeRoute'     = [hasWakeRoute     EXCEPT ![h] = newWakeR]
+          /\ idleExiting'      = [idleExiting      EXCEPT ![h] = FALSE]
+          /\ advPod'           = newAdvP
+          /\ ribPod'           = newRibP
+          /\ advWakeVip'       = newAdvW
+          /\ ribWakeVip'       = newRibW
+          /\ dirtyAge'         = CleanDirtyAge(ribHost, newRibP, newRibW,
+                                               advHost, newAdvP, newAdvW, reachable)
+          /\ settleTimer'      = [settleTimer      EXCEPT ![h] = 0]
+          /\ drainCount'       = drainCount + 1
+    /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, reachable, isolated, faultCount, wakeCount,
+                   advHost, ribHost, drained,
                    quorumActive, leaseTimer, watchdogTimer, fenceTimer, inHold, holdTimer>>
 
 \* Health failure (mesh-stepdown@) on WAKING / RUNNING / READY -> HEALTH veto
@@ -939,9 +888,7 @@ PodHealthFail(h) ==
     /\ LET newAdvP == [advPod     EXCEPT ![h] = W_OWNED_RUNNING]
            newRibP == [ribPod     EXCEPT ![h][h] = W_OWNED_RUNNING]
            newAdvW == [advWakeVip EXCEPT ![h] = FALSE]
-           newRibW == [ribWakeVip EXCEPT ![h][h] = staleWakeVip[h]]
-           newAdvR == [advRealVip EXCEPT ![h] = FALSE]
-           newRibR == [ribRealVip EXCEPT ![h][h] = FALSE]
+           newRibW == [ribWakeVip EXCEPT ![h][h] = FALSE]
        IN /\ vetoKind'         = [vetoKind         EXCEPT ![h] = "HEALTH"]
           /\ failedSinceReady' = [failedSinceReady EXCEPT ![h] = TRUE]
           /\ localPhase'       = [localPhase       EXCEPT ![h] = PH_STOPPING]
@@ -951,15 +898,12 @@ PodHealthFail(h) ==
           /\ ribPod'           = newRibP
           /\ advWakeVip'       = newAdvW
           /\ ribWakeVip'       = newRibW
-          /\ advRealVip'       = newAdvR
-          /\ ribRealVip'       = newRibR
-          /\ dirtyAge'         = CleanDirtyAge(ribHost, newRibP, newRibW, newRibR,
-                                               advHost, newAdvP, newAdvW, newAdvR,
-                                               staleWakeVip, reachable)
+          /\ dirtyAge'         = CleanDirtyAge(ribHost, newRibP, newRibW,
+                                               advHost, newAdvP, newAdvW, reachable)
           /\ settleTimer'      = [settleTimer      EXCEPT ![h] = 0]
           /\ faultCount'       = IF POD_ALWAYS_UNHEALTHY THEN faultCount ELSE faultCount + 1
     /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, reachable, isolated, drainCount, wakeCount,
-                   advHost, staleWakeVip, ribHost, drained,
+                   advHost, ribHost, drained,
                    quorumActive, leaseTimer, watchdogTimer, fenceTimer, inHold, holdTimer>>
 
 \* Epochless AutoUnevict (Admin Detail 4):
@@ -984,11 +928,10 @@ AutoUnevict(h) ==
        IN /\ vetoKind' = [vetoKind EXCEPT ![h] = "NONE"]
           /\ advPod'   = newAdvP
           /\ ribPod'   = newRibP
-          /\ dirtyAge' = CleanDirtyAge(ribHost, newRibP, ribWakeVip, ribRealVip,
-                                       advHost, newAdvP, advWakeVip, advRealVip,
-                                       staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, advWakeVip, advRealVip, staleWakeVip,
-                   ribHost, ribWakeVip, ribRealVip,
+          /\ dirtyAge' = CleanDirtyAge(ribHost, newRibP, ribWakeVip,
+                                       advHost, newAdvP, advWakeVip, reachable)
+    /\ UNCHANGED <<physVars, advHost, advWakeVip,
+                   ribHost, ribWakeVip,
                    drained, failedSinceReady, localPhase, hasWakeRoute, idleExiting, tmrVars>>
 
 \* -------------------------------------------------------------------------
@@ -1001,17 +944,12 @@ PartitionIsolate(h) ==
     /\ h \notin isolated
     /\ Cardinality(reachable[h]) > 1
     /\ LET newReach  == [x \in Hosts |-> IF x = h THEN {h} ELSE reachable[x] \ {h}]
-           newStW    == [staleWakeVip EXCEPT ![h] = staleWakeVip[h]
-                                                    \/ (STALE_WAKE_VIP_FAULT /\ advWakeVip[h])]
            newRibH   == [o \in Hosts |-> [s \in Hosts |->
                            IF s \in newReach[o] THEN ribHost[o][s] ELSE HOST_NONE]]
            newRibP   == [o \in Hosts |-> [s \in Hosts |->
                            IF s \in newReach[o] THEN ribPod[o][s] ELSE W_NONE]]
            newRibW   == [o \in Hosts |-> [s \in Hosts |->
-                           IF s \in newReach[o] THEN ribWakeVip[o][s]
-                           ELSE IF o # h /\ s = h THEN newStW[h] ELSE FALSE]]
-           newRibR   == [o \in Hosts |-> [s \in Hosts |->
-                           IF s \in newReach[o] THEN ribRealVip[o][s] ELSE FALSE]]
+                           IF s \in newReach[o] THEN ribWakeVip[o][s] ELSE FALSE]]
            newInHold == [o \in Hosts |->
                            IF o = h THEN FALSE
                            ELSE IF alive[o] /\ bmpAlive[o] /\ ~reconcilerHung[o]
@@ -1026,22 +964,19 @@ PartitionIsolate(h) ==
                                 THEN 0 ELSE holdTimer[o]]
        IN /\ reachable'    = newReach
           /\ isolated'     = isolated \cup {h}
-          /\ staleWakeVip' = newStW
           /\ ribHost'      = newRibH
           /\ ribPod'       = newRibP
           /\ ribWakeVip'   = newRibW
-          /\ ribRealVip'   = newRibR
-          /\ dirtyAge'     = CleanDirtyAge(newRibH, newRibP, newRibW, newRibR,
-                                           advHost, advPod, advWakeVip, advRealVip,
-                                           newStW, newReach)
+          /\ dirtyAge'     = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                           advHost, advPod, advWakeVip, newReach)
           /\ inHold'       = newInHold
           /\ holdTimer'    = newHoldT
           /\ settleTimer'  = SyncSettleTimers(alive, bmpAlive, reconcilerHung,
-                                              newRibH, newRibP, newRibW, newRibR,
+                                              newRibH, newRibP,
                                               drained, vetoKind, localPhase, newInHold)
           /\ faultCount'   = faultCount + 1
     /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, drainCount, wakeCount,
-                   advHost, advPod, advWakeVip, advRealVip, locVars,
+                   advHost, advPod, advWakeVip, locVars,
                    quorumActive, leaseTimer, watchdogTimer, fenceTimer>>
 
 \* Non-transitive lateral split between u and v (ONLY possible when ~USE_CORE_RR)
@@ -1061,8 +996,6 @@ PartitionLateralSplit(u, v) ==
                            IF s \in newReach[o] THEN ribPod[o][s] ELSE W_NONE]]
            newRibW   == [o \in Hosts |-> [s \in Hosts |->
                            IF s \in newReach[o] THEN ribWakeVip[o][s] ELSE FALSE]]
-           newRibR   == [o \in Hosts |-> [s \in Hosts |->
-                           IF s \in newReach[o] THEN ribRealVip[o][s] ELSE FALSE]]
            newInHold == [o \in Hosts |->
                            IF alive[o] /\ bmpAlive[o] /\ ~reconcilerHung[o]
                               /\ NeedsHoldOnLoss(o, reachable[o] \ newReach[o])
@@ -1077,14 +1010,12 @@ PartitionLateralSplit(u, v) ==
           /\ ribHost'     = newRibH
           /\ ribPod'      = newRibP
           /\ ribWakeVip'  = newRibW
-          /\ ribRealVip'  = newRibR
-          /\ dirtyAge'    = CleanDirtyAge(newRibH, newRibP, newRibW, newRibR,
-                                          advHost, advPod, advWakeVip, advRealVip,
-                                          staleWakeVip, newReach)
+          /\ dirtyAge'    = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                          advHost, advPod, advWakeVip, newReach)
           /\ inHold'      = newInHold
           /\ holdTimer'   = newHoldT
           /\ settleTimer' = SyncSettleTimers(alive, bmpAlive, reconcilerHung,
-                                             newRibH, newRibP, newRibW, newRibR,
+                                             newRibH, newRibP,
                                              drained, vetoKind, localPhase, newInHold)
           /\ faultCount'  = faultCount + 1
     /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, isolated, drainCount, wakeCount,
@@ -1101,11 +1032,10 @@ HealNetwork ==
     /\ LET newReach == [x \in Hosts |-> IF alive[x] THEN { y \in Hosts : alive[y] } ELSE {}]
        IN /\ reachable' = newReach
           /\ isolated'  = {}
-          /\ dirtyAge'  = CleanDirtyAge(ribHost, ribPod, ribWakeVip, ribRealVip,
-                                        advHost, advPod, advWakeVip, advRealVip,
-                                        staleWakeVip, newReach)
+          /\ dirtyAge'  = CleanDirtyAge(ribHost, ribPod, ribWakeVip,
+                                        advHost, advPod, advWakeVip, newReach)
     /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, faultCount, drainCount, wakeCount,
-                   advVars, ribHost, ribPod, ribWakeVip, ribRealVip, locVars, tmrVars>>
+                   advVars, ribHost, ribPod, ribWakeVip, locVars, tmrVars>>
 
 HostCrash(h) ==
     /\ faultCount < MAX_FAULTS
@@ -1117,20 +1047,14 @@ HostCrash(h) ==
            newAdvH   == [advHost      EXCEPT ![h] = HOST_NONE]
            newAdvP   == [advPod       EXCEPT ![h] = W_NONE]
            newAdvW   == [advWakeVip   EXCEPT ![h] = FALSE]
-           newAdvR   == [advRealVip   EXCEPT ![h] = FALSE]
-           newStW    == [staleWakeVip EXCEPT ![h] = staleWakeVip[h]
-                                                    \/ (STALE_WAKE_VIP_FAULT /\ advWakeVip[h])]
            newRibH   == [o \in Hosts |-> [s \in Hosts |->
                            IF s \in newReach[o] THEN ribHost[o][s] ELSE HOST_NONE]]
            newRibP   == [o \in Hosts |-> [s \in Hosts |->
                            IF s \in newReach[o] THEN ribPod[o][s] ELSE W_NONE]]
            newRibW   == [o \in Hosts |-> [s \in Hosts |->
-                           IF s \in newReach[o] THEN ribWakeVip[o][s]
-                           ELSE IF o # h /\ s = h /\ alive[o] THEN newStW[h] ELSE FALSE]]
-           newRibR   == [o \in Hosts |-> [s \in Hosts |->
-                           IF s \in newReach[o] THEN ribRealVip[o][s] ELSE FALSE]]
+                           IF s \in newReach[o] THEN ribWakeVip[o][s] ELSE FALSE]]
            newDr     == [drained    EXCEPT ![h] = FALSE]
-           newVK     == [vetoKind   EXCEPT ![h] = "NONE"]
+           newVK     == [vetoKind   EXCEPT ![h] = IF vetoKind[h] = "STICKY" THEN "STICKY" ELSE "NONE"]
            newLP     == [localPhase EXCEPT ![h] = PH_STOPPED]
            newInHold == [o \in Hosts |->
                            IF o = h THEN FALSE
@@ -1149,15 +1073,11 @@ HostCrash(h) ==
           /\ advHost'          = newAdvH
           /\ advPod'           = newAdvP
           /\ advWakeVip'       = newAdvW
-          /\ advRealVip'       = newAdvR
-          /\ staleWakeVip'     = newStW
           /\ ribHost'          = newRibH
           /\ ribPod'           = newRibP
           /\ ribWakeVip'       = newRibW
-          /\ ribRealVip'       = newRibR
-          /\ dirtyAge'         = CleanDirtyAge(newRibH, newRibP, newRibW, newRibR,
-                                               newAdvH, newAdvP, newAdvW, newAdvR,
-                                               newStW, newReach)
+          /\ dirtyAge'         = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                               newAdvH, newAdvP, newAdvW, newReach)
           /\ drained'          = newDr
           /\ vetoKind'         = newVK
           /\ failedSinceReady' = [failedSinceReady EXCEPT ![h] = FALSE]
@@ -1166,7 +1086,7 @@ HostCrash(h) ==
           /\ idleExiting'      = [idleExiting      EXCEPT ![h] = FALSE]
           /\ quorumActive'     = [quorumActive     EXCEPT ![h] = FALSE]
           /\ settleTimer'      = SyncSettleTimers(newAl, newBA, newRH, newRibH, newRibP,
-                                                  newRibW, newRibR, newDr, newVK,
+                                                  newDr, newVK,
                                                   newLP, newInHold)
           /\ leaseTimer'       = [leaseTimer       EXCEPT ![h] = 0]
           /\ watchdogTimer'    = [watchdogTimer    EXCEPT ![h] = 0]
@@ -1185,13 +1105,12 @@ HostRecover(h) ==
                            IF x = h THEN livePeers
                            ELSE IF alive[x] /\ x \in livePeers THEN reachable[x] \cup {h}
                            ELSE reachable[x]]
+           newW      == IF vetoKind[h] = "STICKY" THEN W_VETOED ELSE W_NONE
            newAdvH   == [advHost EXCEPT ![h] = HOST_READY]
-           newAdvP   == [advPod  EXCEPT ![h] = W_NONE]
+           newAdvP   == [advPod  EXCEPT ![h] = newW]
            newRibH   == [ribHost    EXCEPT ![h] = [s \in Hosts |-> IF s = h THEN HOST_READY ELSE HOST_NONE]]
-           newRibP   == [ribPod     EXCEPT ![h] = [s \in Hosts |-> W_NONE]]
-           newRibW   == [ribWakeVip EXCEPT ![h] = [s \in Hosts |->
-                           IF s = h \/ staleWakeVip[s] THEN staleWakeVip[s] ELSE FALSE]]
-           newRibR   == [ribRealVip EXCEPT ![h] = [s \in Hosts |-> FALSE]]
+           newRibP   == [ribPod     EXCEPT ![h] = [s \in Hosts |-> IF s = h THEN newW ELSE W_NONE]]
+           newRibW   == [ribWakeVip EXCEPT ![h] = [s \in Hosts |-> FALSE]]
        IN /\ alive'      = [alive      EXCEPT ![h] = TRUE]
           /\ bmpAlive'   = [bmpAlive   EXCEPT ![h] = TRUE]
           /\ reachable'  = newReach
@@ -1200,12 +1119,10 @@ HostRecover(h) ==
           /\ ribHost'    = newRibH
           /\ ribPod'     = newRibP
           /\ ribWakeVip' = newRibW
-          /\ ribRealVip' = newRibR
-          /\ dirtyAge'   = CleanDirtyAge(newRibH, newRibP, newRibW, newRibR,
-                                         newAdvH, newAdvP, advWakeVip, advRealVip,
-                                         staleWakeVip, newReach)
+          /\ dirtyAge'   = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                         newAdvH, newAdvP, advWakeVip, newReach)
     /\ UNCHANGED <<reconcilerHung, isolated, faultCount, drainCount, wakeCount,
-                   advWakeVip, advRealVip, staleWakeVip, locVars, tmrVars>>
+                   advWakeVip, locVars, tmrVars>>
 
 \* Reconciler hang: mesh-bmp event loop freezes -> misses BGP keepalives (SAFI 133 drops),
 \* while localPhase/container/hasWakeRoute stay frozen until WatchdogSec fences!
@@ -1218,14 +1135,12 @@ ReconcilerHang(h) ==
            newAdvH   == [advHost    EXCEPT ![h] = HOST_NONE]
            newAdvP   == [advPod     EXCEPT ![h] = W_NONE]
            newAdvW   == [advWakeVip EXCEPT ![h] = FALSE]
-           newStW    == [staleWakeVip EXCEPT ![h] = staleWakeVip[h]
-                                                    \/ (STALE_WAKE_VIP_FAULT /\ advWakeVip[h])]
            newRibH   == [o \in Hosts |-> [s \in Hosts |->
                            IF s = h THEN HOST_NONE ELSE ribHost[o][s]]]
            newRibP   == [o \in Hosts |-> [s \in Hosts |->
                            IF s = h THEN W_NONE ELSE ribPod[o][s]]]
            newRibW   == [o \in Hosts |-> [s \in Hosts |->
-                           IF s = h THEN newStW[h] ELSE ribWakeVip[o][s]]]
+                           IF s = h THEN FALSE ELSE ribWakeVip[o][s]]]
            newInHold == [o \in Hosts |->
                            IF o = h THEN FALSE
                            ELSE IF alive[o] /\ bmpAlive[o] /\ ~reconcilerHung[o]
@@ -1240,25 +1155,24 @@ ReconcilerHang(h) ==
           /\ advHost'        = newAdvH
           /\ advPod'         = newAdvP
           /\ advWakeVip'     = newAdvW
-          /\ staleWakeVip'   = newStW
           /\ ribHost'        = newRibH
           /\ ribPod'         = newRibP
           /\ ribWakeVip'     = newRibW
-          /\ dirtyAge'       = CleanDirtyAge(newRibH, newRibP, newRibW, ribRealVip,
-                                             newAdvH, newAdvP, newAdvW, advRealVip,
-                                             newStW, reachable)
+          /\ dirtyAge'       = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                             newAdvH, newAdvP, newAdvW, reachable)
           /\ settleTimer'    = SyncSettleTimers(alive, bmpAlive, newRH, newRibH, newRibP,
-                                                newRibW, ribRealVip, drained, vetoKind,
+                                                drained, vetoKind,
                                                 localPhase, newInHold)
           /\ inHold'         = newInHold
           /\ holdTimer'      = newHoldT
           /\ faultCount'     = faultCount + 1
     /\ UNCHANGED <<alive, bmpAlive, reachable, isolated, drainCount, wakeCount,
-                   advRealVip, ribRealVip, locVars,
+                   locVars,
                    quorumActive, leaseTimer, watchdogTimer, fenceTimer>>
 
-\* mesh-bmp daemon crash: drops host SAFI 133 + WAKE_VIP immediately, while
-\* a running READY container's inner bgpd keeps REAL_VIP alive in SAFI 1!
+\* mesh-bmp daemon crash: drops host SAFI 133 + WAKE_VIP immediately;
+\* WatchdogArmed unconditionally fences all owned sub-states (including PH_READY)
+\* within WatchdogDeadline + FENCE_TICKS if mesh-bmp does not restart first.
 BmpCrash(h) ==
     /\ ALLOW_BMP_CRASH
     /\ faultCount < MAX_FAULTS
@@ -1268,14 +1182,12 @@ BmpCrash(h) ==
            newAdvH   == [advHost    EXCEPT ![h] = HOST_NONE]
            newAdvP   == [advPod     EXCEPT ![h] = W_NONE]
            newAdvW   == [advWakeVip EXCEPT ![h] = FALSE]
-           newStW    == [staleWakeVip EXCEPT ![h] = staleWakeVip[h]
-                                                    \/ (STALE_WAKE_VIP_FAULT /\ advWakeVip[h])]
            newRibH   == [o \in Hosts |-> [s \in Hosts |->
                            IF s = h THEN HOST_NONE ELSE ribHost[o][s]]]
            newRibP   == [o \in Hosts |-> [s \in Hosts |->
                            IF s = h THEN W_NONE ELSE ribPod[o][s]]]
            newRibW   == [o \in Hosts |-> [s \in Hosts |->
-                           IF s = h THEN newStW[h] ELSE ribWakeVip[o][s]]]
+                           IF s = h THEN FALSE ELSE ribWakeVip[o][s]]]
            newInHold == [o \in Hosts |->
                            IF o = h THEN FALSE
                            ELSE IF alive[o] /\ bmpAlive[o] /\ ~reconcilerHung[o]
@@ -1291,16 +1203,14 @@ BmpCrash(h) ==
           /\ advHost'      = newAdvH
           /\ advPod'       = newAdvP
           /\ advWakeVip'   = newAdvW
-          /\ staleWakeVip' = newStW
           /\ ribHost'      = newRibH
           /\ ribPod'       = newRibP
           /\ ribWakeVip'   = newRibW
-          /\ dirtyAge'     = CleanDirtyAge(newRibH, newRibP, newRibW, ribRealVip,
-                                           newAdvH, newAdvP, newAdvW, advRealVip,
-                                           newStW, reachable)
+          /\ dirtyAge'     = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                           newAdvH, newAdvP, newAdvW, reachable)
           /\ quorumActive' = [quorumActive EXCEPT ![h] = FALSE]
           /\ settleTimer'  = SyncSettleTimers(alive, newBA, reconcilerHung, newRibH, newRibP,
-                                              newRibW, ribRealVip, drained, vetoKind,
+                                              drained, vetoKind,
                                               localPhase, newInHold)
           /\ leaseTimer'   = [leaseTimer   EXCEPT ![h] = 0]
           /\ watchdogTimer'= [watchdogTimer EXCEPT ![h] = 0]
@@ -1308,25 +1218,16 @@ BmpCrash(h) ==
           /\ holdTimer'    = newHoldT
           /\ faultCount'   = faultCount + 1
     /\ UNCHANGED <<alive, reconcilerHung, reachable, isolated, drainCount, wakeCount,
-                   advRealVip, ribRealVip,
                    drained, vetoKind, failedSinceReady, localPhase, hasWakeRoute, fenceTimer>>
 
-\* Systemd / admin stops orphaned READY container while mesh-bmp is down -> withdraws REAL_VIP
+\* Systemd / admin stops orphaned READY container while mesh-bmp is down
 OrphanStopContainer(h) ==
     /\ alive[h] /\ ~bmpAlive[h]
     /\ localPhase[h] = PH_READY
-    /\ LET newAdvR == [advRealVip EXCEPT ![h] = FALSE]
-           newRibR == [ribRealVip EXCEPT ![h][h] = FALSE]
-       IN /\ localPhase'   = [localPhase   EXCEPT ![h] = PH_STOPPED]
-          /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = FALSE]
-          /\ idleExiting'  = [idleExiting  EXCEPT ![h] = FALSE]
-          /\ advRealVip'   = newAdvR
-          /\ ribRealVip'   = newRibR
-          /\ dirtyAge'     = CleanDirtyAge(ribHost, ribPod, ribWakeVip, newRibR,
-                                           advHost, advPod, advWakeVip, newAdvR,
-                                           staleWakeVip, reachable)
-    /\ UNCHANGED <<physVars, advHost, advPod, advWakeVip, staleWakeVip,
-                   ribHost, ribPod, ribWakeVip,
+    /\ localPhase'   = [localPhase   EXCEPT ![h] = PH_STOPPED]
+    /\ hasWakeRoute' = [hasWakeRoute EXCEPT ![h] = FALSE]
+    /\ idleExiting'  = [idleExiting  EXCEPT ![h] = FALSE]
+    /\ UNCHANGED <<physVars, advVars, ribVars,
                    drained, vetoKind, failedSinceReady, tmrVars>>
 
 \* Systemd restarts mesh-bmp (hitlessly adopts running READY container, or starts fresh if STOPPED)
@@ -1342,19 +1243,15 @@ BmpRestart(h) ==
            newRibH == [ribHost    EXCEPT ![h] = [s \in Hosts |-> IF s = h THEN newH ELSE HOST_NONE]]
            newRibP == [ribPod     EXCEPT ![h] = [s \in Hosts |-> IF s = h THEN newW ELSE W_NONE]]
            newRibW == [ribWakeVip EXCEPT ![h] = [s \in Hosts |->
-                         IF s = h THEN (advWakeVip[h] \/ staleWakeVip[h]) ELSE FALSE]]
-           newRibR == [ribRealVip EXCEPT ![h] = [s \in Hosts |->
-                         IF s = h THEN advRealVip[h] ELSE FALSE]]
+                         IF s = h THEN advWakeVip[h] ELSE FALSE]]
        IN /\ bmpAlive'      = [bmpAlive      EXCEPT ![h] = TRUE]
           /\ advHost'       = newAdvH
           /\ advPod'        = newAdvP
           /\ ribHost'       = newRibH
           /\ ribPod'        = newRibP
           /\ ribWakeVip'    = newRibW
-          /\ ribRealVip'    = newRibR
-          /\ dirtyAge'      = CleanDirtyAge(newRibH, newRibP, newRibW, newRibR,
-                                            newAdvH, newAdvP, advWakeVip, advRealVip,
-                                            staleWakeVip, reachable)
+          /\ dirtyAge'      = CleanDirtyAge(newRibH, newRibP, newRibW,
+                                            newAdvH, newAdvP, advWakeVip, reachable)
           /\ quorumActive'  = [quorumActive  EXCEPT ![h] = isReady]
           /\ settleTimer'   = [settleTimer   EXCEPT ![h] = 0]
           /\ leaseTimer'    = [leaseTimer    EXCEPT ![h] = 0]
@@ -1362,7 +1259,7 @@ BmpRestart(h) ==
           /\ inHold'        = [inHold        EXCEPT ![h] = FALSE]
           /\ holdTimer'     = [holdTimer     EXCEPT ![h] = 0]
     /\ UNCHANGED <<alive, reconcilerHung, reachable, isolated, faultCount, drainCount, wakeCount,
-                   advWakeVip, advRealVip, staleWakeVip, locVars, fenceTimer>>
+                   advWakeVip, locVars, fenceTimer>>
 
 \* -------------------------------------------------------------------------
 \* Action 26: BgpDeliver (bounded async Dual-RIB propagation s -> o;
@@ -1376,20 +1273,18 @@ BgpDeliver(o, s) ==
     /\ LET sawOwner  == advHost[s] \in {HOST_READY, HOST_STOPPED} /\ advPod[s] \in OwnedWireStates
            newRibH   == [ribHost    EXCEPT ![o][s] = advHost[s]]
            newRibP   == [ribPod     EXCEPT ![o][s] = advPod[s]]
-           newRibW   == [ribWakeVip EXCEPT ![o][s] = EffectiveAdvWakeVip(s)]
-           newRibR   == [ribRealVip EXCEPT ![o][s] = advRealVip[s]]
+           newRibW   == [ribWakeVip EXCEPT ![o][s] = advWakeVip[s]]
            newInHold == IF sawOwner THEN [inHold    EXCEPT ![o] = FALSE] ELSE inHold
            newHoldT  == IF sawOwner THEN [holdTimer EXCEPT ![o] = 0]     ELSE holdTimer
        IN /\ ribHost'     = newRibH
           /\ ribPod'      = newRibP
           /\ ribWakeVip'  = newRibW
-          /\ ribRealVip'  = newRibR
           /\ dirtyAge'    = [dirtyAge EXCEPT ![o][s] = 0]
           /\ inHold'      = newInHold
           /\ holdTimer'   = newHoldT
           /\ settleTimer' = IF settleTimer[o] = 0 THEN settleTimer
                             ELSE IF PlaceSelectsSelfWith(o, alive, bmpAlive, reconcilerHung,
-                                                         newRibH, newRibP, newRibW, newRibR,
+                                                         newRibH, newRibP,
                                                          drained, vetoKind, localPhase, newInHold)
                                  THEN settleTimer
                                  ELSE [settleTimer EXCEPT ![o] = 0]
@@ -1438,7 +1333,7 @@ Tick ==
                            IF alive[o] /\ bmpAlive[o] /\ ~reconcilerHung[o] /\ inHold[o]
                            THEN (IF holdTimer[o] + 1 < TAKEOVER_HOLD THEN holdTimer[o] + 1 ELSE 0)
                            ELSE holdTimer[o]]
-    /\ UNCHANGED <<physVars, advVars, ribHost, ribPod, ribWakeVip, ribRealVip,
+    /\ UNCHANGED <<physVars, advVars, ribHost, ribPod, ribWakeVip,
                    locVars, quorumActive>>
 
 \* -------------------------------------------------------------------------
@@ -1466,7 +1361,8 @@ QuiescentDone ==
     /\ \A x, y \in Hosts : y \in reachable[x]
     /\ ClusterConverged
     /\ ( (\E h \in Hosts : localPhase[h] \in {PH_PAUSED, PH_READY})
-         \/ (POD_ALWAYS_UNHEALTHY /\ \A h \in Hosts : vetoKind[h] = "HEALTH") )
+         \/ (POD_ALWAYS_UNHEALTHY /\ \A h \in Hosts : vetoKind[h] = "HEALTH")
+         \/ (ALLOW_STICKY_VETO /\ \A h \in Hosts : vetoKind[h] = "STICKY") )
     /\ UNCHANGED vars
 
 \* -------------------------------------------------------------------------
@@ -1489,6 +1385,7 @@ Next ==
          \/ DrainHost(h)
          \/ UndrainHost(h)
          \/ VoluntaryEvict(h)
+         \/ StickyEvict(h)
          \/ PodHealthFail(h)
          \/ AutoUnevict(h)
          \/ HostCrash(h)
@@ -1543,13 +1440,10 @@ TypeOK ==
     /\ advHost \in [Hosts -> HostStates]
     /\ advPod \in [Hosts -> PodWireStates]
     /\ advWakeVip \in [Hosts -> BOOLEAN]
-    /\ advRealVip \in [Hosts -> BOOLEAN]
-    /\ staleWakeVip \in [Hosts -> BOOLEAN]
     /\ \A o, s \in Hosts :
          /\ ribHost[o][s] \in HostStates
          /\ ribPod[o][s] \in PodWireStates
          /\ ribWakeVip[o][s] \in BOOLEAN
-         /\ ribRealVip[o][s] \in BOOLEAN
          /\ dirtyAge[o][s] \in 0..PROP_DELAY
     /\ drained \in [Hosts -> BOOLEAN]
     /\ vetoKind \in [Hosts -> VetoKinds]
@@ -1596,10 +1490,10 @@ LazyOwnerNeverDark ==
     \A h \in Hosts :
         (IS_LAZY /\ alive[h] /\ bmpAlive[h] /\ ~reconcilerHung[h]
          /\ localPhase[h] \in OwnedPhases)
-        => ((advWakeVip[h] /\ hasWakeRoute[h]) \/ advRealVip[h])
+        => ((advWakeVip[h] /\ hasWakeRoute[h]) \/ localPhase[h] = PH_READY)
 
-\* Admin Detail 2: drained or vetoed host (once not actively stopping/fencing)
-\* MUST NOT retain orphaned OWNED, WAKE_VIP, REAL_VIP, table-196 route, or settleTimer
+\* Drained or vetoed host (once not actively stopping/fencing) MUST NOT retain
+\* orphaned OWNED, WAKE_VIP, table-196 route, or settleTimer
 NoOrphanedOwnedOrWakeOnDrainedVetoed ==
     \A h \in Hosts :
         (alive[h] /\ (drained[h] \/ vetoKind[h] # "NONE")
@@ -1609,9 +1503,8 @@ NoOrphanedOwnedOrWakeOnDrainedVetoed ==
            /\ settleTimer[h] = 0
            /\ ~advWakeVip[h]
            /\ ~hasWakeRoute[h]
-           /\ ~advRealVip[h]
 
-\* Admin Detail 2: stopping/fencing flushes table-196 wake route & WAKE_VIP immediately
+\* Stopping/fencing flushes table-196 wake route & WAKE_VIP immediately
 FencingFlushesWakeRoute ==
     \A h \in Hosts :
         localPhase[h] \in {PH_STOPPING, PH_FENCING}
@@ -1626,7 +1519,6 @@ NoRunningOrWakeAfterFence ==
            /\ (~HasQuorum(h) => settleTimer[h] = 0)
            /\ ~hasWakeRoute[h]
            /\ ~advWakeVip[h]
-           /\ ~advRealVip[h]
            /\ advPod[h] \notin OwnedWireStates
 
 \* Drained hosts never advance silent settleTimer or acquire pods
@@ -1642,27 +1534,42 @@ HealthVetoNoPingPong ==
             /\ localPhase[h] \notin OwnedPhases
             /\ settleTimer[h] = 0
 
+\* Persistent /etc mask (STICKY) never owns a pod or settles (once not stopping/fencing)
+StickyVetoNeverOwned ==
+    \A h \in Hosts :
+        (vetoKind[h] = "STICKY" /\ localPhase[h] \notin {PH_STOPPING, PH_FENCING})
+        => /\ localPhase[h] = PH_STOPPED
+           /\ advPod[h] \notin OwnedWireStates
+           /\ settleTimer[h] = 0
+           /\ ~advWakeVip[h]
+           /\ ~hasWakeRoute[h]
+
 \* -------------------------------------------------------------------------
 \* Action & Liveness Temporal Properties
 \* -------------------------------------------------------------------------
-\* Make-before-break WAKE_VIP -> REAL_VIP on READY transition
+\* Make-before-break WAKE_VIP drop on READY transition
 MakeBeforeBreakWakeToReady ==
     [][ \A h \in Hosts :
           (advWakeVip[h] /\ ~advWakeVip'[h]
            /\ IS_LAZY /\ localPhase[h] = PH_READY /\ localPhase'[h] = PH_READY
            /\ alive[h] /\ alive'[h] /\ bmpAlive[h] /\ bmpAlive'[h]
            /\ ~reconcilerHung[h] /\ ~reconcilerHung'[h])
-          => (advRealVip[h] /\ advRealVip'[h])
+          => (advPod[h] = W_READY /\ advPod'[h] = W_READY)
       ]_vars
 
-\* Make-before-break REAL_VIP -> WAKE_VIP + table-196 on clean idle exit
+\* Make-before-break READY -> WAKE_VIP + table-196 on clean idle exit
 MakeBeforeBreakReadyToPaused ==
     [][ \A h \in Hosts :
-          (advRealVip[h] /\ ~advRealVip'[h]
-           /\ IS_LAZY /\ localPhase[h] = PH_READY /\ localPhase'[h] = PH_PAUSED
+          (IS_LAZY /\ localPhase[h] = PH_READY /\ localPhase'[h] = PH_PAUSED
            /\ alive[h] /\ alive'[h] /\ bmpAlive[h] /\ bmpAlive'[h]
            /\ ~reconcilerHung[h] /\ ~reconcilerHung'[h])
           => (advWakeVip[h] /\ hasWakeRoute[h] /\ advWakeVip'[h] /\ hasWakeRoute'[h])
+      ]_vars
+
+\* Persistent /etc mask (STICKY) survives crash/recover and never auto-unevicts
+StickyVetoNeverAutoUnevicts ==
+    [][ \A h \in Hosts :
+          vetoKind[h] = "STICKY" => vetoKind'[h] = "STICKY"
       ]_vars
 
 \* No pre-emption: a healthy sole owner with quorum is NEVER evicted by peer rejoins
