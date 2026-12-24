@@ -1636,7 +1636,8 @@ def test_admin_detail4_health_veto_clears_on_peer_ready_and_reconcile_once_and_c
     assert ("eligible", "pod-mesh-lazy") in notifies
     assert any(c == ["/bin/systemctl", "unmask", "--runtime", "pod-mesh-lazy.service"] for c in subprocs)
 
-    # 3. cmd_health calls cmd_evict(..., reason="health") on failure threshold
+    # 3. cmd_health triggers mesh-stepdown@ via systemctl --no-block (never cmd_evict in-process)
+    subprocs.clear()
     evict_calls: list[tuple[str, str]] = []
     probe_results = iter([True, False, False])
     monkeypatch.setattr(ctl, "run_health_probe", lambda *_a, **_kw: next(probe_results))
@@ -1659,7 +1660,8 @@ def test_admin_detail4_health_veto_clears_on_peer_ready_and_reconcile_once_and_c
 
     monkeypatch.setattr(ctl.threading, "Event", _InstantEvent)
     ctl.cmd_health("pod-mesh-lazy")
-    assert evict_calls == [("pod-mesh-lazy", "health")]
+    assert evict_calls == []
+    assert subprocs == [["/bin/systemctl", "start", "--no-block", "mesh-stepdown@pod-mesh-lazy.service"]]
 
 
 # ---------------------------------------------------------------------------
@@ -2985,3 +2987,82 @@ def test_cmd_bmp_strips_notify_socket_and_exits_cleanly_on_sigterm(
     assert ctl._NOTIFY_SOCKET_OVERRIDE is None
     assert _signal.getsignal(_signal.SIGTERM) is orig_sigterm
     assert _signal.getsignal(_signal.SIGINT) is orig_sigint
+
+
+def test_cmd_health_triggers_non_blocking_stepdown_on_failure_and_startup_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    etc_dir, _, _ = _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    _write_lazy_pod_unit(
+        etc_dir,
+        "pod-mesh-lazy",
+        POD_V6,
+        wake_vips=f"{POD_V6}/128",
+        extra_service=(
+            "Environment=POD_MESH_HEALTH_APPS=bgpd\n"
+            "Environment=POD_MESH_HEALTH_FAIL_THRESHOLD=2\n"
+            "Environment=POD_MESH_HEALTH_STARTUP_GRACE_MS=500\n"
+        ),
+    )
+    ctl._ensure_state_dirs()
+
+    subprocs: list[tuple[list[str], float | None]] = []
+    evict_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(ctl, "_is_clean_idle_shutdown", lambda *_a: False)
+    monkeypatch.setattr(ctl, "_sd_notify", lambda *_a: None)
+    monkeypatch.setattr(ctl, "cmd_notify", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ctl, "cmd_evict", lambda u, reason="voluntary": evict_calls.append((u, reason)))
+    monkeypatch.setattr(
+        ctl.subprocess,
+        "run",
+        lambda cmd, **kw: (
+            subprocs.append((list(cmd), kw.get("timeout"))),
+            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )[1],
+    )
+
+    class _InstantEvent:
+        def __init__(self) -> None:
+            self._set = False
+
+        def is_set(self) -> bool:
+            return self._set
+
+        def set(self) -> None:
+            self._set = True
+
+        def wait(self, timeout: float | None = None) -> bool:
+            return self._set
+
+    monkeypatch.setattr(ctl.threading, "Event", _InstantEvent)
+
+    # Case 1: consec_failures >= fail_threshold
+    probe_results = iter([True, False, False])
+    monkeypatch.setattr(ctl, "run_health_probe", lambda *_a, **_kw: next(probe_results))
+    ctl.cmd_health("pod-mesh-lazy")
+    assert evict_calls == []
+    assert subprocs == [
+        (["/bin/systemctl", "start", "--no-block", "mesh-stepdown@pod-mesh-lazy.service"], 5)
+    ]
+
+    # Case 2: startup_grace_ms timeout before ever becoming ready
+    subprocs.clear()
+    ticks = iter([1000, 1100, 1600])
+    monkeypatch.setattr(ctl, "mono_ms", lambda: next(ticks))
+    monkeypatch.setattr(ctl, "run_health_probe", lambda *_a, **_kw: False)
+    ctl.cmd_health("pod-mesh-lazy")
+    assert evict_calls == []
+    assert subprocs == [
+        (["/bin/systemctl", "start", "--no-block", "mesh-stepdown@pod-mesh-lazy.service"], 5)
+    ]
+
+    # Case 3: helper catches OSError / TimeoutExpired without crashing
+    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=["systemctl"], timeout=5)
+
+    monkeypatch.setattr(ctl.subprocess, "run", _raise_timeout)
+    ctl._trigger_health_stepdown("pod-mesh-lazy")

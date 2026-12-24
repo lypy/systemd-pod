@@ -3583,6 +3583,18 @@ def _is_clean_idle_shutdown(unit_prefix: str, meta: PodSpec) -> bool:
     return False
 
 
+def _trigger_health_stepdown(unit_prefix: str) -> None:
+    _log(f"health stepdown triggered for {unit_prefix}")
+    try:
+        subprocess.run(
+            ["/bin/systemctl", "start", "--no-block", f"mesh-stepdown@{unit_prefix}.service"],
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _log(f"failed to trigger mesh-stepdown@{unit_prefix}.service: {exc}")
+
+
 def cmd_health(target: str) -> None:
     global _NOTIFY_SOCKET_OVERRIDE
     prev_notify_override = _NOTIFY_SOCKET_OVERRIDE
@@ -3668,10 +3680,10 @@ def cmd_health(target: str) -> None:
                 if has_ever_been_ready:
                     consec_failures += 1
                     if consec_failures >= fail_threshold:
-                        cmd_evict(unit_prefix, reason="health")
+                        _trigger_health_stepdown(unit_prefix)
                         return
                 elif (mono_ms() - started_ms) >= startup_grace_ms:
-                    cmd_evict(unit_prefix, reason="health")
+                    _trigger_health_stepdown(unit_prefix)
                     return
                 _sd_notify("WATCHDOG=1")
                 stop_event.wait(timeout=interval_sec if has_ever_been_ready else boot_poll_sec)

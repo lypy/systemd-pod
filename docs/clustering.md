@@ -246,6 +246,7 @@ sudo /usr/lib/systemd/pod-runtime mesh-notify undrain-node local
 
 - **Restarting `pod-bgp.service`**: run `drain-node local` first for a clean handover, restart `pod-bgp.service`, then run `undrain-node local`.
 - **Restarting `mesh-bmp.service`**: a clean `systemctl restart mesh-bmp.service` leaves running pods online without interruption. If `mesh-bmp.service` hangs or crashes abnormally, `WatchdogSec` triggers `mesh-fence-watchdog` to stop local mobile pods and flush wake routes safely.
+- **Stopping `mesh-bmp.service` administratively**: run `drain-node local` before stopping `mesh-bmp.service` so mobile pods do not keep running without quorum monitoring.
 - **Rolling host reboots**: drain one host at a time, reboot it, wait until `mesh-status` shows it `ready` in quorum, and run `undrain-node local` before moving to the next host.
 
 ### Reload FRR configuration and firewall rules
