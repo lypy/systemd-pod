@@ -166,6 +166,7 @@ class PodSpec:
     name: str
     v6: IPv6Address
     masked: bool
+    persistent_masked: bool = False
     failed: bool = False
     req_mem_16m: int = 16
     req_cpu_pct: int = 50
@@ -1197,6 +1198,18 @@ def is_unit_masked_locally(unit_prefix: str) -> bool:
     return False
 
 
+def is_unit_persistent_masked_locally(unit_prefix: str) -> bool:
+    uname = _unit_service(_unit_stem(unit_prefix))
+    run_real = os.path.realpath(RUN_UNITS_DIR) if RUN_UNITS_DIR.exists() else str(RUN_UNITS_DIR)
+    for d in _unique_unit_dirs():
+        p = d / uname
+        if p.is_symlink() and os.path.realpath(p) == "/dev/null":
+            return os.path.realpath(d) != run_real
+        if p.exists():
+            return False
+    return False
+
+
 def is_unit_failed_locally(unit_prefix: str) -> bool:
     uname = _unit_service(unit_prefix)
     try:
@@ -1396,6 +1409,7 @@ def parse_unit_file_metadata(
         name=unit_prefix,
         v6=v6,
         masked=is_unit_masked_locally(unit_prefix),
+        persistent_masked=is_unit_persistent_masked_locally(unit_prefix),
         failed=(
             failed_override
             if failed_override is not None
@@ -2452,7 +2466,10 @@ def compute_reconcile_plan(
                         notify_actions.append(("withdraw", m.name))
 
             # Epoch-free VETOED auto-unevict (Admin Detail 4)
-            if vk_map and not is_stopped and not local_drained:
+            has_unevict_candidate = bool(vk_map) or any(
+                (m.masked or m.failed) and not m.persistent_masked for m in b.members
+            )
+            if has_unevict_candidate and not is_stopped and not local_drained:
                 self_stopped_for_b = all(
                     self_v6 not in owned_srcs.get(m.v6, _EMPTY_V6)
                     and active_units is not None
@@ -2476,9 +2493,11 @@ def compute_reconcile_plan(
                     )
                     for m in b.members:
                         vk = vk_map.get(m.name, "")
-                        if vk == "health" and peer_all_ready:
+                        if not vk and (m.masked or m.failed) and not m.persistent_masked:
+                            vk = "health"
+                        if vk == "health" and not m.persistent_masked and peer_all_ready:
                             auto_unevict_ready.append(m.name)
-                        elif vk == "voluntary" and peer_all_owned:
+                        elif vk == "voluntary" and not m.persistent_masked and peer_all_owned:
                             auto_unevict_ready.append(m.name)
         else:
             if is_stopped:

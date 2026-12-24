@@ -2679,3 +2679,159 @@ def test_cmd_unevict_calls_daemon_reload(
     assert cmds.index(["/bin/systemctl", "daemon-reload"]) > cmds.index(
         ["/bin/systemctl", "unmask", "--runtime", "pod-mesh-app.service"]
     )
+
+
+def test_stale_runtime_mask_without_veto_kind_auto_unevicts_on_ready_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f'POD_MESH_SELF_V6={N0}', f'POD_MESH_NODES={N0},{N1},{N2}'],
+    )
+    pod = _pod('pod-mesh-app', POD_V6, masked=True, persistent_masked=False)
+    timing = ctl.TimingConfig()
+    rules_paused = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.OWNED_PAUSED),
+        ]
+    )
+    p_paused = ctl.compute_reconcile_plan(
+        N0,
+        CLUSTER,
+        rules_paused,
+        [pod],
+        ctl.ReconcilerState(),
+        1_000,
+        timing,
+        veto_kinds={},
+        active_units=set(),
+    )
+    assert p_paused.auto_unevict_units == []
+
+    rules_ready = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.READY),
+        ]
+    )
+    p_ready = ctl.compute_reconcile_plan(
+        N0,
+        CLUSTER,
+        rules_ready,
+        [pod],
+        ctl.ReconcilerState(),
+        1_000,
+        timing,
+        veto_kinds={},
+        active_units=set(),
+    )
+    assert p_ready.auto_unevict_units == ['pod-mesh-app']
+
+
+def test_persistent_mask_without_veto_kind_never_auto_unevicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f'POD_MESH_SELF_V6={N0}', f'POD_MESH_NODES={N0},{N1},{N2}'],
+    )
+    etc_dir = tmp_path / 'etc-systemd'
+    run_dir = tmp_path / 'run-systemd'
+    etc_dir.mkdir()
+    run_dir.mkdir()
+    monkeypatch.setattr(ctl, 'RUN_UNITS_DIR', run_dir)
+    monkeypatch.setattr(ctl, 'UNIT_DIRS', [etc_dir, run_dir])
+    (etc_dir / 'pod-mesh-persist.service').symlink_to('/dev/null')
+    (run_dir / 'pod-mesh-runtime.service').symlink_to('/dev/null')
+    assert ctl.is_unit_masked_locally('pod-mesh-persist') is True
+    assert ctl.is_unit_persistent_masked_locally('pod-mesh-persist') is True
+    assert ctl.is_unit_masked_locally('pod-mesh-runtime') is True
+    assert ctl.is_unit_persistent_masked_locally('pod-mesh-runtime') is False
+
+    pod = _pod('pod-mesh-persist', POD_V6, masked=True, persistent_masked=True)
+    rules_ready = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.READY),
+        ]
+    )
+    p_ready = ctl.compute_reconcile_plan(
+        N0,
+        CLUSTER,
+        rules_ready,
+        [pod],
+        ctl.ReconcilerState(),
+        1_000,
+        ctl.TimingConfig(),
+        veto_kinds={},
+        active_units=set(),
+    )
+    assert p_ready.auto_unevict_units == []
+    p_vk_health = ctl.compute_reconcile_plan(
+        N0,
+        CLUSTER,
+        rules_ready,
+        [pod],
+        ctl.ReconcilerState(),
+        1_000,
+        ctl.TimingConfig(),
+        veto_kinds={'pod-mesh-persist': 'health'},
+        active_units=set(),
+    )
+    assert p_vk_health.auto_unevict_units == []
+
+
+def test_explicit_sticky_veto_never_auto_unevicts_on_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f'POD_MESH_SELF_V6={N0}', f'POD_MESH_NODES={N0},{N1},{N2}'],
+    )
+    pod = _pod('pod-mesh-app', POD_V6, masked=True, persistent_masked=False)
+    rules_ready = (
+        _base_hosts([N0, N1, N2])
+        + _eligible(POD_V6, [N1, N2])
+        + [
+            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.READY),
+        ]
+    )
+    p_sticky = ctl.compute_reconcile_plan(
+        N0,
+        CLUSTER,
+        rules_ready,
+        [pod],
+        ctl.ReconcilerState(),
+        1_000,
+        ctl.TimingConfig(),
+        veto_kinds={'pod-mesh-app': 'sticky'},
+        active_units=set(),
+    )
+    assert p_sticky.auto_unevict_units == []
+
+
+def test_pod_runtime_cleanup_network_noop_in_init_net():
+    repo_root = Path(__file__).resolve().parent.parent
+    pod_runtime = repo_root / 'host/usr/lib/systemd/pod-runtime'
+    defaults_conf = repo_root / 'host/etc/systemd/system/pod-.service.d/10-defaults.conf'
+    assert 'ExecStopPost=-/usr/lib/systemd/pod-runtime cleanup-network' in defaults_conf.read_text()
+    proc = subprocess.run(
+        ['/bin/sh', str(pod_runtime), 'cleanup-network'],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == ''

@@ -26,6 +26,7 @@ Subcommands:
   exec <app> <cmd> [args...]        Run a command inside a Stage 2 container
   enter                             Enter a Stage 2 container shell (pw_shell)
   stage2-post <app>                 Stamp Stage 2 UTS hostname
+  cleanup-network                   Delete 802.1Q VLAN interfaces inside private pod netns
   mesh-bootstrap                    Bootstrap MP-BGP SAFI 133 mesh units/sockets
   mesh-speak                        Run SAFI 133 BGP speaker (systemd socket)
   mesh-bmp                          Run FRR BMP solver consumer (systemd socket)
@@ -619,6 +620,22 @@ EOF
 
 # ---- Host network setup ----
 
+cleanup_pod_vlans() {
+    _self_ns="$(readlink /proc/self/ns/net 2>/dev/null || true)"
+    _init_ns="$(readlink /proc/1/ns/net 2>/dev/null || true)"
+    if [ -z "$_self_ns" ] || [ -z "$_init_ns" ] || [ "$_self_ns" = "$_init_ns" ]; then
+        return 0
+    fi
+    for _dev in $(ip -o link show type vlan 2>/dev/null | cut -d: -f2 | cut -d@ -f1); do
+        [ -n "$_dev" ] || continue
+        ip link del "$_dev" 2>/dev/null || true
+    done
+}
+
+cmd_cleanup_network() {
+    cleanup_pod_vlans
+}
+
 create_pod_vlan() {
     _cv_master="$1"
     _cv_ifname="$2"
@@ -629,24 +646,20 @@ create_pod_vlan() {
         rm -f "$_v_err"
         return 0
     fi
-    if ! timeout 3 nsenter --net=/proc/1/ns/net ip monitor link </dev/null 2>/dev/null | {
-        while IFS= read -r _ev; do
-            if nsenter --net=/proc/1/ns/net \
-                ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
-                exit 0
-            fi
-        done
+    _cv_i=0
+    while [ "$_cv_i" -lt 30 ]; do
+        sleep 0.1
         if nsenter --net=/proc/1/ns/net \
             ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
-            exit 0
+            rm -f "$_v_err"
+            return 0
         fi
-        exit 1
-    }; then
-        cat "$_v_err" >&2 || true
-        rm -f "$_v_err"
-        exit 1
-    fi
+        _cv_i=$((_cv_i + 1))
+    done
+    cat "$_v_err" >&2 || true
     rm -f "$_v_err"
+    cleanup_pod_vlans
+    exit 1
 }
 
 setup_network() {
@@ -1128,6 +1141,7 @@ Conflicts=shutdown.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/sh /etc/systemd/system/pod-net-setup.sh
+ExecStop=-/bin/sh -c 'for d in $(/bin/ip -o link show type vlan 2>/dev/null | cut -d: -f2 | cut -d@ -f1); do /bin/ip link del "$d" 2>/dev/null || true; done'
 EOF
             ln -sf "../pod-net-setup.service" "${UNIT_DIR}/pod-idle.target.wants/pod-net-setup.service"
         fi
@@ -3727,6 +3741,9 @@ case "$cmd" in
         ;;
     stage2-run-init)
         init_stage2_run "${1:?}" "${2:?}" 1
+        ;;
+    cleanup-network)
+        cmd_cleanup_network "$@"
         ;;
     mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-pre-withdraw|mesh-evict|mesh-unevict|mesh-health|mesh-fence-watchdog|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
         exec /usr/lib/systemd/pod-mesh-ctl "${cmd#mesh-}" "$@"
