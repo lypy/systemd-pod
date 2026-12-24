@@ -214,7 +214,6 @@ sudo /usr/lib/systemd/pod-runtime mesh-config
 
 - **`--reason voluntary` (default)**: automatically unmasks and clears the local veto as soon as another live host owns the pod (running, ready, or paused).
 - **`--reason health`**: automatically unmasks only once another live host reports the pod `READY`, preventing broken pods from bouncing between hosts.
-- **`--sticky`**: keeps the pod off this host until you run `mesh-unevict`.
 
 ```sh
 # Move the pod off this host (auto-unevicts once a peer takes ownership)
@@ -222,9 +221,6 @@ sudo /usr/lib/systemd/pod-runtime mesh-evict pod-mesh-redis
 
 # Evict for health reasons (auto-unevicts only once a peer reports READY)
 sudo /usr/lib/systemd/pod-runtime mesh-evict --reason health pod-mesh-redis
-
-# Keep the pod off this host until manually cleared
-sudo /usr/lib/systemd/pod-runtime mesh-evict --sticky pod-mesh-redis
 
 # Clear local veto, runtime mask, and failed state (does not pull the pod back)
 sudo /usr/lib/systemd/pod-runtime mesh-unevict pod-mesh-redis
@@ -269,8 +265,8 @@ sudo /usr/lib/systemd/pod-runtime mesh-sync-firewall
 
 ### Runtime versus persistent masks
 
-- `mesh-evict` creates a **runtime** mask under `/run/systemd/system/`. `mesh-unevict` (and automatic uneviction for non-sticky evictions) runs `systemctl unmask --runtime` and clears only runtime masks.
-- A **persistent** mask created with `systemctl mask <unit>` under `/etc/systemd/system/` is never cleared automatically or by `mesh-unevict`. To check which mask is present and clear a persistent mask:
+- `mesh-evict` creates a **runtime** mask under `/run/systemd/system/`. `mesh-unevict` (and automatic uneviction) runs `systemctl unmask --runtime` and clears only runtime masks.
+- A **persistent** mask created with `systemctl mask <unit>` under `/etc/systemd/system/` controls static host eligibility. It is never cleared automatically, and `mesh-unevict` refuses to proceed (leaving vetoes intact and emitting no `unveto`/`eligible`) while a persistent mask is present. To check which mask is present and clear a persistent mask:
 
 ```sh
 systemctl status pod-mesh-redis.service

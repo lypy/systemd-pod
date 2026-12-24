@@ -32,7 +32,7 @@ Subcommands:
   mesh-bmp                          Run FRR BMP solver consumer (systemd socket)
   mesh-notify <act> <target> [v6]   Send mesh state notification
   mesh-pre-withdraw <unit>          Run pre-withdraw hook for stopping mesh pod
-  mesh-evict [--sticky] [--reason health|voluntary] <unit>
+  mesh-evict [--reason health|voluntary] <unit>
                                     Veto, runtime-mask, and stop mesh pod
   mesh-unevict <unit>               Runtime-unmask and clear veto for mesh pod
   mesh-health <unit>                Run Stage 2 readiness/liveness probe for mesh pod

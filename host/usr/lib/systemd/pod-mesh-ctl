@@ -46,7 +46,7 @@ _STATE_SUBDIRS: Final[tuple[str, ...]] = (
     "waking",
 )
 _EMPTY_V6: Final[frozenset[IPv6Address]] = frozenset()
-_VETO_KINDS: Final[frozenset[str]] = frozenset({"health", "voluntary", "sticky"})
+_VETO_KINDS: Final[frozenset[str]] = frozenset({"health", "voluntary"})
 _UNCLEAN_SERVICE_RESULTS: Final[frozenset[str]] = frozenset({
     "watchdog",
     "timeout",
@@ -1983,7 +1983,7 @@ def compute_reconcile_plan(
                 ):
                     notify_actions.append(("withdraw", p.name))
 
-            # Epoch-free VETOED auto-unevict (persistent /etc mask and explicit sticky never clear)
+            # Epoch-free VETOED auto-unevict (persistent /etc mask never clears)
             vk = vk_map.get(p.name, "")
             if not vk and (p.masked or p.failed) and not p.persistent_masked:
                 vk = "health"
@@ -3224,7 +3224,7 @@ def cmd_pre_withdraw(target: str) -> None:
     _log(f"pre-withdraw hook {hook} for {unit_prefix} finished rc={res.returncode} in {elapsed:.2f}s")
 
 
-def cmd_evict(target: str, sticky: bool = False, reason: str = "voluntary") -> None:
+def cmd_evict(target: str, reason: str = "voluntary") -> None:
     reason_norm = reason.strip().lower()
     if reason_norm not in ("health", "voluntary"):
         raise ValueError(f"Invalid evict reason {reason!r}; expected health or voluntary")
@@ -3237,8 +3237,7 @@ def cmd_evict(target: str, sticky: bool = False, reason: str = "voluntary") -> N
 
     if v6:
         atomic_write_text(STATE_DIR / "vetoed" / unit_prefix, v6, mode=0o600)
-    veto_kind_val = "sticky" if sticky else reason_norm
-    atomic_write_text(STATE_DIR / "veto_kind" / unit_prefix, veto_kind_val, mode=0o600)
+    atomic_write_text(STATE_DIR / "veto_kind" / unit_prefix, reason_norm, mode=0o600)
 
     cmd_notify("veto", unit_prefix, v6)
     cmd_notify("unready", unit_prefix, v6)
@@ -3296,6 +3295,11 @@ def cmd_evict(target: str, sticky: bool = False, reason: str = "voluntary") -> N
 def cmd_unevict(target: str) -> None:
     unit_prefix = _unit_stem(target)
     svc = _unit_service(unit_prefix)
+    if is_unit_persistent_masked_locally(unit_prefix):
+        raise SystemExit(
+            f"Unit {svc} is persistently masked under /etc/systemd/system/; "
+            f"use 'systemctl unmask {svc}' to change static host eligibility"
+        )
     v6 = _resolve_unit_v6(unit_prefix)
     (STATE_DIR / "veto_kind" / unit_prefix).unlink(missing_ok=True)
     (STATE_DIR / "vetoed" / unit_prefix).unlink(missing_ok=True)
@@ -3305,6 +3309,11 @@ def cmd_unevict(target: str) -> None:
         subprocess.run(["/bin/systemctl", "daemon-reload"], check=False, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         pass
+    if is_unit_masked_locally(unit_prefix):
+        raise SystemExit(
+            f"Unit {svc} is still masked after 'systemctl unmask --runtime {svc}'; "
+            f"refusing to emit unveto/eligible"
+        )
     cmd_notify("unveto", unit_prefix, v6)
     cmd_notify("eligible", unit_prefix, v6)
 
@@ -4570,16 +4579,12 @@ def main() -> None:
         case ["pre-withdraw", target]:
             cmd_pre_withdraw(target)
         case ["evict", *rest]:
-            sticky = False
             reason = "voluntary"
             targets: list[str] = []
             i = 0
             while i < len(rest):
                 arg = rest[i]
-                if arg == "--sticky":
-                    sticky = True
-                    i += 1
-                elif arg == "--reason" and i + 1 < len(rest):
+                if arg == "--reason" and i + 1 < len(rest):
                     reason = rest[i + 1]
                     i += 2
                 elif arg.startswith("--reason="):
@@ -4593,8 +4598,8 @@ def main() -> None:
             if reason.strip().lower() not in ("health", "voluntary"):
                 sys.exit(f"Invalid --reason value: {reason!r} (expected 'health' or 'voluntary')")
             if len(targets) != 1:
-                sys.exit("Usage: pod-mesh-ctl evict [--sticky] [--reason health|voluntary] <unit>")
-            cmd_evict(targets[0], sticky=sticky, reason=reason)
+                sys.exit("Usage: pod-mesh-ctl evict [--reason health|voluntary] <unit>")
+            cmd_evict(targets[0], reason=reason)
         case ["unevict", target]:
             cmd_unevict(target)
         case ["health", target]:

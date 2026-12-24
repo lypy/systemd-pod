@@ -1154,11 +1154,10 @@ def test_admin_detail2_make_before_break_pause_and_ready_ordering(
 
 @pytest.mark.parametrize("substate", ["paused", "waking", "running", "ready"])
 @pytest.mark.parametrize(
-    "reason,sticky,expected_kind",
+    "reason,expected_kind",
     [
-        ("voluntary", False, "voluntary"),
-        ("health", False, "health"),
-        ("voluntary", True, "sticky"),
+        ("voluntary", "voluntary"),
+        ("health", "health"),
     ],
 )
 def test_admin_detail2_evict_from_all_four_substates(
@@ -1166,7 +1165,6 @@ def test_admin_detail2_evict_from_all_four_substates(
     monkeypatch: pytest.MonkeyPatch,
     substate: str,
     reason: str,
-    sticky: bool,
     expected_kind: str,
 ):
     etc_dir, _, state_dir = _setup_mesh_env(
@@ -1199,7 +1197,7 @@ def test_admin_detail2_evict_from_all_four_substates(
         )[1],
     )
 
-    ctl.cmd_evict("pod-mesh-lazy", sticky=sticky, reason=reason)
+    ctl.cmd_evict("pod-mesh-lazy", reason=reason)
 
     # Markers cleaned from all 4 sub-states; vetoed + veto_kind written
     assert not (state_dir / "paused" / "pod-mesh-lazy").exists()
@@ -1443,7 +1441,7 @@ def test_admin_detail3_needs_hold_on_loss_unowned_and_clean_withdrawal_zero_hold
     "peer_state",
     [ctl.PodWireState.OWNED_PAUSED, ctl.PodWireState.WAKING, ctl.PodWireState.OWNED_RUNNING],
 )
-def test_admin_detail4_health_veto_no_ping_pong_vs_voluntary_and_sticky(
+def test_admin_detail4_health_veto_no_ping_pong_vs_voluntary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peer_state: ctl.PodWireState
 ):
     _setup_mesh_env(
@@ -1489,20 +1487,6 @@ def test_admin_detail4_health_veto_no_ping_pong_vs_voluntary_and_sticky(
         active_units=set(),
     )
     assert p_vol.auto_unevict_units == ["pod-mesh-lazy"]
-
-    # veto_kind == "sticky": NEVER auto-unevicts!
-    p_sticky = ctl.compute_reconcile_plan(
-        N0,
-        CLUSTER,
-        rules_peer,
-        [pod_vetoed],
-        ctl.ReconcilerState(),
-        1_000,
-        timing,
-        veto_kinds={"pod-mesh-lazy": "sticky"},
-        active_units=set(),
-    )
-    assert p_sticky.auto_unevict_units == []
 
 
 def test_admin_detail4_broken_lazy_pod_all_three_hosts_terminate_without_ping_pong(
@@ -1611,7 +1595,7 @@ def test_admin_detail4_health_veto_clears_on_peer_ready_and_reconcile_once_and_c
         ]
     )
 
-    # 1. health clears once peer reaches READY; sticky STILL does not clear
+    # 1. health clears once peer reaches READY
     p_ok = ctl.compute_reconcile_plan(
         N0,
         CLUSTER,
@@ -1624,19 +1608,6 @@ def test_admin_detail4_health_veto_clears_on_peer_ready_and_reconcile_once_and_c
         active_units=set(),
     )
     assert p_ok.auto_unevict_units == ["pod-mesh-lazy"]
-
-    p_st = ctl.compute_reconcile_plan(
-        N0,
-        CLUSTER,
-        rules_peer_ready,
-        [pod_vetoed],
-        ctl.ReconcilerState(),
-        1_000,
-        ctl.TimingConfig(),
-        veto_kinds={"pod-mesh-lazy": "sticky"},
-        active_units=set(),
-    )
-    assert p_st.auto_unevict_units == []
 
     # 2. End-to-end reconcile_once unmasks, deletes veto_kind + vetoed, emits unveto + eligible
     notifies: list[tuple[str, str]] = []
@@ -1667,7 +1638,7 @@ def test_admin_detail4_health_veto_clears_on_peer_ready_and_reconcile_once_and_c
     monkeypatch.setattr(ctl, "run_health_probe", lambda *_a, **_kw: next(probe_results))
     monkeypatch.setattr(ctl, "_is_clean_idle_shutdown", lambda *_a: False)
     monkeypatch.setattr(ctl, "_sd_notify", lambda *_a: None)
-    monkeypatch.setattr(ctl, "cmd_evict", lambda u, sticky=False, reason="voluntary": evict_calls.append((u, reason)))
+    monkeypatch.setattr(ctl, "cmd_evict", lambda u, reason="voluntary": evict_calls.append((u, reason)))
 
     class _InstantEvent:
         def __init__(self) -> None:
@@ -1993,27 +1964,31 @@ def test_marshal_cluster_status_and_cli_subcommands(
     for entry in report["pods"]:
         assert "real_vip" not in entry
 
-    # CLI main() parsing for evict (--reason health|voluntary, --sticky) & fence-watchdog (--force)
+    # CLI main() parsing for evict (--reason health|voluntary) & fence-watchdog (--force)
     calls: list[tuple[Any, ...]] = []
     monkeypatch.setattr(
-        ctl, "cmd_evict", lambda t, sticky=False, reason="voluntary": calls.append(("evict", t, sticky, reason))
+        ctl, "cmd_evict", lambda t, reason="voluntary": calls.append(("evict", t, reason))
     )
     monkeypatch.setattr(ctl, "cmd_fence_watchdog", lambda force=False: calls.append(("fw", force)))
 
     monkeypatch.setattr(sys, "argv", ["pod-mesh-ctl", "evict", "--reason", "health", "pod-mesh-app"])
     ctl.main()
-    monkeypatch.setattr(sys, "argv", ["pod-mesh-ctl", "evict", "--sticky", "--reason=voluntary", "pod-mesh-app"])
+    monkeypatch.setattr(sys, "argv", ["pod-mesh-ctl", "evict", "--reason=voluntary", "pod-mesh-app"])
     ctl.main()
     monkeypatch.setattr(sys, "argv", ["pod-mesh-ctl", "fence-watchdog"])
     ctl.main()
     monkeypatch.setattr(sys, "argv", ["pod-mesh-ctl", "fence-watchdog", "--force"])
     ctl.main()
     assert calls == [
-        ("evict", "pod-mesh-app", False, "health"),
-        ("evict", "pod-mesh-app", True, "voluntary"),
+        ("evict", "pod-mesh-app", "health"),
+        ("evict", "pod-mesh-app", "voluntary"),
         ("fw", False),
         ("fw", True),
     ]
+
+    monkeypatch.setattr(sys, "argv", ["pod-mesh-ctl", "evict", "--sticky", "pod-mesh-app"])
+    with pytest.raises(SystemExit, match="Unknown evict option: --sticky"):
+        ctl.main()
 
     monkeypatch.setattr(sys, "argv", ["pod-mesh-ctl", "evict", "--reason", "bogus", "pod-mesh-app"])
     with pytest.raises(SystemExit, match="Invalid --reason"):
@@ -2189,7 +2164,7 @@ def test_regression_pod_runtime_mesh_enabled_all_topology_vars_and_usage(
     env_key: str, expected: str
 ):
     rt_text = RUNTIME_PATH.read_text(encoding="utf-8")
-    assert "mesh-evict [--sticky] [--reason health|voluntary] <unit>" in rt_text
+    assert "mesh-evict [--reason health|voluntary] <unit>" in rt_text
     assert "mesh-fence-watchdog [--force]" in rt_text
 
     # Extract and execute the exact MESH_ENABLED shell guard from pod-runtime
@@ -2355,35 +2330,72 @@ def test_persistent_mask_without_veto_kind_never_auto_unevicts(
     assert p_vk_health.auto_unevict_units == []
 
 
-def test_explicit_sticky_veto_never_auto_unevicts_on_ready(
+def test_cmd_unevict_refuses_persistent_mask_and_still_masked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    etc_dir, run_dir, state_dir = _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    assert ctl._VETO_KINDS == frozenset({"health", "voluntary"})
+    ctl._ensure_state_dirs()
+
+    # 1. Persistent /etc mask refuses BEFORE unlinking state or calling systemctl/notify
+    (etc_dir / "pod-mesh-app.service").symlink_to("/dev/null")
+    (state_dir / "veto_kind" / "pod-mesh-app").write_text("voluntary", encoding="utf-8")
+    (state_dir / "vetoed" / "pod-mesh-app").write_text(str(POD_V6), encoding="utf-8")
+
+    notifies: list[tuple[str, str, str]] = []
+    subprocs: list[list[str]] = []
+    monkeypatch.setattr(ctl, "cmd_notify", lambda act, u, v6="": notifies.append((act, u, v6)))
+    monkeypatch.setattr(
+        ctl.subprocess,
+        "run",
+        lambda cmd, **_kw: (
+            subprocs.append(cmd),
+            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )[1],
+    )
+
+    with pytest.raises(SystemExit, match="persistently masked under /etc/systemd/system/"):
+        ctl.cmd_unevict("pod-mesh-app")
+    assert (state_dir / "veto_kind" / "pod-mesh-app").exists()
+    assert (state_dir / "vetoed" / "pod-mesh-app").exists()
+    assert notifies == []
+    assert subprocs == []
+
+    # 2. Runtime mask that remains masked after unmask --runtime refuses to emit unveto/eligible
+    (etc_dir / "pod-mesh-app.service").unlink()
+    _write_lazy_pod_unit(tmp_path / "usr", "pod-mesh-app", POD_V6, wake_vips=f"{POD_V6}/128")
+    (run_dir / "pod-mesh-app.service").symlink_to("/dev/null")
+
+    with pytest.raises(SystemExit, match="still masked"):
+        ctl.cmd_unevict("pod-mesh-app")
+    assert notifies == []
+    assert any(c == ["/bin/systemctl", "unmask", "--runtime", "pod-mesh-app.service"] for c in subprocs)
+
+    # 3. Clean runtime-masked unit unmasks and emits unveto + eligible
+    (run_dir / "pod-mesh-app.service").unlink()
+    (state_dir / "veto_kind" / "pod-mesh-app").write_text("voluntary", encoding="utf-8")
+    (state_dir / "vetoed" / "pod-mesh-app").write_text(str(POD_V6), encoding="utf-8")
+    ctl.cmd_unevict("pod-mesh-app")
+    assert not (state_dir / "veto_kind" / "pod-mesh-app").exists()
+    assert not (state_dir / "vetoed" / "pod-mesh-app").exists()
+    assert [(a, u) for a, u, _ in notifies] == [
+        ("unveto", "pod-mesh-app"),
+        ("eligible", "pod-mesh-app"),
+    ]
+
+
+def test_cmd_evict_rejects_invalid_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _setup_mesh_env(
         tmp_path,
         monkeypatch,
-        [f'POD_MESH_SELF_V6={N0}', f'POD_MESH_NODES={N0},{N1},{N2}'],
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
     )
-    pod = _pod('pod-mesh-app', POD_V6, masked=True, persistent_masked=False)
-    rules_ready = (
-        _base_hosts([N0, N1, N2])
-        + _eligible(POD_V6, [N1, N2])
-        + [
-            _pod_rule(POD_V6, N0, ctl.PodWireState.VETOED),
-            _pod_rule(POD_V6, N1, ctl.PodWireState.READY),
-        ]
-    )
-    p_sticky = ctl.compute_reconcile_plan(
-        N0,
-        CLUSTER,
-        rules_ready,
-        [pod],
-        ctl.ReconcilerState(),
-        1_000,
-        ctl.TimingConfig(),
-        veto_kinds={'pod-mesh-app': 'sticky'},
-        active_units=set(),
-    )
-    assert p_sticky.auto_unevict_units == []
+    with pytest.raises(ValueError, match="Invalid evict reason"):
+        ctl.cmd_evict("pod-mesh-app", reason="sticky")
 
 
 def test_pod_runtime_cleanup_network_noop_in_init_net():

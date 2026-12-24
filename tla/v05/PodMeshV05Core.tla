@@ -60,12 +60,11 @@
 (*      - Fencing inequality:                                              *)
 (*          DETECT_LAG + Max(LEASE_TICKS, WATCHDOG_TICKS) + FENCE_TICKS    *)
 (*            < TAKEOVER_HOLD                                              *)
-(*   6. Epochless Veto Kinds (HEALTH vs VOLUNTARY vs STICKY):              *)
+(*   6. Epochless Veto Kinds (HEALTH vs VOLUNTARY):                        *)
 (*      - Wire advertises VETOED (zero epochs); local vetoKind distinguishes*)
-(*        "HEALTH" (runtime mask; clears ONLY when a peer reaches READY),  *)
-(*        "VOLUNTARY" (runtime mask; clears on any peer OWNED sub-state),  *)
-(*        and "STICKY" (persistent /etc mask; survives reboot and never    *)
-(*        auto-unevicts).                                                  *)
+(*        "HEALTH" (runtime mask; clears ONLY when a peer reaches READY)   *)
+(*        and "VOLUNTARY" (runtime mask; clears on any peer OWNED          *)
+(*        sub-state).                                                      *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -88,7 +87,6 @@ CONSTANTS
     ALLOW_RECONCILER_HANG,           \* TRUE: inject mesh-bmp reconciler hang faults
     ALLOW_BMP_CRASH,                 \* TRUE: inject mesh-bmp daemon crash faults
     ALLOW_HEALTH_FAIL,               \* TRUE: inject container health failure (mesh-stepdown@)
-    ALLOW_STICKY_VETO,               \* TRUE: inject persistent /etc mask (STICKY veto)
     POD_ALWAYS_UNHEALTHY,            \* TRUE: broken pod never reaches READY (tests no ping-pong)
     MAX_FAULTS,                      \* Fault budget (partitions, crashes, hangs, bmp, health)
     MAX_DRAINS,                      \* Voluntary drain + voluntary evict budget
@@ -115,7 +113,6 @@ ASSUME /\ Hosts # {}
        /\ ALLOW_RECONCILER_HANG \in BOOLEAN
        /\ ALLOW_BMP_CRASH \in BOOLEAN
        /\ ALLOW_HEALTH_FAIL \in BOOLEAN
-       /\ ALLOW_STICKY_VETO \in BOOLEAN
        /\ POD_ALWAYS_UNHEALTHY \in BOOLEAN
        /\ MAX_FAULTS \in Int /\ MAX_FAULTS >= 0
        /\ MAX_DRAINS \in Int /\ MAX_DRAINS >= 0
@@ -158,7 +155,7 @@ AllPhases             == {
 OwnedPhases           == {PH_PAUSED, PH_WAKING, PH_RUNNING, PH_READY}
 ActiveContainerPhases == {PH_WAKING, PH_RUNNING, PH_READY, PH_STOPPING, PH_FENCING}
 
-VetoKinds == {"NONE", "HEALTH", "VOLUNTARY", "STICKY"}
+VetoKinds == {"NONE", "HEALTH", "VOLUNTARY"}
 
 \* Combined fencing deadlines
 LeaseDeadline    == DETECT_LAG + LEASE_TICKS
@@ -223,7 +220,7 @@ VARIABLES
 
     \* Local execution, wake route (table 196), drain & epochless veto state
     drained,          \* [Hosts -> BOOLEAN]
-    vetoKind,         \* [Hosts -> VetoKinds] ("NONE" | "HEALTH" | "VOLUNTARY" | "STICKY")
+    vetoKind,         \* [Hosts -> VetoKinds] ("NONE" | "HEALTH" | "VOLUNTARY")
     failedSinceReady, \* [Hosts -> BOOLEAN] ghost tracker for HealthVetoNoPingPong
     localPhase,       \* [Hosts -> AllPhases]
     hasWakeRoute,     \* [Hosts -> BOOLEAN] kernel table 196 -> pod-wake0/NFLOG
@@ -835,47 +832,6 @@ VoluntaryEvict(h) ==
                    advHost, ribHost, drained, failedSinceReady,
                    quorumActive, leaseTimer, watchdogTimer, fenceTimer, inHold, holdTimer>>
 
-\* Persistent /etc mask (STICKY): survives HostCrash/HostRecover and never auto-unevicts.
-StickyEvict(h) ==
-    /\ ALLOW_STICKY_VETO
-    /\ drainCount < MAX_DRAINS
-    /\ alive[h] /\ bmpAlive[h] /\ ~reconcilerHung[h]
-    /\ ~drained[h]
-    /\ vetoKind[h] # "STICKY"
-    /\ localPhase[h] \in {PH_STOPPED, PH_PAUSED, PH_WAKING, PH_RUNNING, PH_READY}
-    /\ LET isPaused    == localPhase[h] = PH_PAUSED
-           isWaking    == localPhase[h] = PH_WAKING
-           skipMidWake == isWaking /\ ~CLEAN_MIDWAKE_CANCEL
-           isStoppable == (isWaking /\ CLEAN_MIDWAKE_CANCEL)
-                          \/ localPhase[h] \in {PH_RUNNING, PH_READY}
-           newPhase    == IF isPaused THEN PH_STOPPED
-                          ELSE IF isStoppable THEN PH_STOPPING
-                          ELSE localPhase[h]
-           newW        == IF skipMidWake THEN advPod[h]
-                          ELSE IF isStoppable THEN W_OWNED_RUNNING
-                          ELSE W_VETOED
-           newWakeV    == IF skipMidWake THEN advWakeVip[h] ELSE FALSE
-           newWakeR    == IF skipMidWake THEN hasWakeRoute[h] ELSE FALSE
-           newAdvP     == [advPod     EXCEPT ![h] = newW]
-           newRibP     == [ribPod     EXCEPT ![h][h] = newW]
-           newAdvW     == [advWakeVip EXCEPT ![h] = newWakeV]
-           newRibW     == [ribWakeVip EXCEPT ![h][h] = newWakeV]
-       IN /\ vetoKind'         = [vetoKind         EXCEPT ![h] = "STICKY"]
-          /\ failedSinceReady' = [failedSinceReady EXCEPT ![h] = FALSE]
-          /\ localPhase'       = [localPhase       EXCEPT ![h] = newPhase]
-          /\ hasWakeRoute'     = [hasWakeRoute     EXCEPT ![h] = newWakeR]
-          /\ idleExiting'      = [idleExiting      EXCEPT ![h] = FALSE]
-          /\ advPod'           = newAdvP
-          /\ ribPod'           = newRibP
-          /\ advWakeVip'       = newAdvW
-          /\ ribWakeVip'       = newRibW
-          /\ dirtyAge'         = CleanDirtyAge(ribHost, newRibP, newRibW,
-                                               advHost, newAdvP, newAdvW, reachable)
-          /\ settleTimer'      = [settleTimer      EXCEPT ![h] = 0]
-          /\ drainCount'       = drainCount + 1
-    /\ UNCHANGED <<alive, bmpAlive, reconcilerHung, reachable, isolated, faultCount, wakeCount,
-                   advHost, ribHost, drained,
-                   quorumActive, leaseTimer, watchdogTimer, fenceTimer, inHold, holdTimer>>
 
 \* Health failure (mesh-stepdown@) on WAKING / RUNNING / READY -> HEALTH veto
 PodHealthFail(h) ==
@@ -1054,7 +1010,7 @@ HostCrash(h) ==
            newRibW   == [o \in Hosts |-> [s \in Hosts |->
                            IF s \in newReach[o] THEN ribWakeVip[o][s] ELSE FALSE]]
            newDr     == [drained    EXCEPT ![h] = FALSE]
-           newVK     == [vetoKind   EXCEPT ![h] = IF vetoKind[h] = "STICKY" THEN "STICKY" ELSE "NONE"]
+           newVK     == [vetoKind   EXCEPT ![h] = "NONE"]
            newLP     == [localPhase EXCEPT ![h] = PH_STOPPED]
            newInHold == [o \in Hosts |->
                            IF o = h THEN FALSE
@@ -1105,7 +1061,7 @@ HostRecover(h) ==
                            IF x = h THEN livePeers
                            ELSE IF alive[x] /\ x \in livePeers THEN reachable[x] \cup {h}
                            ELSE reachable[x]]
-           newW      == IF vetoKind[h] = "STICKY" THEN W_VETOED ELSE W_NONE
+           newW      == W_NONE
            newAdvH   == [advHost EXCEPT ![h] = HOST_READY]
            newAdvP   == [advPod  EXCEPT ![h] = newW]
            newRibH   == [ribHost    EXCEPT ![h] = [s \in Hosts |-> IF s = h THEN HOST_READY ELSE HOST_NONE]]
@@ -1361,8 +1317,7 @@ QuiescentDone ==
     /\ \A x, y \in Hosts : y \in reachable[x]
     /\ ClusterConverged
     /\ ( (\E h \in Hosts : localPhase[h] \in {PH_PAUSED, PH_READY})
-         \/ (POD_ALWAYS_UNHEALTHY /\ \A h \in Hosts : vetoKind[h] = "HEALTH")
-         \/ (ALLOW_STICKY_VETO /\ \A h \in Hosts : vetoKind[h] = "STICKY") )
+         \/ (POD_ALWAYS_UNHEALTHY /\ \A h \in Hosts : vetoKind[h] = "HEALTH") )
     /\ UNCHANGED vars
 
 \* -------------------------------------------------------------------------
@@ -1385,7 +1340,6 @@ Next ==
          \/ DrainHost(h)
          \/ UndrainHost(h)
          \/ VoluntaryEvict(h)
-         \/ StickyEvict(h)
          \/ PodHealthFail(h)
          \/ AutoUnevict(h)
          \/ HostCrash(h)
@@ -1534,15 +1488,6 @@ HealthVetoNoPingPong ==
             /\ localPhase[h] \notin OwnedPhases
             /\ settleTimer[h] = 0
 
-\* Persistent /etc mask (STICKY) never owns a pod or settles (once not stopping/fencing)
-StickyVetoNeverOwned ==
-    \A h \in Hosts :
-        (vetoKind[h] = "STICKY" /\ localPhase[h] \notin {PH_STOPPING, PH_FENCING})
-        => /\ localPhase[h] = PH_STOPPED
-           /\ advPod[h] \notin OwnedWireStates
-           /\ settleTimer[h] = 0
-           /\ ~advWakeVip[h]
-           /\ ~hasWakeRoute[h]
 
 \* -------------------------------------------------------------------------
 \* Action & Liveness Temporal Properties
@@ -1566,11 +1511,6 @@ MakeBeforeBreakReadyToPaused ==
           => (advWakeVip[h] /\ hasWakeRoute[h] /\ advWakeVip'[h] /\ hasWakeRoute'[h])
       ]_vars
 
-\* Persistent /etc mask (STICKY) survives crash/recover and never auto-unevicts
-StickyVetoNeverAutoUnevicts ==
-    [][ \A h \in Hosts :
-          vetoKind[h] = "STICKY" => vetoKind'[h] = "STICKY"
-      ]_vars
 
 \* No pre-emption: a healthy sole owner with quorum is NEVER evicted by peer rejoins
 NoPreemptionOnRejoin ==

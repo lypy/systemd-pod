@@ -205,8 +205,8 @@ In `[X-Pod]` unit sections, pod-level keys must appear before the first `App=` l
 | `pod-runtime mesh-bootstrap` | Generate runtime mesh `systemd` units under `/run/systemd/system/`, sync firewall rules, and start the mesh sockets and reconciler |
 | `pod-runtime mesh-status [--json|-j]` | Display cluster quorum, host headroom, pod ownership, and timer safety status |
 | `pod-runtime mesh-config` | Print resolved local cluster configuration and timer safety flags as JSON |
-| `pod-runtime mesh-evict [--sticky] [--reason health|voluntary] <unit>` | Veto, flush wake routes, stop, and runtime-mask `<unit>` on the local host (default `--reason voluntary`) |
-| `pod-runtime mesh-unevict <unit>` | Runtime-unmask `<unit>`, reset failed state, and clear its local veto |
+| `pod-runtime mesh-evict [--reason health|voluntary] <unit>` | Veto, flush wake routes, stop, and runtime-mask `<unit>` on the local host (default `--reason voluntary`) |
+| `pod-runtime mesh-unevict <unit>` | Runtime-unmask `<unit>`, reset failed state, and clear its local veto (refuses persistently `/etc`-masked units) |
 | `pod-runtime mesh-notify <action> <target> [v6]` | Send a cluster or local state notification (for example `drain-node local`, `undrain-node local`, `stop-cluster`, `start-cluster`, `wake`) |
 | `pod-runtime mesh-reload-frr [--test]` | Compose runtime FRR configuration and validate (`--test`) or reload it inside `pod-bgp.service` |
 | `pod-runtime mesh-compose-frr [--src <dir>] [--dst <dir>]` | Compose runtime FRR configuration with mesh peering into `/run/systemd-pod-mesh-frr` (or `--dst`) |
