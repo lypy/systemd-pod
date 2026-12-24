@@ -1,13 +1,13 @@
 # systemd-pod
 
-`systemd-pod` runs OCI containers and multi-container pods as native `systemd` services on top of `systemd-nspawn` (`systemd` 252+). There is no separate container daemon: you start, stop, inspect, and read logs from pods with `systemctl`, `machinectl`, and `journalctl`.
+`systemd-pod` runs OCI containers and multi-container pods as native `systemd` services on top of `systemd-nspawn` (`systemd` 252+). There is no separate container daemon: start, stop, inspect, and read logs from pods with `systemctl`, `machinectl`, and `journalctl`.
 
 ## Installation
 
-Download the `.deb` (Debian or Ubuntu) or `.rpm` (Fedora or RHEL-compatible) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases):
+Download the `.deb` (Debian or Ubuntu) or `.rpm` (Fedora or RHEL-compatible) package from [GitHub Releases](https://github.com/lypy/systemd-pod/releases), or build the Arch Linux package from `packaging/arch/PKGBUILD`.
 
 ```sh
-# Debian / Ubuntu (replace <version> with the release tag without leading 'v', for example 0.5.0)
+# Debian / Ubuntu (replace <version> with the release tag without leading 'v')
 curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/systemd-pod_<version>_all.deb"
 sudo apt-get update
 sudo apt-get install -y "./systemd-pod_<version>_all.deb"
@@ -19,11 +19,19 @@ curl -fsSLO "https://github.com/lypy/systemd-pod/releases/download/v<version>/sy
 sudo dnf install -y "./systemd-pod-<version>-1.noarch.rpm"
 ```
 
-Optional tools (`skopeo`, `umoci`, `jq`, `mmdebstrap` or `debootstrap`, and `python3`) are listed as package `Recommends`. Reserve the `pod-*.service` unit prefix on the host for container pods. See [docs/reference.md](docs/reference.md#manual-installation) for manual installation from git.
+```sh
+# Arch Linux (from a git checkout)
+cd packaging/arch
+makepkg -si
+```
+
+Required host tools are installed automatically by the package (`systemd` / `systemd-container` 252+, `attr`, `e2fsprogs`, `iproute2`, `util-linux`, `awk`, `coreutils`, `findutils`, `sed`, and `procps`). Optional tools are listed as package recommends or optdepends: `skopeo`, `umoci`, and `jq` (for `pod-runtime import`), `mmdebstrap` or `debootstrap` (for `pod-runtime init-stage1`), and `python3` (for `pod-mesh-ctl` clustering).
+
+Reserve the `pod-*.service` unit prefix on the host for container pods. See [docs/reference.md](docs/reference.md#manual-installation) for manual installation from git.
 
 ## Quickstart
 
-1. Build the base runtime image once:
+1. Build the base Stage 1 runtime image once:
 
 ```sh
 sudo /usr/lib/systemd/pod-runtime init-stage1
@@ -43,7 +51,7 @@ sudo systemd-run -u pod-nginx $(/usr/lib/systemd/pod-runtime execute \
   --publish=8080:8080 nginx-unpriv-alpine)
 ```
 
-4. Test the service, view its logs, and stop it:
+4. Test the service, read its logs, and stop it:
 
 ```sh
 curl -fsS http://127.0.0.1:8080
@@ -53,7 +61,7 @@ sudo systemctl stop pod-nginx.service
 
 ## Persistent pods
 
-Define long-running pods as standard `systemd` unit files named `pod-<name>.service`. All containers in the same pod share a network and any declared pod volumes.
+Define long-running pods as standard `systemd` unit files named `pod-<name>.service`. Containers inside the same pod share a network namespace and any declared pod volumes.
 
 ```ini
 # /etc/systemd/system/pod-web.service
@@ -86,7 +94,7 @@ Memory=128M
 Mount=volume=shared,target=/run/shared
 ```
 
-Import the `redis-alpine` image if it is not present yet, then enable and start the unit like any other `systemd` service:
+Import the `redis-alpine` image if it is not yet present, then enable and start the unit:
 
 ```sh
 sudo /usr/lib/systemd/pod-runtime import \
@@ -99,8 +107,6 @@ sudo systemctl enable --now pod-web.service
 Every `[X-Pod]` key has an equivalent CLI flag on `pod-runtime execute`. See [docs/reference.md](docs/reference.md) for the complete option list.
 
 ## Everyday commands
-
-Manage running pods and local images with standard `systemd` tools and `pod-runtime` subcommands:
 
 ```sh
 # List running pods and local images
@@ -121,24 +127,17 @@ sudo machinectl shell stage1@pod-web
 sudo systemd-run -M pod-web -q --collect --pipe --wait \
   pod-exec redis redis-cli ping
 
-# Inspect stored image metadata and clean up unused image versions
+# Inspect stored image metadata and prune unused image versions
 sudo /usr/lib/systemd/pod-runtime inspect nginx-unpriv-alpine
 sudo /usr/lib/systemd/pod-runtime gc --status
 sudo /usr/lib/systemd/pod-runtime gc --dry-run
 sudo /usr/lib/systemd/pod-runtime gc
 ```
 
-## Capabilities and further reading
+## Further reading
 
-- **Networking and port publishing**: use host networking, private network namespaces with TCP `Publish=` forwarding, 802.1Q VLAN interfaces, or custom in-pod `systemd-networkd` configuration.
-- **Security and isolation**: choose between `baseline`, `hardened`, and `strict` presets, read-only root filesystems (with OCI `VOLUME` directories kept writable), and unprivileged UID mapping (`UserNS=pick`).
-- **Registry-free local images**: seal any local root filesystem directory straight into the image store with `pod-runtime seal`.
-- **Multi-host failover**: optional deterministic BGP clustering (`pod-mesh-ctl`) provides automatic failover across three or more hosts with no external database, alongside clean planned handovers and on-demand sleeping pods that wake on incoming traffic.
-
-| Document | When to read it |
+| Document | Contents |
 | --- | --- |
-| [docs/reference.md](docs/reference.md) | Looking up `[X-Pod]` keys, `pod-runtime` CLI commands and flags, manual installation from git, or custom Stage 1 image builds |
-| [docs/architecture.md](docs/architecture.md) | Understanding the three-stage pod lifecycle, image store layout, security presets, port publishing, and container logging |
-| [docs/clustering.md](docs/clustering.md) | Setting up multi-host failover across three or more hosts, moving or draining workloads, configuring sleeping pods, and running day-2 cluster operations |
-| [docs/clustering-protocol.md](docs/clustering-protocol.md) | Diving into the BGP failover protocol, route reflection, fencing rules, `POD_MESH_*` environment variables, and generated cluster units |
-| [tla/v05/README.md](tla/v05/README.md) | Reviewing the `0.5.0` TLA+ protocol specifications and TLC verification suite (see [tla/v04/README.md](tla/v04/README.md) for the `0.4.2` suite) |
+| [docs/reference.md](docs/reference.md) | Manual installation from git, image build and `seal`/`import`/`gc` commands, `[X-Pod]` and CLI reference, networking, security presets, mounts, logging, and `mesh-*` command summary |
+| [docs/clustering.md](docs/clustering.md) | Multi-host failover installation, route-reflector setup, `POD_MESH_*` configuration reference, anti-affinity, sleeping pods, health probes, day-2 operations, and troubleshooting |
+| [tla/v05/README.md](tla/v05/README.md) | TLA+ protocol specifications and TLC verification suite |
