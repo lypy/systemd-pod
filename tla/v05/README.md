@@ -2,7 +2,7 @@
 
 Formal specification and exhaustive TLC verification suite for the `v0.5.0` anchorless deterministic clustering protocol:
 
-- [`PodMeshV05Core.tla`](PodMeshV05Core.tla) (`1,553` lines): single-pod socket-activated lifecycle, facts-only SAFI 133 signaling, pure local silent `SETTLE_TICKS`, unconditional `WatchdogSec` / `mesh-bmp` local fencing, `NeedsHoldOnLoss` uniform hold-down, core route reflection versus lateral split, and epochless veto kinds (`HEALTH`, `VOLUNTARY`).
+- [`PodMeshV05Core.tla`](PodMeshV05Core.tla) (`1,553` lines): single-pod socket-activated lifecycle, facts-only SAFI 133 signalling, pure local silent `SETTLE_TICKS`, unconditional `WatchdogSec` / `mesh-bmp` local fencing, `NeedsHoldOnLoss` uniform hold-down, core route reflection versus lateral split, and epochless veto kinds (`HEALTH`, `VOLUNTARY`).
 - [`PodMeshV05MultiPod.tla`](PodMeshV05MultiPod.tla) (`1,119` lines): priority-ordered sequential multi-pod placement, symmetric `Conflicts=` anti-affinity, RAM/CPU capacity headroom, non-trivial `InstalledOn` eligibility, no-pre-emption on rejoin and capacity jitter, and dynamic host join auto-levelling.
 
 Both specifications are self-contained (`EXTENDS Integers, FiniteSets` only) and embed the `HostBetter` / `BestHost` fractional-headroom comparator from [`../PodMeshCommon.tla`](../PodMeshCommon.tla).
@@ -16,7 +16,7 @@ Every host publishes factual local metadata over BGP and independently computes 
 1. **Facts-only SAFI 133 fabric with core route reflection (`USE_CORE_RR`)**:
    - Compute hosts peer with dual core switches (`cr-00`/`cr-01`) reflecting SAFI 133 (`HOST_CAPACITY` / drained flag and factual pod states `{NONE, OWNED_PAUSED, WAKING, OWNED_RUNNING, READY, VETOED}`) with BGP Graceful Restart disabled.
    - Simple majority quorum (`2 * |visible| > |Hosts|`) with flat host membership and zero anchors, zero ballot epochs, zero `CLAIM_GRANT` / `W_CLAIMING` wire states, and zero boot cooldowns.
-   - Core route reflection eliminates non-transitive lateral splits structurally (`Neg_V05_NonTransitiveSplitWithoutRR.cfg`). Direct peer (`ALLOW_LATERAL_SPLIT`) support remains modeled for adversarial boundary testing.
+   - Core route reflection eliminates non-transitive lateral splits structurally (`Neg_V05_NonTransitiveSplitWithoutRR.cfg`). Direct peer (`ALLOW_LATERAL_SPLIT`) support remains modelled for adversarial boundary testing.
 2. **Pure local silent settle (`SETTLE_TICKS > 2 * PROP_DELAY`)**:
    - When deterministic `place()` continuously selects `self`, a host advances a purely local `settleTimer` with zero BGP churn. Any observed fact change where `place()` no longer selects `self` resets `settleTimer := 0` synchronously (`SilentSettleContinuity`).
    - Once `settleTimer = SETTLE_TICKS`, the host promotes directly from `W_NONE` to `W_OWNED_PAUSED` (lazy) or `W_OWNED_RUNNING` (active).
@@ -50,7 +50,7 @@ Every host publishes factual local metadata over BGP and independently computes 
 
 ## 2. Reproducible Verification
 
-Verified inside an ephemeral overlay container over `builder-amd64-v3` using OpenJDK headless, `tla2tools.jar` (`tlaplus/tlaplus` latest release), SANY, and TLC (`-workers 4 -deadlock -Xmx4g`, `CHECK_DEADLOCK TRUE`, zero state-space `CONSTRAINT`).
+Verified inside an ephemeral overlay container over `builder-amd64-v3` using OpenJDK headless, `tla2tools.jar` (`tlaplus/tlaplus` latest release), SANY, and TLC (`-workers 4 -Xmx4g`, `CHECK_DEADLOCK TRUE`, zero state-space `CONSTRAINT`).
 
 ```bash
 cd systemd-pod/tla

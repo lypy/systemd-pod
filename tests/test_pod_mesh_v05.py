@@ -1230,7 +1230,9 @@ def test_admin_detail2_drain_node_from_paused_and_mid_waking(
     _write_lazy_pod_unit(etc_dir, "pod-mesh-waking", wake_v6, wake_vips=f"{wake_v6}/128")
     ctl._ensure_state_dirs()
     (state_dir / "paused" / "pod-mesh-paused").write_text(str(POD_V6), encoding="utf-8")
+    (state_dir / "ready" / "pod-mesh-paused").write_text(str(POD_V6), encoding="utf-8")
     (state_dir / "waking" / "pod-mesh-waking").write_text(str(wake_v6), encoding="utf-8")
+    (state_dir / "ready" / "pod-mesh-waking").write_text(str(wake_v6), encoding="utf-8")
 
     events: list[str] = []
     monkeypatch.setattr(
@@ -1255,12 +1257,14 @@ def test_admin_detail2_drain_node_from_paused_and_mid_waking(
     assert "routes:False:pod-mesh-paused" in events
     assert "routes:False:pod-mesh-waking" in events
     assert "dgram:drain-node local" in events
+    assert "fw" in events
+    assert not (state_dir / "ready" / "pod-mesh-paused").exists()
+    assert (state_dir / "ready" / "pod-mesh-waking").exists()
     assert f"dgram:withdraw pod-mesh-paused {POD_V6}" in events
-    assert f"dgram:withdraw pod-mesh-waking {wake_v6}" in events
+    assert not any(e.startswith("dgram:withdraw pod-mesh-waking") for e in events)
 
     drain_idx = events.index("dgram:drain-node local")
     assert drain_idx < events.index(f"dgram:withdraw pod-mesh-paused {POD_V6}")
-    assert drain_idx < events.index(f"dgram:withdraw pod-mesh-waking {wake_v6}")
     assert not any(e.startswith("subproc:/bin/systemctl stop ") for e in events)
     assert not any(e.startswith("subproc:/bin/systemctl kill ") for e in events)
 
@@ -2768,3 +2772,216 @@ def test_bmp_hardening_fd3_pre_withdraw_timeout_fence_flush_and_consume_bool(
     buf.extend(peer_up)
     assert ctl.consume_bmp_events(buf) is True
     assert len(buf) == 0
+
+
+def test_drain_node_dual_marker_and_reconcile_once_defers_withdraw_after_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    etc_dir, _, state_dir = _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"],
+    )
+    wake_v6 = IPv6Address("2001:db8:30::52")
+    _write_lazy_pod_unit(etc_dir, "pod-mesh-dual", wake_v6, wake_vips=f"{wake_v6}/128")
+    ctl._ensure_state_dirs()
+    (state_dir / "waking" / "pod-mesh-dual").write_text(str(wake_v6), encoding="utf-8")
+    (state_dir / "paused" / "pod-mesh-dual").write_text(str(wake_v6), encoding="utf-8")
+    (state_dir / "ready" / "pod-mesh-dual").write_text(str(wake_v6), encoding="utf-8")
+
+    drain_events: list[str] = []
+    monkeypatch.setattr(
+        ctl, "_sync_pod_wake_routes", lambda meta, *, install: drain_events.append(f"routes:{install}:{meta.name}")
+    )
+    monkeypatch.setattr(ctl, "sync_wake_firewall", lambda pods=None: drain_events.append("fw"))
+    monkeypatch.setattr(ctl, "_send_notify_dgram", lambda msg: drain_events.append(f"dgram:{msg}"))
+    ctl.cmd_notify("drain-node", "local")
+
+    assert not (state_dir / "waking" / "pod-mesh-dual").exists()
+    assert not (state_dir / "paused" / "pod-mesh-dual").exists()
+    assert (state_dir / "ready" / "pod-mesh-dual").exists()
+    assert drain_events.count("routes:False:pod-mesh-dual") == 1
+    assert drain_events.count("fw") == 1
+    assert "dgram:drain-node local" in drain_events
+    assert not any(e.startswith("dgram:withdraw pod-mesh-dual") for e in drain_events)
+
+    # Case 1: reconcile_once with local_drained=True and quorum lost defers withdraw until after fence_local_pods.
+    order: list[str] = []
+    pod = ctl.PodSpec(
+        name="pod-mesh-dual",
+        v6=wake_v6,
+        weight=100,
+        startup="sleep",
+        masked=False,
+        wake_vips=(f"{wake_v6}/128",),
+    )
+    monkeypatch.setattr(ctl, "discover_all_mesh_pods", lambda: [pod])
+    monkeypatch.setattr(
+        ctl,
+        "_fetch_bgpd_outputs",
+        lambda _cfg, timeout=5.0, require_unicast=True: (
+            "",
+            [_host_ready(N0), _pod_rule(wake_v6, N0, ctl.PodWireState.WAKING)],
+        ),
+    )
+    monkeypatch.setattr(ctl, "load_local_veto_kinds", lambda: {})
+    monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: {"pod-mesh-dual"})
+    monkeypatch.setattr(ctl, "save_reconciler_state", lambda _st: None)
+    monkeypatch.setattr(
+        ctl,
+        "fence_local_pods",
+        lambda units, _budget: order.append(f"fence:{','.join(units)}"),
+    )
+    monkeypatch.setattr(
+        ctl,
+        "cmd_notify",
+        lambda act, unit_pref, explicit_v6="", *, allow_idle_pause=True: order.append(
+            f"notify:{act}:{unit_pref}:idle={allow_idle_pause}"
+        ),
+    )
+    monkeypatch.setattr(
+        ctl.subprocess,
+        "run",
+        lambda cmd, **_kw: (
+            order.append(f"subproc:{' '.join(cmd)}"),
+            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )[1],
+    )
+
+    st = ctl.ReconcilerState(quorum_active=True, raw_quorum=True, last_confirmed_quorum_ms=ctl.mono_ms())
+    ctl.reconcile_once(st)
+    assert "fence:*" in order
+    assert "notify:withdraw:pod-mesh-dual:idle=False" in order
+    assert order.index("fence:*") < order.index("notify:withdraw:pod-mesh-dual:idle=False")
+
+    # Case 2: reconcile_once with local_drained=True, quorum active, and active waking unit stops
+    # mesh-elect@.target and leaves withdraw to ExecStopPost.
+    order.clear()
+    monkeypatch.setattr(
+        ctl,
+        "_fetch_bgpd_outputs",
+        lambda _cfg, timeout=5.0, require_unicast=True: (
+            "",
+            [
+                _host_drained(N0),
+                _host_ready(N1),
+                _host_ready(N2),
+                _pod_rule(wake_v6, N0, ctl.PodWireState.WAKING),
+            ],
+        ),
+    )
+    st2 = ctl.ReconcilerState(quorum_active=True, raw_quorum=True, last_confirmed_quorum_ms=ctl.mono_ms())
+    ctl.reconcile_once(st2)
+    assert any(item.startswith("subproc:/bin/systemctl --no-block stop ") and "mesh-elect@pod-mesh-dual.target" in item.split() for item in order)
+    assert not any(item.startswith("notify:withdraw:pod-mesh-dual") for item in order)
+
+
+def test_cmd_bmp_strips_notify_socket_and_exits_cleanly_on_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import signal as _signal
+    import socket
+    import threading
+    import time as _time
+
+    _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}", "POD_MESH_BMP_LISTEN=127.0.0.1:0"],
+    )
+    fake_notify = str(tmp_path / "notify.sock")
+    monkeypatch.setenv("NOTIFY_SOCKET", fake_notify)
+    monkeypatch.setattr(ctl, "_NOTIFY_SOCKET_OVERRIDE", None)
+
+    orig_sigterm = _signal.getsignal(_signal.SIGTERM)
+    orig_sigint = _signal.getsignal(_signal.SIGINT)
+    seen_env_in_reconcile: list[str | None] = []
+    seen_override_in_reconcile: list[str | None] = []
+    sd_events: list[str] = []
+    closed_resources: list[str] = []
+
+    class _DummyNflog:
+        def __init__(self) -> None:
+            self._r, self._w = os.pipe()
+            os.set_blocking(self._r, False)
+
+        def fileno(self) -> int:
+            return self._r
+
+        def close(self) -> None:
+            closed_resources.append("nflog")
+            os.close(self._r)
+            os.close(self._w)
+
+    ino_r, ino_w = os.pipe()
+    os.set_blocking(ino_r, False)
+    orig_os_close = os.close
+
+    def _track_close(fd: int) -> None:
+        if fd == ino_r:
+            closed_resources.append("ino_fd")
+        orig_os_close(fd)
+
+    monkeypatch.setattr(os, "close", _track_close)
+    monkeypatch.setattr(ctl, "cleanup_stale_wake_routes_for_ready_units", lambda: 0)
+    monkeypatch.setattr(ctl, "load_reconciler_state", lambda _now: ctl.ReconcilerState())
+    monkeypatch.setattr(ctl, "has_local_owned_or_wake", lambda: False)
+    monkeypatch.setattr(ctl, "_sd_notify", lambda msg: sd_events.append(msg))
+    monkeypatch.setattr(ctl, "_open_nflog_wake_socket", lambda: _DummyNflog())
+    monkeypatch.setattr(
+        ctl,
+        "_open_inotify_watches",
+        lambda dirs: (ino_r, [1]) if any("stopped" in str(d) for d in dirs) else None,
+    )
+
+    def _fake_reconcile(_state: ctl.ReconcilerState, *, cache: ctl.ReconcileCache | None = None) -> int:
+        seen_env_in_reconcile.append(os.environ.get("NOTIFY_SOCKET"))
+        seen_override_in_reconcile.append(ctl._NOTIFY_SOCKET_OVERRIDE)
+        return 3_000
+
+    monkeypatch.setattr(ctl, "reconcile_once", _fake_reconcile)
+
+    # Also verify a connected client socket is closed in finally.
+    listen_holder: list[socket.socket] = []
+    real_open = ctl._open_bmp_listen_socket
+
+    def _capture_open(ep: str) -> socket.socket:
+        s = real_open(ep)
+        listen_holder.append(s)
+        return s
+
+    monkeypatch.setattr(ctl, "_open_bmp_listen_socket", _capture_open)
+
+    def _send_sigterm() -> None:
+        for _ in range(50):
+            if listen_holder:
+                break
+            _time.sleep(0.01)
+        if listen_holder:
+            addr = listen_holder[0].getsockname()
+            with socket.create_connection(addr, timeout=1.0) as cli:
+                _time.sleep(0.03)
+                os.kill(os.getpid(), _signal.SIGTERM)
+                _time.sleep(0.03)
+                del cli
+
+    t = threading.Thread(target=_send_sigterm, daemon=True)
+    t0 = _time.monotonic()
+    t.start()
+    try:
+        ctl.cmd_bmp()
+    finally:
+        t.join(timeout=2.0)
+        orig_os_close(ino_w)
+    elapsed = _time.monotonic() - t0
+
+    assert elapsed < 1.5
+    assert seen_env_in_reconcile == [None]
+    assert seen_override_in_reconcile == [fake_notify]
+    assert "READY=1" in sd_events
+    assert "nflog" in closed_resources
+    assert "ino_fd" in closed_resources
+    assert os.environ.get("NOTIFY_SOCKET") == fake_notify
+    assert ctl._NOTIFY_SOCKET_OVERRIDE is None
+    assert _signal.getsignal(_signal.SIGTERM) is orig_sigterm
+    assert _signal.getsignal(_signal.SIGINT) is orig_sigint

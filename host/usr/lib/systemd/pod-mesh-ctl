@@ -3173,7 +3173,10 @@ def cmd_notify(
             return
         case "drain-node":
             atomic_write_text(STATE_DIR / "drained", "1", mode=0o600)
-            cleared_units: dict[str, str] = {}
+            waking_units: set[str] = set()
+            paused_units: dict[str, str] = {}
+            routes_cleared: set[str] = set()
+            had_cleared = False
             for sub in ("waking", "paused"):
                 sdir = STATE_DIR / sub
                 if not sdir.is_dir():
@@ -3182,16 +3185,22 @@ def cmd_notify(
                     if not fp.is_file():
                         continue
                     uname = _unit_stem(fp.name)
-                    if uname not in cleared_units:
-                        cleared_units[uname] = _resolve_unit_v6(uname)
+                    had_cleared = True
+                    if sub == "waking":
+                        # Defer withdraw for mid-WAKING units to ExecStopPost / fence_local_pods.
+                        waking_units.add(uname)
+                    elif uname not in waking_units and uname not in paused_units:
+                        paused_units[uname] = _resolve_unit_v6(uname)
                     fp.unlink(missing_ok=True)
-                    meta_u = parse_unit_file_metadata(uname, check_failed=False)
-                    if meta_u is not None and meta_u.wake_vips:
-                        _sync_pod_wake_routes(meta_u, install=False)
-            if cleared_units:
+                    if uname not in routes_cleared:
+                        routes_cleared.add(uname)
+                        meta_u = parse_unit_file_metadata(uname, check_failed=False)
+                        if meta_u is not None and meta_u.wake_vips:
+                            _sync_pod_wake_routes(meta_u, install=False)
+            if had_cleared:
                 sync_wake_firewall()
             _send_notify_dgram(f"drain-node {unit_prefix}")
-            for uname, uv6 in cleared_units.items():
+            for uname, uv6 in paused_units.items():
                 (STATE_DIR / "ready" / uname).unlink(missing_ok=True)
                 _send_notify_dgram(f"withdraw {uname} {uv6}".strip() if uv6 else f"withdraw {uname}")
             return
@@ -4322,177 +4331,240 @@ def compute_bmp_wait_ms(
 
 
 def cmd_bmp() -> None:
-    cfg = load_mesh_config()
-    bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
-    timing = timing_from_config(cfg)
-    _ensure_state_dirs()
+    global _NOTIFY_SOCKET_OVERRIDE
+    prev_notify_override = _NOTIFY_SOCKET_OVERRIDE
+    had_notify_env = "NOTIFY_SOCKET" in os.environ
+    saved_notify_env = os.environ.pop("NOTIFY_SOCKET", "")
+    _NOTIFY_SOCKET_OVERRIDE = saved_notify_env
 
-    cleanup_stale_wake_routes_for_ready_units()
+    stop_requested = False
+    stop_r: int | None = None
+    stop_w: int | None = None
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
 
-    boot_now_ms = mono_ms()
-    state = load_reconciler_state(boot_now_ms)
-    state.settle_since_ms.clear()
+    def _handle_stop_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        if stop_w is not None:
+            try:
+                os.write(stop_w, b"\x01")
+            except OSError:
+                pass
 
-    cache = ReconcileCache(cfg=cfg, timing=timing)
-    next_wake_ms = reconcile_once(state, cache=cache)
-    now_init = mono_ms()
-    next_reconcile_deadline_ms = now_init + next_wake_ms
-    coalesce_deadline_ms: int | None = None
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
 
-    watchdog_pet_ms = max(200, timing.watchdog_ms // 3)
-    _sd_notify("READY=1")
-    if should_pet_watchdog(state, has_local_owned_or_wake()):
-        _sd_notify("WATCHDOG=1")
-    next_watchdog_check_ms = now_init + watchdog_pet_ms
-
-    nflog_sock: socket.socket | None = None
     try:
-        nflog_sock = _open_nflog_wake_socket()
-    except OSError:
-        nflog_sock = None
+        stop_r, stop_w = os.pipe()
+        os.set_blocking(stop_r, False)
+        os.set_blocking(stop_w, False)
 
-    unit_ino = _open_inotify_watches([d for d in UNIT_WATCH_DIRS if d.is_dir()])
-    state_ino = _open_inotify_watches([STATE_DIR / sub for sub in _STATE_SUBDIRS])
-    unit_ino_fd = unit_ino[0] if unit_ino is not None else None
-    state_ino_fd = state_ino[0] if state_ino is not None else None
+        cfg = load_mesh_config()
+        bmp_listen = str(cfg.get("bmp_listen") or "127.0.0.1:1790").strip()
+        timing = timing_from_config(cfg)
+        _ensure_state_dirs()
 
-    with _open_bmp_listen_socket(bmp_listen) as listen_sock, selectors.DefaultSelector() as sel:
-        sel.register(listen_sock, selectors.EVENT_READ, "accept")
-        if nflog_sock is not None:
-            sel.register(nflog_sock, selectors.EVENT_READ, "nflog")
-        if unit_ino_fd is not None:
-            sel.register(unit_ino_fd, selectors.EVENT_READ, "unit_inotify")
-        if state_ino_fd is not None:
-            sel.register(state_ino_fd, selectors.EVENT_READ, "state_inotify")
-        clients: dict[int, tuple[socket.socket, bytearray]] = {}
+        cleanup_stale_wake_routes_for_ready_units()
 
+        boot_now_ms = mono_ms()
+        state = load_reconciler_state(boot_now_ms)
+        state.settle_since_ms.clear()
+
+        cache = ReconcileCache(cfg=cfg, timing=timing)
+        next_wake_ms = reconcile_once(state, cache=cache)
+        now_init = mono_ms()
+        next_reconcile_deadline_ms = now_init + next_wake_ms
+        coalesce_deadline_ms: int | None = None
+
+        watchdog_pet_ms = max(200, timing.watchdog_ms // 3)
+        _sd_notify("READY=1")
+        if should_pet_watchdog(state, has_local_owned_or_wake()):
+            _sd_notify("WATCHDOG=1")
+        next_watchdog_check_ms = now_init + watchdog_pet_ms
+
+        if stop_requested:
+            return
+
+        nflog_sock: socket.socket | None = None
         try:
-            while True:
-                eff_coalesce = (
-                    min(coalesce_deadline_ms, next_watchdog_check_ms)
-                    if coalesce_deadline_ms is not None
-                    else next_watchdog_check_ms
-                )
-                wait_ms = compute_bmp_wait_ms(
-                    mono_ms(),
-                    next_reconcile_deadline_ms,
-                    eff_coalesce,
-                )
-                events = sel.select(timeout=wait_ms / 1000.0)
-                trigger_reconcile = False
+            nflog_sock = _open_nflog_wake_socket()
+        except OSError:
+            nflog_sock = None
 
-                for key, _ in events:
-                    if key.data == "accept":
-                        try:
-                            conn, _ = listen_sock.accept()
-                            conn.setblocking(False)
-                            clients[conn.fileno()] = (conn, bytearray())
-                            sel.register(conn, selectors.EVENT_READ, "client")
-                        except OSError:
-                            pass
-                    elif key.data == "nflog":
-                        assert nflog_sock is not None
-                        for wake_unit in _drain_nflog_wake_units(nflog_sock):
-                            cmd_notify("wake", wake_unit)
-                        cache.last_systemd_actions = None
-                        trigger_reconcile = True
+        unit_ino = _open_inotify_watches([d for d in UNIT_WATCH_DIRS if d.is_dir()])
+        state_ino = _open_inotify_watches([STATE_DIR / sub for sub in _STATE_SUBDIRS])
+        unit_ino_fd = unit_ino[0] if unit_ino is not None else None
+        state_ino_fd = state_ino[0] if state_ino is not None else None
+
+        with _open_bmp_listen_socket(bmp_listen) as listen_sock, selectors.DefaultSelector() as sel:
+            sel.register(listen_sock, selectors.EVENT_READ, "accept")
+            sel.register(stop_r, selectors.EVENT_READ, "stop")
+            if nflog_sock is not None:
+                sel.register(nflog_sock, selectors.EVENT_READ, "nflog")
+            if unit_ino_fd is not None:
+                sel.register(unit_ino_fd, selectors.EVENT_READ, "unit_inotify")
+            if state_ino_fd is not None:
+                sel.register(state_ino_fd, selectors.EVENT_READ, "state_inotify")
+            clients: dict[int, tuple[socket.socket, bytearray]] = {}
+
+            try:
+                while not stop_requested:
+                    eff_coalesce = (
+                        min(coalesce_deadline_ms, next_watchdog_check_ms)
+                        if coalesce_deadline_ms is not None
+                        else next_watchdog_check_ms
+                    )
+                    wait_ms = compute_bmp_wait_ms(
+                        mono_ms(),
+                        next_reconcile_deadline_ms,
+                        eff_coalesce,
+                    )
+                    try:
+                        events = sel.select(timeout=wait_ms / 1000.0)
+                    except InterruptedError:
+                        if stop_requested:
+                            break
+                        continue
+                    if stop_requested:
+                        break
+                    trigger_reconcile = False
+
+                    for key, _ in events:
+                        if key.data == "stop":
+                            stop_requested = True
+                            break
+                        if key.data == "accept":
+                            try:
+                                conn, _ = listen_sock.accept()
+                                conn.setblocking(False)
+                                clients[conn.fileno()] = (conn, bytearray())
+                                sel.register(conn, selectors.EVENT_READ, "client")
+                            except OSError:
+                                pass
+                        elif key.data == "nflog":
+                            assert nflog_sock is not None
+                            for wake_unit in _drain_nflog_wake_units(nflog_sock):
+                                cmd_notify("wake", wake_unit)
+                            cache.last_systemd_actions = None
+                            trigger_reconcile = True
+                            if state_ino_fd is not None:
+                                _drain_inotify_fd(state_ino_fd)
+                        elif key.data == "unit_inotify":
+                            assert unit_ino_fd is not None
+                            if _drain_inotify_fd(unit_ino_fd):
+                                cache.cfg = None
+                                cache.timing = None
+                                cache.static_pods = None
+                                cache.last_systemd_actions = None
+                                trigger_reconcile = True
+                        elif key.data == "state_inotify":
+                            assert state_ino_fd is not None
+                            if _drain_inotify_fd(state_ino_fd):
+                                cache.last_systemd_actions = None
+                                trigger_reconcile = True
+                        else:
+                            conn = key.fileobj
+                            assert isinstance(conn, socket.socket)
+                            fd = conn.fileno()
+                            _, buf = clients[fd]
+                            closed = False
+                            try:
+                                while True:
+                                    chunk = conn.recv(65536)
+                                    if not chunk:
+                                        closed = True
+                                        break
+                                    if len(buf) + len(chunk) > BMP_MAX_CLIENT_BUF_BYTES:
+                                        _log(
+                                            f"BMP client buffer exceeded {BMP_MAX_CLIENT_BUF_BYTES} bytes; closing peer"
+                                        )
+                                        closed = True
+                                        break
+                                    buf.extend(chunk)
+                            except BlockingIOError:
+                                pass
+                            except OSError:
+                                closed = True
+
+                            try:
+                                if not closed and buf and consume_bmp_events(buf):
+                                    cache.last_systemd_actions = None
+                                    if coalesce_deadline_ms is None:
+                                        coalesce_deadline_ms = mono_ms() + BMP_COALESCE_MS
+                            except ValueError:
+                                closed = True
+
+                            if closed:
+                                sel.unregister(conn)
+                                clients.pop(fd, None)
+                                conn.close()
+
+                    if stop_requested:
+                        break
+
+                    now = mono_ms()
+                    did_reconcile = False
+                    if (
+                        trigger_reconcile
+                        or now >= next_reconcile_deadline_ms
+                        or (coalesce_deadline_ms is not None and now >= coalesce_deadline_ms)
+                    ):
+                        next_wake_ms = reconcile_once(state, cache=cache)
+                        if cache.timing is not None:
+                            watchdog_pet_ms = max(200, cache.timing.watchdog_ms // 3)
+                        coalesce_deadline_ms = None
+                        now = mono_ms()
+                        next_reconcile_deadline_ms = now + next_wake_ms
+                        did_reconcile = True
                         if state_ino_fd is not None:
                             _drain_inotify_fd(state_ino_fd)
-                    elif key.data == "unit_inotify":
-                        assert unit_ino_fd is not None
-                        if _drain_inotify_fd(unit_ino_fd):
-                            cache.cfg = None
-                            cache.timing = None
-                            cache.static_pods = None
-                            cache.last_systemd_actions = None
-                            trigger_reconcile = True
-                    elif key.data == "state_inotify":
-                        assert state_ino_fd is not None
-                        if _drain_inotify_fd(state_ino_fd):
-                            cache.last_systemd_actions = None
-                            trigger_reconcile = True
-                    else:
-                        conn = key.fileobj
-                        assert isinstance(conn, socket.socket)
-                        fd = conn.fileno()
-                        _, buf = clients[fd]
-                        closed = False
-                        try:
-                            while True:
-                                chunk = conn.recv(65536)
-                                if not chunk:
-                                    closed = True
-                                    break
-                                if len(buf) + len(chunk) > BMP_MAX_CLIENT_BUF_BYTES:
-                                    _log(
-                                        f"BMP client buffer exceeded {BMP_MAX_CLIENT_BUF_BYTES} bytes; closing peer"
-                                    )
-                                    closed = True
-                                    break
-                                buf.extend(chunk)
-                        except BlockingIOError:
-                            pass
-                        except OSError:
-                            closed = True
 
-                        try:
-                            if not closed and buf and consume_bmp_events(buf):
-                                cache.last_systemd_actions = None
-                                if coalesce_deadline_ms is None:
-                                    coalesce_deadline_ms = mono_ms() + BMP_COALESCE_MS
-                        except ValueError:
-                            closed = True
-
-                        if closed:
-                            sel.unregister(conn)
-                            clients.pop(fd, None)
-                            conn.close()
-
-                now = mono_ms()
-                did_reconcile = False
-                if (
-                    trigger_reconcile
-                    or now >= next_reconcile_deadline_ms
-                    or (coalesce_deadline_ms is not None and now >= coalesce_deadline_ms)
-                ):
-                    next_wake_ms = reconcile_once(state, cache=cache)
-                    if cache.timing is not None:
-                        watchdog_pet_ms = max(200, cache.timing.watchdog_ms // 3)
-                    coalesce_deadline_ms = None
-                    now = mono_ms()
-                    next_reconcile_deadline_ms = now + next_wake_ms
-                    did_reconcile = True
-                    if state_ino_fd is not None:
-                        _drain_inotify_fd(state_ino_fd)
-
-                if did_reconcile or now >= next_watchdog_check_ms:
-                    if should_pet_watchdog(state, has_local_owned_or_wake()):
-                        _sd_notify("WATCHDOG=1")
-                    next_watchdog_check_ms = now + watchdog_pet_ms
-        finally:
-            for conn, _ in list(clients.values()):
-                try:
-                    sel.unregister(conn)
-                except Exception:
-                    pass
-                conn.close()
-            if nflog_sock is not None:
-                try:
-                    sel.unregister(nflog_sock)
-                except Exception:
-                    pass
-                nflog_sock.close()
-            for ino_fd in (unit_ino_fd, state_ino_fd):
-                if ino_fd is not None:
+                    if did_reconcile or now >= next_watchdog_check_ms:
+                        if should_pet_watchdog(state, has_local_owned_or_wake()):
+                            _sd_notify("WATCHDOG=1")
+                        next_watchdog_check_ms = now + watchdog_pet_ms
+            finally:
+                for conn, _ in list(clients.values()):
                     try:
-                        sel.unregister(ino_fd)
+                        sel.unregister(conn)
                     except Exception:
                         pass
+                    conn.close()
+                try:
+                    sel.unregister(stop_r)
+                except Exception:
+                    pass
+                if nflog_sock is not None:
                     try:
-                        os.close(ino_fd)
-                    except OSError:
+                        sel.unregister(nflog_sock)
+                    except Exception:
                         pass
-
+                    nflog_sock.close()
+                for ino_fd in (unit_ino_fd, state_ino_fd):
+                    if ino_fd is not None:
+                        try:
+                            sel.unregister(ino_fd)
+                        except Exception:
+                            pass
+                        try:
+                            os.close(ino_fd)
+                        except OSError:
+                            pass
+    finally:
+        for sfd in (stop_r, stop_w):
+            if sfd is not None:
+                try:
+                    os.close(sfd)
+                except OSError:
+                    pass
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        _NOTIFY_SOCKET_OVERRIDE = prev_notify_override
+        if had_notify_env:
+            os.environ["NOTIFY_SOCKET"] = saved_notify_env
+        else:
+            os.environ.pop("NOTIFY_SOCKET", None)
 
 def cmd_config() -> None:
     cfg = load_mesh_config()
