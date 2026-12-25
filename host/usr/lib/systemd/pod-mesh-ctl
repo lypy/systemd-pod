@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import json
 import os
 import re
@@ -2805,8 +2806,10 @@ def _open_nflog_wake_socket(group: int = WAKE_NFLOG_GROUP) -> socket.socket:
         sock.bind((0, 0))
         nfgen = struct.pack("=BBH", 0, 0, socket.htons(group))
         attrs = (
-            _nla_pack(1, struct.pack("=B", 1))
-            + _nla_pack(2, struct.pack("!IBB", 0, 1, 0))
+            _nla_pack(1, struct.pack("=B", 1))  # NFULA_CFG_CMD: NFULNL_CFG_CMD_BIND
+            + _nla_pack(2, struct.pack("!IBB", 0, 1, 0))  # NFULA_CFG_MODE: META
+            + _nla_pack(4, struct.pack("!I", 0))  # NFULA_CFG_TIMEOUT: 0 centiseconds (immediate)
+            + _nla_pack(5, struct.pack("!I", 1))  # NFULA_CFG_QTHRESH: 1 packet (flush immediately)
         )
         body = nfgen + attrs
         nlhdr = struct.pack("=IHHII", 16 + len(body), (4 << 8) | 1, 0x05, 1, 0)
@@ -3595,6 +3598,146 @@ def _trigger_health_stepdown(unit_prefix: str) -> None:
         _log(f"failed to trigger mesh-stepdown@{unit_prefix}.service: {exc}")
 
 
+_CLONE_NEWNET: Final[int] = 0x40000000
+_SIOCGIFFLAGS: Final[int] = 0x8913
+_SIOCGIFHWADDR: Final[int] = 0x8927
+_IFF_UP: Final[int] = 0x1
+_IFF_LOOPBACK: Final[int] = 0x8
+_ARPHRD_ETHER: Final[int] = 1
+_IPV6_MULTICAST_IF: Final[int] = getattr(socket, "IPV6_MULTICAST_IF", 17)
+_IPV6_MULTICAST_HOPS: Final[int] = getattr(socket, "IPV6_MULTICAST_HOPS", 18)
+
+
+def _build_ipv6_rs_packet(mac: bytes) -> bytes:
+    """Build an RFC 4861 ICMPv6 Router Solicitation with SLLA option."""
+    if len(mac) != 6:
+        raise ValueError(f"expected 6-byte MAC address, got {len(mac)}")
+    # Type=133 (RS), Code=0, Checksum=0 (kernel computes), Reserved=0, Opt Type=1 (SLLA), Len=1 (8B)
+    return struct.pack("!BBHI", 133, 0, 0, 0) + bytes([1, 1]) + mac
+
+
+def _resolve_pod_netns_path(unit_name: str) -> str | None:
+    """Return /proc/<pid>/ns/net for a pod unit if distinct from host PID 1 netns."""
+    try:
+        host_ns = os.readlink("/proc/1/ns/net")
+    except OSError:
+        return None
+    stem = _unit_stem(unit_name)
+    svc = _unit_service(stem)
+    machinectl_bin = shutil.which("machinectl") or "/usr/bin/machinectl"
+    candidates: list[list[str]] = [
+        ["/bin/systemctl", "show", "-p", "MainPID", "--value", svc],
+        [machinectl_bin, "show", "-p", "Leader", "--value", stem],
+    ]
+    for cmd in candidates:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0:
+            continue
+        raw_pid = (getattr(proc, "stdout", "") or "").strip()
+        if not raw_pid.isdigit() or raw_pid == "0":
+            continue
+        cand_ns = f"/proc/{raw_pid}/ns/net"
+        try:
+            pod_ns = os.readlink(cand_ns)
+        except OSError:
+            continue
+        if pod_ns and pod_ns != host_ns:
+            return cand_ns
+    return None
+
+
+def _send_ipv6_rs_in_current_netns() -> int:
+    """Send one ICMPv6 Router Solicitation on each UP non-loopback Ethernet interface."""
+    ctl_sock: socket.socket | None = None
+    rs_sock: socket.socket | None = None
+    sent = 0
+    zero_mac = bytes(6)
+    try:
+        ctl_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rs_sock = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
+        rs_sock.setsockopt(socket.IPPROTO_IPV6, _IPV6_MULTICAST_HOPS, 255)
+        for idx, ifname in sorted(socket.if_nameindex(), key=lambda pair: pair[1]):
+            if ifname == "lo":
+                continue
+            try:
+                ifname_b = ifname.encode("ascii")
+                if len(ifname_b) > 15:
+                    continue
+                ifreq = struct.pack("16sH14x", ifname_b, 0)
+                flags_res = fcntl.ioctl(ctl_sock.fileno(), _SIOCGIFFLAGS, ifreq)
+                flags = struct.unpack_from("=H", flags_res, 16)[0]
+                if not (flags & _IFF_UP) or (flags & _IFF_LOOPBACK):
+                    continue
+                hw_res = fcntl.ioctl(ctl_sock.fileno(), _SIOCGIFHWADDR, ifreq)
+                hw_fam, mac = struct.unpack_from("=H6s", hw_res, 16)
+                if hw_fam != _ARPHRD_ETHER or mac == zero_mac:
+                    continue
+                pkt = _build_ipv6_rs_packet(mac)
+                rs_sock.setsockopt(
+                    socket.IPPROTO_IPV6,
+                    _IPV6_MULTICAST_IF,
+                    struct.pack("I", idx),
+                )
+                rs_sock.sendto(pkt, ("ff02::2", 0, 0, idx))
+                sent += 1
+            except OSError:
+                continue
+    finally:
+        if rs_sock is not None:
+            rs_sock.close()
+        if ctl_sock is not None:
+            ctl_sock.close()
+    return sent
+
+
+def _nudge_pod_ipv6_rs(unit_name: str) -> int:
+    """Best-effort <2 ms ICMPv6 RS nudge inside a pod netns via fork+setns."""
+    ns_fd = -1
+    try:
+        pod_ns = _resolve_pod_netns_path(unit_name)
+        if not pod_ns:
+            return 0
+        host_ns = os.readlink("/proc/1/ns/net")
+        if os.readlink(pod_ns) == host_ns:
+            return 0
+        ns_fd = os.open(pod_ns, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        pid = os.fork()
+        if pid == 0:
+            sent = 0
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                rc = libc.setns(ns_fd, _CLONE_NEWNET)
+                os.close(ns_fd)
+                ns_fd = -1
+                if rc == 0:
+                    sent = _send_ipv6_rs_in_current_netns()
+            except BaseException:
+                sent = 0
+            os._exit(min(max(sent, 0), 255))
+        os.close(ns_fd)
+        ns_fd = -1
+        _, status = os.waitpid(pid, 0)
+        if os.WIFEXITED(status):
+            return os.waitstatus_to_exitcode(status)
+        return 0
+    except Exception:
+        if ns_fd >= 0:
+            try:
+                os.close(ns_fd)
+            except OSError:
+                pass
+        return 0
+
+
 def cmd_health(target: str) -> None:
     global _NOTIFY_SOCKET_OVERRIDE
     prev_notify_override = _NOTIFY_SOCKET_OVERRIDE
@@ -3644,17 +3787,41 @@ def cmd_health(target: str) -> None:
         is_ready = False
         has_ever_been_ready = False
         consec_failures = 0
+        rs_nudges = 0
+        last_rs_nudge_ms: int | None = None
         probe_timeout_sec = max(5.0, interval_ms / 1000.0)
         wd_usec = int(
             max(120, 3 * (probe_timeout_sec + max(1, int(interval_ms / 1000)))) * 1_000_000
         )
         _sd_notify(f"READY=1\nWATCHDOG_USEC={wd_usec}")
 
-        # Bugs #1 & #3 fix: clean polling loop (0.5s during boot until first ready,
+        # Bugs #1 & #3 fix: clean polling loop (0.1s during boot until first ready,
         # then interval_sec steady state) with zero busctl monitor / D-Bus feedback loop.
         interval_sec = max(0.2, interval_ms / 1000.0)
-        boot_poll_sec = min(0.5, interval_sec)
+        boot_poll_sec = min(0.1, interval_sec)
         while not stop_event.is_set():
+            if health_bgp_afi and not has_ever_been_ready and rs_nudges < 3:
+                now_pre_ms = mono_ms()
+                if rs_nudges == 0:
+                    if _nudge_pod_ipv6_rs(unit_prefix) > 0:
+                        rs_nudges = 1
+                        last_rs_nudge_ms = now_pre_ms
+                elif (
+                    rs_nudges == 1
+                    and last_rs_nudge_ms is not None
+                    and (now_pre_ms - last_rs_nudge_ms) >= 350
+                ):
+                    _nudge_pod_ipv6_rs(unit_prefix)
+                    rs_nudges = 2
+                    last_rs_nudge_ms = now_pre_ms
+                elif (
+                    rs_nudges == 2
+                    and last_rs_nudge_ms is not None
+                    and (now_pre_ms - last_rs_nudge_ms) >= 1500
+                ):
+                    _nudge_pod_ipv6_rs(unit_prefix)
+                    rs_nudges = 3
+                    last_rs_nudge_ms = now_pre_ms
             probe_ok = run_health_probe(unit_prefix, meta, probe_timeout_sec, run_vol=frr_run_vol)
             if stop_event.is_set():
                 break
@@ -3682,9 +3849,11 @@ def cmd_health(target: str) -> None:
                     if consec_failures >= fail_threshold:
                         _trigger_health_stepdown(unit_prefix)
                         return
-                elif (mono_ms() - started_ms) >= startup_grace_ms:
-                    _trigger_health_stepdown(unit_prefix)
-                    return
+                else:
+                    now_ms = mono_ms()
+                    if (now_ms - started_ms) >= startup_grace_ms:
+                        _trigger_health_stepdown(unit_prefix)
+                        return
                 _sd_notify("WATCHDOG=1")
                 stop_event.wait(timeout=interval_sec if has_ever_been_ready else boot_poll_sec)
 

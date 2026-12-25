@@ -707,7 +707,38 @@ setup_network() {
             fi
             if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
                 USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
-                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}if [ ! -e \"/sys/class/net/${ifname}\" ]; then${nl}    if ! timeout 10 /bin/ip monitor link </dev/null 2>/dev/null | {${nl}        while IFS= read -r _ev; do${nl}            if [ -e \"/sys/class/net/${ifname}\" ]; then${nl}                exit 0${nl}            fi${nl}        done${nl}        [ -e \"/sys/class/net/${ifname}\" ] && exit 0${nl}        exit 1${nl}    }; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}fi${nl}/bin/ip link set dev ${ifname} up"
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}if [ ! -e \"/sys/class/net/${ifname}\" ]; then${nl}    if ! timeout 10 /bin/ip monitor link </dev/null 2>/dev/null | {${nl}        while IFS= read -r _ev; do${nl}            if [ -e \"/sys/class/net/${ifname}\" ]; then${nl}                exit 0${nl}            fi${nl}        done${nl}        [ -e \"/sys/class/net/${ifname}\" ] && exit 0${nl}        exit 1${nl}    }; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}fi"
+            fi
+        done <<EOF
+${SPEC_NET_IFS}
+EOF
+    fi
+
+    # Apply sysctls after all interfaces exist and before bringing them up
+    # (for example accept_dad=0 / dad_transmits=0 must take effect before link-up).
+    if [ -n "$SPEC_SYSCTL" ]; then
+        while IFS= read -r sc_line || [ -n "$sc_line" ]; do
+            sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [ -n "$sc_line" ] || continue
+            if [ "$_stage_only" -eq 1 ]; then
+                printf '%s\n' "$sc_line" >> "${RUN_DIR}/stage-only-sysctl.log"
+            fi
+            if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+                _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\''/g")"
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
+            elif [ "$_stage_only" -eq 0 ]; then
+                sysctl -q -w "$sc_line"
+            fi
+        done <<EOF
+${SPEC_SYSCTL}
+EOF
+    fi
+
+    if [ -n "$SPEC_NET_IFS" ]; then
+        while IFS="$us" read -r n_id ifname master vlan_id peer addr gw _trail || [ -n "$n_id" ]; do
+            [ -n "$n_id" ] || continue
+            if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/bin/ip link set dev ${ifname} up"
                 if [ -n "$addr" ]; then
                     _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
                 fi
@@ -725,24 +756,6 @@ setup_network() {
             fi
         done <<EOF
 ${SPEC_NET_IFS}
-EOF
-    fi
-
-    if [ -n "$SPEC_SYSCTL" ]; then
-        while IFS= read -r sc_line || [ -n "$sc_line" ]; do
-            sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
-            [ -n "$sc_line" ] || continue
-            if [ "$_stage_only" -eq 1 ]; then
-                printf '%s\n' "$sc_line" >> "${RUN_DIR}/stage-only-sysctl.log"
-            fi
-            if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-                _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\\\''/g")"
-                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
-            elif [ "$_stage_only" -eq 0 ]; then
-                sysctl -q -w "$sc_line"
-            fi
-        done <<EOF
-${SPEC_SYSCTL}
 EOF
     fi
 

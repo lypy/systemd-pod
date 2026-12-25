@@ -2536,8 +2536,8 @@ def test_cmd_health_boot_poll_steady_poll_strips_notify_socket_and_no_busctl(
 
     ctl.cmd_health("pod-mesh-ca")
 
-    # Boot poll is 0.5s while not yet ready, then 5.0s steady state once ready
-    assert waits == [0.5, 5.0, 5.0]
+    # Boot poll is 0.1s while not yet ready, then 5.0s steady state once ready
+    assert waits == [0.1, 5.0, 5.0]
     # NOTIFY_SOCKET stripped from child env on every probe, yet preserved for _sd_notify
     assert probe_env_seen == [False, False, False]
     assert sd_calls[0][0].startswith("READY=1\nWATCHDOG_USEC=")
@@ -3066,3 +3066,310 @@ def test_cmd_health_triggers_non_blocking_stepdown_on_failure_and_startup_grace(
 
     monkeypatch.setattr(ctl.subprocess, "run", _raise_timeout)
     ctl._trigger_health_stepdown("pod-mesh-lazy")
+
+
+def test_pod_runtime_setup_network_applies_sysctls_before_link_up(tmp_path: Path):
+    rt_text = RUNTIME_PATH.read_text()
+    start = rt_text.index('setup_network() {')
+    end = rt_text.index('# ---- Pod image inspection ----', start)
+    func_src = rt_text[start:end]
+    nl_tok = chr(10)
+    bs_tok = chr(92)
+    harness = nl_tok.join([
+        '#!/bin/sh',
+        'set -eu',
+        "nl='",
+        "'",
+        f'us=$(printf "{bs_tok}037")',
+        f'RUN_DIR="{tmp_path}"',
+        'priv_net=1',
+        f'SPEC_NET_IFS=$(printf "eth0%seth0%sfab0%s34%s%s10.0.0.2/30%s10.0.0.1{bs_tok}neth1%seth1%sfab1%s34%s%s%s" "$us" "$us" "$us" "$us" "$us" "$us" "$us" "$us" "$us" "$us" "$us" "$us")',
+        "SPEC_SYSCTL='net.ipv6.conf.default.accept_dad=0",
+        'net.ipv6.conf.eth0.accept_dad=0',
+        "net.ipv6.conf.eth1.accept_dad=0'",
+        f'LOG="{tmp_path}/calls.log"',
+        ': > "$LOG"',
+        'readlink() { case "$1" in /proc/self/ns/net) echo net:[2] ;; /proc/1/ns/net) echo net:[1] ;; esac; }',
+        'create_pod_vlan() { echo "vlan:$1:$2:$3" >> "$LOG"; }',
+        'ip() { echo "ip:$*" >> "$LOG"; }',
+        'sysctl() { echo "sysctl:$*" >> "$LOG"; }',
+        'die() { echo "DIE:$*" >&2; exit 1; }',
+        func_src,
+        'USER_NS_ACTIVE=0',
+        'setup_network',
+        'echo ---USERNS--- >> "$LOG"',
+        'USER_NS_ACTIVE=1',
+        'setup_network',
+        f'printf "%s{bs_tok}n" "$STAGE1_NET_SCRIPT" > "{tmp_path}/stage1.sh"',
+    ]) + nl_tok
+    script = tmp_path / 'harness.sh'
+    script.write_text(harness)
+    proc = subprocess.run(['/bin/sh', str(script)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+    calls = (tmp_path / 'calls.log').read_text().splitlines()
+    host_calls = calls[: calls.index('---USERNS---')]
+    idx_vlan0 = host_calls.index('vlan:fab0:eth0:34')
+    idx_vlan1 = host_calls.index('vlan:fab1:eth1:34')
+    idx_sc_def = host_calls.index('sysctl:-q -w net.ipv6.conf.default.accept_dad=0')
+    idx_sc_e0 = host_calls.index('sysctl:-q -w net.ipv6.conf.eth0.accept_dad=0')
+    idx_sc_e1 = host_calls.index('sysctl:-q -w net.ipv6.conf.eth1.accept_dad=0')
+    idx_up0 = host_calls.index('ip:link set dev eth0 up')
+    idx_up1 = host_calls.index('ip:link set dev eth1 up')
+    assert max(idx_vlan0, idx_vlan1) < min(idx_sc_def, idx_sc_e0, idx_sc_e1)
+    assert max(idx_sc_def, idx_sc_e0, idx_sc_e1) < min(idx_up0, idx_up1)
+
+    stage1 = (tmp_path / 'stage1.sh').read_text()
+    s1_wait0 = stage1.index('/sys/class/net/eth0')
+    s1_wait1 = stage1.index('/sys/class/net/eth1')
+    s1_sc_def = stage1.index("/usr/sbin/sysctl -q -w 'net.ipv6.conf.default.accept_dad=0'")
+    s1_sc_e0 = stage1.index("/usr/sbin/sysctl -q -w 'net.ipv6.conf.eth0.accept_dad=0'")
+    s1_sc_e1 = stage1.index("/usr/sbin/sysctl -q -w 'net.ipv6.conf.eth1.accept_dad=0'")
+    s1_up0 = stage1.index('/bin/ip link set dev eth0 up')
+    s1_up1 = stage1.index('/bin/ip link set dev eth1 up')
+    assert max(s1_wait0, s1_wait1) < min(s1_sc_def, s1_sc_e0, s1_sc_e1)
+    assert max(s1_sc_def, s1_sc_e0, s1_sc_e1) < min(s1_up0, s1_up1)
+
+
+def test_open_nflog_wake_socket_immediate_flush(monkeypatch) -> None:
+    """Verify NFLOG wake socket disables batching (TIMEOUT=0, QTHRESH=1)."""
+    import socket as _socket
+    import struct as _struct
+
+    sent_msgs: list[bytes] = []
+    sock_opts: list[tuple[int, int, int]] = []
+    blocking_calls: list[bool] = []
+
+    class _FakeNflogSocket:
+        def settimeout(self, _val: float) -> None:
+            pass
+
+        def bind(self, _addr: object) -> None:
+            pass
+
+        def sendall(self, data: bytes) -> None:
+            sent_msgs.append(data)
+
+        def recv(self, _n: int) -> bytes:
+            return _struct.pack("=IHHIIi", 20, 2, 0, 1, 0, 0)  # NLMSG_ERROR err=0
+
+        def setsockopt(self, level: int, optname: int, value: int) -> None:
+            sock_opts.append((level, optname, value))
+
+        def setblocking(self, flag: bool) -> None:
+            blocking_calls.append(flag)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(_socket, "socket", lambda *_a, **_kw: _FakeNflogSocket())
+    sock = ctl._open_nflog_wake_socket(133)
+    assert sock is not None
+    assert len(sent_msgs) == 1
+    msg = sent_msgs[0]
+    nlmsg_len, nlmsg_type, nlmsg_flags, _seq, _pid = _struct.unpack_from("=IHHII", msg, 0)
+    assert nlmsg_len == len(msg)
+    assert nlmsg_type == ((4 << 8) | 1)  # NFNL_SUBSYS_ULOG | NFULNL_MSG_CONFIG
+    assert nlmsg_flags == 0x05  # NLM_F_REQUEST | NLM_F_ACK
+    _fam, _ver, res_id = _struct.unpack_from("=BBH", msg, 16)
+    assert _socket.ntohs(res_id) == 133
+
+    attrs: dict[int, bytes] = {}
+    off = 20
+    while off + 4 <= len(msg):
+        nla_len, nla_type = _struct.unpack_from("=HH", msg, off)
+        assert nla_len >= 4 and off + nla_len <= len(msg)
+        attrs[nla_type & 0x3FFF] = msg[off + 4 : off + nla_len]
+        off += (nla_len + 3) & ~3
+
+    assert attrs[1] == _struct.pack("=B", 1)  # NFULA_CFG_CMD = BIND
+    assert attrs[2] == _struct.pack("!IBB", 0, 1, 0)  # NFULA_CFG_MODE = META
+    assert attrs[4] == _struct.pack("!I", 0)  # NFULA_CFG_TIMEOUT = 0 (big-endian u32)
+    assert attrs[5] == _struct.pack("!I", 1)  # NFULA_CFG_QTHRESH = 1 (big-endian u32)
+    assert sock_opts == [(270, 5, 1)]
+    assert blocking_calls == [False]
+
+
+def test_build_ipv6_rs_packet_rfc4861() -> None:
+    import struct as _struct
+
+    mac = bytes.fromhex('a81e8461d33f')
+    pkt = ctl._build_ipv6_rs_packet(mac)
+    assert len(pkt) == 16
+    rs_type, rs_code, csum, reserved = _struct.unpack_from('!BBHI', pkt, 0)
+    assert (rs_type, rs_code, csum, reserved) == (133, 0, 0, 0)
+    assert pkt[8:10] == bytes([1, 1])  # SLLA option type=1, len=1 (8 bytes)
+    assert pkt[10:16] == mac
+    with pytest.raises(ValueError):
+        ctl._build_ipv6_rs_packet(bytes(5))
+
+
+def test_nudge_pod_ipv6_rs_refuses_host_netns(monkeypatch: pytest.MonkeyPatch) -> None:
+    fork_called = False
+
+    def _fail_fork() -> int:
+        nonlocal fork_called
+        fork_called = True
+        return 0
+
+    monkeypatch.setattr(ctl.os, 'fork', _fail_fork)
+    monkeypatch.setattr(ctl.os, 'readlink', lambda path: 'net:[100]')
+    monkeypatch.setattr(
+        ctl.subprocess,
+        'run',
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout='4242\n', stderr=''),
+    )
+    assert ctl._resolve_pod_netns_path('pod-mesh-spass') is None
+    assert ctl._nudge_pod_ipv6_rs('pod-mesh-spass') == 0
+    assert fork_called is False
+
+    # Even if _resolve_pod_netns_path is bypassed, _nudge_pod_ipv6_rs double-checks host_ns
+    monkeypatch.setattr(ctl, '_resolve_pod_netns_path', lambda _u: '/proc/4242/ns/net')
+    assert ctl._nudge_pod_ipv6_rs('pod-mesh-spass') == 0
+    assert fork_called is False
+
+
+def test_send_ipv6_rs_in_current_netns_filters_interfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket as _socket
+    import struct as _struct
+
+    if_info = {
+        'eth0': (0x1043, 1, bytes.fromhex('a81e8461d33f')),
+        'eth1': (0x1043, 1, bytes.fromhex('a81e8461d340')),
+        'eth2': (0x1002, 1, bytes.fromhex('a81e8461d341')),  # DOWN
+        'nat64': (0x10D1, 65534, bytes(6)),  # TUN ARPHRD_NONE
+        'ip_vti0': (0x0080, 768, bytes(6)),  # VTI
+    }
+    sock_opts: list[tuple[int, int, object]] = []
+    sent: list[tuple[bytes, object]] = []
+
+    class _FakeSock:
+        def __init__(self, family: int, stype: int, proto: int = 0) -> None:
+            self.family = family
+
+        def fileno(self) -> int:
+            return 99
+
+        def setsockopt(self, level: int, optname: int, value: object) -> None:
+            sock_opts.append((level, optname, value))
+
+        def sendto(self, data: bytes, addr: object) -> int:
+            sent.append((data, addr))
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    def _fake_ioctl(_fd: int, req: int, buf: bytes) -> bytes:
+        name = buf[:16].split(bytes([0]), 1)[0].decode('ascii')
+        flags, fam, mac = if_info[name]
+        if req == ctl._SIOCGIFFLAGS:
+            return buf[:16] + _struct.pack('=H', flags) + bytes(14)
+        assert req == ctl._SIOCGIFHWADDR
+        return buf[:16] + _struct.pack('=H6s', fam, mac) + bytes(8)
+
+    monkeypatch.setattr(_socket, 'socket', _FakeSock)
+    monkeypatch.setattr(
+        _socket,
+        'if_nameindex',
+        lambda: [(1, 'lo'), (2, 'ip_vti0'), (3, 'eth0'), (4, 'eth1'), (5, 'eth2'), (6, 'nat64')],
+    )
+    monkeypatch.setattr(ctl.fcntl, 'ioctl', _fake_ioctl)
+
+    count = ctl._send_ipv6_rs_in_current_netns()
+    assert count == 2
+    assert sock_opts[0] == (_socket.IPPROTO_IPV6, ctl._IPV6_MULTICAST_HOPS, 255)
+    assert sock_opts[1] == (_socket.IPPROTO_IPV6, ctl._IPV6_MULTICAST_IF, _struct.pack('I', 3))
+    assert sock_opts[2] == (_socket.IPPROTO_IPV6, ctl._IPV6_MULTICAST_IF, _struct.pack('I', 4))
+    assert sent[0][1] == ('ff02::2', 0, 0, 3)
+    assert sent[1][1] == ('ff02::2', 0, 0, 4)
+    assert sent[0][0] == ctl._build_ipv6_rs_packet(bytes.fromhex('a81e8461d33f'))
+    assert sent[1][0] == ctl._build_ipv6_rs_packet(bytes.fromhex('a81e8461d340'))
+
+
+def test_cmd_health_boot_rs_nudge_before_poll1_with_350ms_and_1500ms_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    etc_dir, _, _ = _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f'POD_MESH_SELF_V6={N0}', f'POD_MESH_NODES={N0},{N1},{N2}'],
+    )
+    _write_lazy_pod_unit(
+        etc_dir,
+        'pod-mesh-spass',
+        POD_V6,
+        wake_vips=f'{POD_V6}/128',
+        extra_service='Environment=POD_MESH_HEALTH_APPS=bgpd\nEnvironment=POD_MESH_HEALTH_BGP_AFI=ipv6',
+    )
+    ctl._ensure_state_dirs()
+    monkeypatch.setattr(ctl, '_sd_notify', lambda _p: None)
+    monkeypatch.setattr(ctl, 'cmd_notify', lambda *_a, **_kw: None)
+    monkeypatch.setattr(ctl, '_is_clean_idle_shutdown', lambda *_a: False)
+    monkeypatch.setattr(ctl, '_trigger_health_stepdown', lambda *_a: None)
+
+    # started_ms=0
+    # iter 1: pre=0 (nudge returns 0 -> no iface), probe=False, post=10
+    # iter 2: pre=100 (nudge returns 2 -> rs_nudges=1, last=100), probe=False, post=110
+    # iter 3: pre=350 (elapsed 250 < 350 -> skip), probe=False, post=360
+    # iter 4: pre=450 (elapsed 350 >= 350 -> retry1, rs_nudges=2, last=450), probe=False, post=460
+    # iter 5: pre=1800 (elapsed 1350 < 1500 -> skip), probe=False, post=1810
+    # iter 6: pre=1950 (elapsed 1500 >= 1500 -> retry2, rs_nudges=3, last=1950), probe=False, post=1960
+    # iter 7: rs_nudges==3 (capped -> skip), probe=True (has_ever_been_ready=True)
+    # iter 8: has_ever_been_ready==True, probe=False (zero further nudges)
+    clock_vals = iter([0, 0, 10, 100, 110, 350, 360, 450, 460, 1800, 1810, 1950, 1960, 4000])
+    monkeypatch.setattr(ctl, 'mono_ms', lambda: next(clock_vals))
+
+    events: list[tuple[str, str]] = []
+    results = iter([False, False, False, False, False, False, True, False])
+
+    def _fake_probe(*_a: object, **_kw: object) -> bool:
+        val = next(results)
+        events.append(('probe', str(val)))
+        return val
+
+    monkeypatch.setattr(ctl, 'run_health_probe', _fake_probe)
+
+    nudge_returns = iter([0, 2, 2, 2])
+
+    def _fake_nudge(unit_name: str) -> int:
+        rc = next(nudge_returns)
+        events.append(('nudge', f'{unit_name}:{rc}'))
+        return rc
+
+    monkeypatch.setattr(ctl, '_nudge_pod_ipv6_rs', _fake_nudge)
+
+    class _SeqEvent:
+        def __init__(self) -> None:
+            self._set = False
+            self._n = 0
+
+        def is_set(self) -> bool:
+            return self._set
+
+        def set(self) -> None:
+            self._set = True
+
+        def wait(self, timeout: float | None = None) -> bool:
+            self._n += 1
+            if self._n >= 8:
+                self._set = True
+            return self._set
+
+    monkeypatch.setattr(ctl.threading, 'Event', _SeqEvent)
+
+    ctl.cmd_health('pod-mesh-spass')
+    assert events == [
+        ('nudge', 'pod-mesh-spass:0'),
+        ('probe', 'False'),
+        ('nudge', 'pod-mesh-spass:2'),
+        ('probe', 'False'),
+        ('probe', 'False'),
+        ('nudge', 'pod-mesh-spass:2'),
+        ('probe', 'False'),
+        ('probe', 'False'),
+        ('nudge', 'pod-mesh-spass:2'),
+        ('probe', 'False'),
+        ('probe', 'True'),
+        ('probe', 'False'),
+    ]
