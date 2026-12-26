@@ -3373,3 +3373,140 @@ def test_cmd_health_boot_rs_nudge_before_poll1_with_350ms_and_1500ms_retries(
         ('probe', 'True'),
         ('probe', 'False'),
     ]
+
+
+def _extract_pod_runtime_net_parser() -> str:
+    rt_text = RUNTIME_PATH.read_text()
+    start = rt_text.index('        --net=*)')
+    end = rt_text.index('        --publish=*)', start)
+    return rt_text[start:end]
+
+
+def _extract_pod_runtime_func(name: str, next_marker: str) -> str:
+    rt_text = RUNTIME_PATH.read_text()
+    start = rt_text.index(f'{name}() {{')
+    end = rt_text.index(next_marker, start)
+    return rt_text[start:end]
+
+
+@pytest.mark.parametrize(
+    ('raw_opt', 'expected_suffix'),
+    [
+        (',mvrp=on', ' mvrp=on'),
+        (',mvrp=yes', ' mvrp=on'),
+        (',mvrp=true', ' mvrp=on'),
+        (',mvrp=1', ' mvrp=on'),
+        (',mvrp=TRUE', ' mvrp=on'),
+        (',mvrp=off', ' mvrp=off'),
+        (',mvrp=no', ' mvrp=off'),
+        (',mvrp=false', ' mvrp=off'),
+        (',mvrp=0', ' mvrp=off'),
+        (',mvrp=No', ' mvrp=off'),
+        ('', ''),
+    ],
+)
+def test_pod_runtime_vlan_mvrp_stage_only_normalization(
+    tmp_path: Path, raw_opt: str, expected_suffix: str
+) -> None:
+    parser_branch = _extract_pod_runtime_net_parser()
+    setup_fn = _extract_pod_runtime_func('setup_network', '# ---- Pod image inspection ----')
+    tok = f'--net=eth0:ifname=eth0,master=fab0,kind=vlan,vlan_id=34{raw_opt}'
+    script = tmp_path / 'mvrp_stage.sh'
+    nl_tok = chr(10)
+    bs_tok = chr(92)
+    lines = [
+        '#!/bin/sh',
+        'set -eu',
+        "nl='",
+        "'",
+        f'us=$(printf "{bs_tok}037")',
+        f'RUN_DIR="{tmp_path}"',
+        'POD_RUNTIME_STAGE_ONLY=1',
+        'USER_NS_ACTIVE=0',
+        'priv_net=0',
+        'SPEC_NET_IFS=""',
+        'SPEC_SYSCTL=""',
+        'die() { echo "DIE:$*" >&2; exit 1; }',
+        f'tok="{tok}"',
+        'case "$tok" in',
+        parser_branch.rstrip(nl_tok),
+        'esac',
+        setup_fn,
+        'setup_network',
+    ]
+    script.write_text(nl_tok.join(lines) + nl_tok)
+    proc = subprocess.run(['/bin/sh', str(script)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    log = (tmp_path / 'stage-only-net.log').read_text().splitlines()
+    assert log == [f'if eth0 ifname=eth0 kind=vlan master=fab0 vlan_id=34 peer= addr= gw={expected_suffix}']
+
+
+def test_pod_runtime_vlan_mvrp_rejects_invalid_value(tmp_path: Path) -> None:
+    parser_branch = _extract_pod_runtime_net_parser()
+    tok = '--net=eth0:ifname=eth0,master=fab0,kind=vlan,vlan_id=34,mvrp=bogus'
+    script = tmp_path / 'mvrp_bad.sh'
+    nl_tok = chr(10)
+    bs_tok = chr(92)
+    lines = [
+        '#!/bin/sh',
+        'set -eu',
+        "nl='",
+        "'",
+        f'us=$(printf "{bs_tok}037")',
+        'priv_net=0',
+        'SPEC_NET_IFS=""',
+        'die() { echo "DIE:$*" >&2; exit 1; }',
+        f'tok="{tok}"',
+        'case "$tok" in',
+        parser_branch.rstrip(nl_tok),
+        'esac',
+    ]
+    script.write_text(nl_tok.join(lines) + nl_tok)
+    proc = subprocess.run(['/bin/sh', str(script)], capture_output=True, text=True, check=False)
+    assert proc.returncode != 0
+    assert (
+        "DIE:pod-runtime: invalid mvrp 'bogus' in "
+        f"'{tok}' (expected on/off/yes/no/true/false/1/0)"
+    ) in proc.stderr
+
+
+def test_pod_runtime_create_pod_vlan_passes_mvrp_and_retries(tmp_path: Path) -> None:
+    create_fn = _extract_pod_runtime_func('create_pod_vlan', 'setup_network() {')
+    call_log = tmp_path / 'nsenter.log'
+    count_file = tmp_path / 'attempt.count'
+    script = tmp_path / 'create_vlan.sh'
+    nl_tok = chr(10)
+    lines = [
+        '#!/bin/sh',
+        'set -eu',
+        f'RUN_DIR="{tmp_path}"',
+        f'LOG="{call_log}"',
+        f'CNT="{count_file}"',
+        ': > "$LOG"',
+        'echo 0 > "$CNT"',
+        'cleanup_pod_vlans() { echo "cleanup" >> "$LOG"; }',
+        'sleep() { :; }',
+        'nsenter() {',
+        '    echo "$*" >> "$LOG"',
+        '    n=$(cat "$CNT")',
+        '    n=$((n + 1))',
+        '    echo "$n" > "$CNT"',
+        '    if [ "$n" -eq 1 ]; then echo "transient" >&2; return 1; fi',
+        '    return 0',
+        '}',
+        create_fn,
+        'create_pod_vlan fab0 eth0 34 on',
+        'create_pod_vlan fab1 eth1 34 ""',
+    ]
+    script.write_text(nl_tok.join(lines) + nl_tok)
+    proc = subprocess.run(['/bin/sh', str(script)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    log_lines = call_log.read_text().splitlines()
+    assert len(log_lines) == 3
+    pid = log_lines[0].split()[7]
+    assert pid.isdigit()
+    assert log_lines == [
+        f'--net=/proc/1/ns/net ip link add link fab0 netns {pid} name eth0 type vlan id 34 mvrp on',
+        f'--net=/proc/1/ns/net ip link add link fab0 netns {pid} name eth0 type vlan id 34 mvrp on',
+        f'--net=/proc/1/ns/net ip link add link fab1 netns {pid} name eth1 type vlan id 34',
+    ]

@@ -640,17 +640,20 @@ create_pod_vlan() {
     _cv_master="$1"
     _cv_ifname="$2"
     _cv_vlan_id="$3"
+    _cv_mvrp="${4:-}"
     _v_err="${RUN_DIR}/.vlan-err"
-    if nsenter --net=/proc/1/ns/net \
-        ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
+    set -- ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id"
+    if [ -n "$_cv_mvrp" ]; then
+        set -- "$@" mvrp "$_cv_mvrp"
+    fi
+    if nsenter --net=/proc/1/ns/net "$@" </dev/null 2>"$_v_err"; then
         rm -f "$_v_err"
         return 0
     fi
     _cv_i=0
     while [ "$_cv_i" -lt 30 ]; do
         sleep 0.1
-        if nsenter --net=/proc/1/ns/net \
-            ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
+        if nsenter --net=/proc/1/ns/net "$@" </dev/null 2>"$_v_err"; then
             rm -f "$_v_err"
             return 0
         fi
@@ -696,14 +699,20 @@ setup_network() {
 
     _s1_net_cmds=""
     if [ -n "$SPEC_NET_IFS" ]; then
-        while IFS="$us" read -r n_id ifname master vlan_id peer addr gw _trail || [ -n "$n_id" ]; do
+        while IFS="$us" read -r n_id ifname master vlan_id peer addr gw mvrp _trail || [ -n "$n_id" ]; do
             [ -n "$n_id" ] || continue
             if [ "$_stage_only" -eq 1 ]; then
-                printf 'if %s ifname=%s kind=vlan master=%s vlan_id=%s peer=%s addr=%s gw=%s\n' \
-                    "$n_id" "$ifname" "$master" "$vlan_id" "$peer" "$addr" "$gw" \
-                    >> "${RUN_DIR}/stage-only-net.log"
+                if [ -n "$mvrp" ]; then
+                    printf 'if %s ifname=%s kind=vlan master=%s vlan_id=%s peer=%s addr=%s gw=%s mvrp=%s\n' \
+                        "$n_id" "$ifname" "$master" "$vlan_id" "$peer" "$addr" "$gw" "$mvrp" \
+                        >> "${RUN_DIR}/stage-only-net.log"
+                else
+                    printf 'if %s ifname=%s kind=vlan master=%s vlan_id=%s peer=%s addr=%s gw=%s\n' \
+                        "$n_id" "$ifname" "$master" "$vlan_id" "$peer" "$addr" "$gw" \
+                        >> "${RUN_DIR}/stage-only-net.log"
+                fi
             else
-                create_pod_vlan "$master" "$ifname" "$vlan_id"
+                create_pod_vlan "$master" "$ifname" "$vlan_id" "$mvrp"
             fi
             if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
                 USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
@@ -1750,7 +1759,7 @@ spec_step() {
             if [ -z "$n_id" ] || [ "$n_id" = "$n_val" ] || [ -z "$n_spec" ]; then
                 die "pod-runtime: --net requires <id>:<k=v,...>, 'private', or 'host'"
             fi
-            _n_kind="vlan" _n_if="" _n_master="" _n_vid="" _n_peer="" _n_addr="" _n_gw=""
+            _n_kind="vlan" _n_if="" _n_master="" _n_vid="" _n_peer="" _n_addr="" _n_gw="" _n_mvrp=""
             old_ifs="$IFS"; set -f; IFS=','
             for _npair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
                 case "$_npair" in
@@ -1761,6 +1770,7 @@ spec_step() {
                     peer=*)    _n_peer="${_npair#peer=}" ;;
                     addr=*)    _n_addr="${_npair#addr=}" ;;
                     gw=*)      _n_gw="${_npair#gw=}" ;;
+                    mvrp=*)    _n_mvrp="${_npair#mvrp=}" ;;
                 esac
             done
             IFS="$old_ifs"; set +f
@@ -1775,7 +1785,15 @@ spec_step() {
             if [ -n "$_n_gw" ] && ! printf '%s' "$_n_gw" | grep -Eq '^[0-9A-Fa-f:.]+$'; then
                 die "pod-runtime: invalid gw '${_n_gw}' in '${tok}'"
             fi
-            SPEC_NET_IFS="${SPEC_NET_IFS}${SPEC_NET_IFS:+${nl}}${n_id}${us}${_n_if}${us}${_n_master}${us}${_n_vid}${us}${_n_peer}${us}${_n_addr}${us}${_n_gw}${us}_"
+            if [ -n "$_n_mvrp" ]; then
+                _n_mvrp_lc="$(printf '%s' "$_n_mvrp" | LC_ALL=C tr 'A-Z' 'a-z')"
+                case "$_n_mvrp_lc" in
+                    on|yes|true|1)  _n_mvrp="on" ;;
+                    off|no|false|0) _n_mvrp="off" ;;
+                    *) die "pod-runtime: invalid mvrp '${_n_mvrp}' in '${tok}' (expected on/off/yes/no/true/false/1/0)" ;;
+                esac
+            fi
+            SPEC_NET_IFS="${SPEC_NET_IFS}${SPEC_NET_IFS:+${nl}}${n_id}${us}${_n_if}${us}${_n_master}${us}${_n_vid}${us}${_n_peer}${us}${_n_addr}${us}${_n_gw}${us}${_n_mvrp}${us}_"
             ;;
         --publish=*)
             priv_net=1

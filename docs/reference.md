@@ -139,7 +139,7 @@ sudo systemd-run -u pod-vlan-ping $(/usr/lib/systemd/pod-runtime execute \
 
 ## Networking, security presets, and logging notes
 
-- **802.1Q VLAN interfaces**: `Net=<id>:ifname=<if>,master=<parent>,kind=vlan,vlan_id=<id>[,addr=<cidr>,gw=<ip>]` requires `PrivateNetwork=yes` on the pod unit.
+- **802.1Q VLAN interfaces**: `Net=<id>:ifname=<if>,master=<parent>,kind=vlan,vlan_id=<id>[,addr=<cidr>,gw=<ip>,mvrp=on|off]` requires `PrivateNetwork=yes` on the pod unit. Optional `mvrp=` accepts `on`/`off`/`yes`/`no`/`true`/`false`/`1`/`0` (case-insensitive) and passes `mvrp on` or `mvrp off` to `ip link add ... type vlan`.
 - **Joined host network namespaces**: when `UserNS=pick` is set without `Net=private`, `Net=<id>:...`, or `Sysctl=`, `pod-runtime` leaves `--private-network` unset so `JoinsNamespaceOf=` continues to share another unit's network namespace.
 - **In-pod `systemd-networkd`**: enabled only in `Net=private` pods without `Net=<id>:...` when `.network` or `.netdev` files are present in `/etc/systemd/network`.
 - **Port publishing (`Publish=`)**: forwards TCP ports from the host to pod loopback (`127.0.0.1:<cport>`) and implies private networking. Stopping `pod-<name>.service` closes all published listeners automatically. UDP publishing is unsupported.
@@ -158,7 +158,7 @@ In `[X-Pod]` unit sections, pod-level keys must appear before the first `App=` l
 | --- | --- | --- | --- | --- |
 | `Stage1=` | `--stage1=<image>` | Pod | auto-resolved `stage1-*` | Stage 1 supervisor image name |
 | `Hostname=` | `--hostname=<name>` | Pod | pod `INVOCATION_ID` | Set and preserve hostname across Stage 1 and Stage 2 |
-| `Net=` | `--net=<val>`, `-n` | Pod | `host` | `host`, `private` (`-n`), or `<id>:<k=v,...>` for an 802.1Q VLAN (`kind=vlan` only) |
+| `Net=` | `--net=<val>`, `-n` | Pod | `host` | `host`, `private` (`-n`), or `<id>:<k=v,...>` for an 802.1Q VLAN (`kind=vlan` only; optional `mvrp=on\|off`) |
 | `Publish=` | `--publish=<spec>` | Pod or App | none | Forward TCP ports from the host to pod loopback (`auto`/`exposed`, `<port>`, `<hport>:<cport>`, `<ip>:<hport>:<cport>`, `[<ipv6>]:<hport>:<cport>`, optional `/tcp`; implies private networking; UDP is unsupported) |
 | `DNS=` | `--dns=<ip1,ip2>` | Pod | host `/etc/resolv.conf` | Comma-separated DNS servers for `/etc/resolv.conf` |
 | `Sysctl=` | `--sysctl=<k=v,...>` | Pod | none | Kernel sysctls applied in the private network namespace (repeatable) |
