@@ -1,5 +1,5 @@
 Name:           systemd-pod
-Version:        0.4.1
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        OCI-compatible, rkt-style pod runtime built on systemd and systemd-nspawn
 License:        Apache-2.0
@@ -59,6 +59,19 @@ fi
 %{_unitdir}/pod-.service.d/10-defaults.conf
 
 %changelog
+* Wed Dec 23 2026 Elijah Charles <elijah.charles@gmail.com> - 0.5.0-1
+- Implement facts-only anchorless deterministic leaderless scheduling in pod-mesh-ctl with flat cluster majority quorum, pure local sequential priority-ordered placement, and silent SETTLE_MS settling (zero anchors, epochs, CLAIM_INTENT, CLAIM_GRANT, RELEASED, or SPLIT_VOID)
+- Add core switch route-reflector peering (POD_MESH_ROUTE_REFLECTORS / mesh-rr) alongside lateral mesh-peers with BGP Graceful Restart disabled on all SAFI 133 cluster sessions
+- Enforce uniform TAKEOVER_HOLD across all four owned sub-states and vanished eligible peers (no SAFI 1 REAL_VIP interlock; host-originated WAKE_VIP paths carry Large Community 4294967295:196:10)
+- Add systemd WatchdogSec local fencing on mesh-bmp.service (mesh-fence-watchdog / ExecStopPost) with quorum-coupled watchdog petting, mid-WAKING cancellation on drain/evict/fence, startup stale wake-route cleanup, and epoch-free health vs voluntary auto-unevict (mesh-evict --reason health|voluntary)
+- Validate both sharp timing inequalities (takeover_hold_ms fencing bound with Max(lease_ms, watchdog_ms) and settle_ms > 2 * prop_delay_ms) with updated defaults (settle=2s, prop_delay=500ms, lease=6s, watchdog=6s, fence_stop=5s, takeover_hold=24s)
+
+* Wed Dec 23 2026 Elijah Charles <elijah.charles@gmail.com> - 0.4.2-1
+- Gate PromotePod on unified local hostability (Conflicts=, remaining memory/CPU capacity, drain, and mask/fail/veto) and emit 0 ms grantee-side RELEASED(e) (including un-echoed local persisted self-grants) whenever a locally stopped claimant or grantee can no longer host a bundle
+- Reserve tentative Pass-2 placement and headroom across ticks in strict (-weight, bundle_id) order for active local claims and live unreleased non-split-voided grants, preventing simultaneous multi-pod Conflicts= and capacity double-claims
+- Preserve newly promoted active bundles during the Pass-1 pre-active_units echo window and reserve stopping fenced bundles against conflicting or sibling promotions
+- Add grantee-side orphan sweep (with bracketed [<v6>]:<slot>:<epoch> notify target support) for uninstalled units and TAKEOVER_HOLD-guarded anchor withdrawal when a non-active grantee loses eligibility
+
 * Wed Dec 23 2026 Elijah Charles <elijah.charles@gmail.com> - 0.4.1-1
 - Adopt active-owner CLAIM_GRANT(slot, epoch) in Pass 1.5 once a rebooted or stale-epoch anchor finishes cooldown and EOR and observes a live 2-of-3 grant majority for a non-vetoed, non-drained, non-released owner, restoring 3-of-3 redundancy across rolling anchor reboots
 - Record owner flag in auto-unevict state and allow evicted active owners to auto-unevict on exact-epoch 2-of-3 peer grants and GC stale RELEASED once all three live anchors grant another slot, preventing permanent masking after simultaneous 3-anchor amnesia epoch resets

@@ -26,14 +26,17 @@ Subcommands:
   exec <app> <cmd> [args...]        Run a command inside a Stage 2 container
   enter                             Enter a Stage 2 container shell (pw_shell)
   stage2-post <app>                 Stamp Stage 2 UTS hostname
+  cleanup-network                   Delete 802.1Q VLAN interfaces inside private pod netns
   mesh-bootstrap                    Bootstrap MP-BGP SAFI 133 mesh units/sockets
   mesh-speak                        Run SAFI 133 BGP speaker (systemd socket)
   mesh-bmp                          Run FRR BMP solver consumer (systemd socket)
   mesh-notify <act> <target> [v6]   Send mesh state notification
   mesh-pre-withdraw <unit>          Run pre-withdraw hook for stopping mesh pod
-  mesh-evict <unit>                 Veto, runtime-mask, and stop mesh pod
+  mesh-evict [--reason health|voluntary] <unit>
+                                    Veto, runtime-mask, and stop mesh pod
   mesh-unevict <unit>               Runtime-unmask and clear veto for mesh pod
   mesh-health <unit>                Run Stage 2 readiness/liveness probe for mesh pod
+  mesh-fence-watchdog [--force]     Fence local mesh pods on unclean watchdog exit
   mesh-config                       Print resolved mesh configuration as JSON
   mesh-status [--json|-j]           Show cluster quorum, host headroom, and pod failover status
   mesh-compose-frr [--src <dir>] [--dst <dir>]
@@ -617,34 +620,49 @@ EOF
 
 # ---- Host network setup ----
 
+cleanup_pod_vlans() {
+    _self_ns="$(readlink /proc/self/ns/net 2>/dev/null || true)"
+    _init_ns="$(readlink /proc/1/ns/net 2>/dev/null || true)"
+    if [ -z "$_self_ns" ] || [ -z "$_init_ns" ] || [ "$_self_ns" = "$_init_ns" ]; then
+        return 0
+    fi
+    for _dev in $(ip -o link show type vlan 2>/dev/null | cut -d: -f2 | cut -d@ -f1); do
+        [ -n "$_dev" ] || continue
+        ip link del "$_dev" 2>/dev/null || true
+    done
+}
+
+cmd_cleanup_network() {
+    cleanup_pod_vlans
+}
+
 create_pod_vlan() {
     _cv_master="$1"
     _cv_ifname="$2"
     _cv_vlan_id="$3"
+    _cv_mvrp="${4:-}"
     _v_err="${RUN_DIR}/.vlan-err"
-    if nsenter --net=/proc/1/ns/net \
-        ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
+    set -- ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id"
+    if [ -n "$_cv_mvrp" ]; then
+        set -- "$@" mvrp "$_cv_mvrp"
+    fi
+    if nsenter --net=/proc/1/ns/net "$@" </dev/null 2>"$_v_err"; then
         rm -f "$_v_err"
         return 0
     fi
-    if ! timeout 3 nsenter --net=/proc/1/ns/net ip monitor link </dev/null 2>/dev/null | {
-        while IFS= read -r _ev; do
-            if nsenter --net=/proc/1/ns/net \
-                ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
-                exit 0
-            fi
-        done
-        if nsenter --net=/proc/1/ns/net \
-            ip link add link "$_cv_master" netns "$$" name "$_cv_ifname" type vlan id "$_cv_vlan_id" </dev/null 2>"$_v_err"; then
-            exit 0
+    _cv_i=0
+    while [ "$_cv_i" -lt 30 ]; do
+        sleep 0.1
+        if nsenter --net=/proc/1/ns/net "$@" </dev/null 2>"$_v_err"; then
+            rm -f "$_v_err"
+            return 0
         fi
-        exit 1
-    }; then
-        cat "$_v_err" >&2 || true
-        rm -f "$_v_err"
-        exit 1
-    fi
+        _cv_i=$((_cv_i + 1))
+    done
+    cat "$_v_err" >&2 || true
     rm -f "$_v_err"
+    cleanup_pod_vlans
+    exit 1
 }
 
 setup_network() {
@@ -681,18 +699,55 @@ setup_network() {
 
     _s1_net_cmds=""
     if [ -n "$SPEC_NET_IFS" ]; then
-        while IFS="$us" read -r n_id ifname master vlan_id peer addr gw _trail || [ -n "$n_id" ]; do
+        while IFS="$us" read -r n_id ifname master vlan_id peer addr gw mvrp _trail || [ -n "$n_id" ]; do
             [ -n "$n_id" ] || continue
             if [ "$_stage_only" -eq 1 ]; then
-                printf 'if %s ifname=%s kind=vlan master=%s vlan_id=%s peer=%s addr=%s gw=%s\n' \
-                    "$n_id" "$ifname" "$master" "$vlan_id" "$peer" "$addr" "$gw" \
-                    >> "${RUN_DIR}/stage-only-net.log"
+                if [ -n "$mvrp" ]; then
+                    printf 'if %s ifname=%s kind=vlan master=%s vlan_id=%s peer=%s addr=%s gw=%s mvrp=%s\n' \
+                        "$n_id" "$ifname" "$master" "$vlan_id" "$peer" "$addr" "$gw" "$mvrp" \
+                        >> "${RUN_DIR}/stage-only-net.log"
+                else
+                    printf 'if %s ifname=%s kind=vlan master=%s vlan_id=%s peer=%s addr=%s gw=%s\n' \
+                        "$n_id" "$ifname" "$master" "$vlan_id" "$peer" "$addr" "$gw" \
+                        >> "${RUN_DIR}/stage-only-net.log"
+                fi
             else
-                create_pod_vlan "$master" "$ifname" "$vlan_id"
+                create_pod_vlan "$master" "$ifname" "$vlan_id" "$mvrp"
             fi
             if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
                 USER_NS_MOVE_IFS="${USER_NS_MOVE_IFS}${USER_NS_MOVE_IFS:+ }${ifname}"
-                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}if [ ! -e \"/sys/class/net/${ifname}\" ]; then${nl}    if ! timeout 10 /bin/ip monitor link </dev/null 2>/dev/null | {${nl}        while IFS= read -r _ev; do${nl}            if [ -e \"/sys/class/net/${ifname}\" ]; then${nl}                exit 0${nl}            fi${nl}        done${nl}        [ -e \"/sys/class/net/${ifname}\" ] && exit 0${nl}        exit 1${nl}    }; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}fi${nl}/bin/ip link set dev ${ifname} up"
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}if [ ! -e \"/sys/class/net/${ifname}\" ]; then${nl}    if ! timeout 10 /bin/ip monitor link </dev/null 2>/dev/null | {${nl}        while IFS= read -r _ev; do${nl}            if [ -e \"/sys/class/net/${ifname}\" ]; then${nl}                exit 0${nl}            fi${nl}        done${nl}        [ -e \"/sys/class/net/${ifname}\" ] && exit 0${nl}        exit 1${nl}    }; then${nl}        echo \"Timed out waiting for interface ${ifname}\" >&2${nl}        exit 1${nl}    fi${nl}fi"
+            fi
+        done <<EOF
+${SPEC_NET_IFS}
+EOF
+    fi
+
+    # Apply sysctls after all interfaces exist and before bringing them up
+    # (for example accept_dad=0 / dad_transmits=0 must take effect before link-up).
+    if [ -n "$SPEC_SYSCTL" ]; then
+        while IFS= read -r sc_line || [ -n "$sc_line" ]; do
+            sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [ -n "$sc_line" ] || continue
+            if [ "$_stage_only" -eq 1 ]; then
+                printf '%s\n' "$sc_line" >> "${RUN_DIR}/stage-only-sysctl.log"
+            fi
+            if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+                _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\''/g")"
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
+            elif [ "$_stage_only" -eq 0 ]; then
+                sysctl -q -w "$sc_line"
+            fi
+        done <<EOF
+${SPEC_SYSCTL}
+EOF
+    fi
+
+    if [ -n "$SPEC_NET_IFS" ]; then
+        while IFS="$us" read -r n_id ifname master vlan_id peer addr gw _trail || [ -n "$n_id" ]; do
+            [ -n "$n_id" ] || continue
+            if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
+                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/bin/ip link set dev ${ifname} up"
                 if [ -n "$addr" ]; then
                     _s1_net_cmds="${_s1_net_cmds}${nl}/bin/ip addr add ${addr} dev ${ifname}"
                 fi
@@ -710,24 +765,6 @@ setup_network() {
             fi
         done <<EOF
 ${SPEC_NET_IFS}
-EOF
-    fi
-
-    if [ -n "$SPEC_SYSCTL" ]; then
-        while IFS= read -r sc_line || [ -n "$sc_line" ]; do
-            sc_line="$(printf '%s' "$sc_line" | sed 's/#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
-            [ -n "$sc_line" ] || continue
-            if [ "$_stage_only" -eq 1 ]; then
-                printf '%s\n' "$sc_line" >> "${RUN_DIR}/stage-only-sysctl.log"
-            fi
-            if [ "${USER_NS_ACTIVE:-0}" -eq 1 ]; then
-                _sc_q="$(printf '%s' "$sc_line" | sed "s/'/'\\\\''/g")"
-                _s1_net_cmds="${_s1_net_cmds}${_s1_net_cmds:+${nl}}/usr/sbin/sysctl -q -w '${_sc_q}'"
-            elif [ "$_stage_only" -eq 0 ]; then
-                sysctl -q -w "$sc_line"
-            fi
-        done <<EOF
-${SPEC_SYSCTL}
 EOF
     fi
 
@@ -1126,6 +1163,7 @@ Conflicts=shutdown.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/sh /etc/systemd/system/pod-net-setup.sh
+ExecStop=-/bin/sh -c 'for d in $(/bin/ip -o link show type vlan 2>/dev/null | cut -d: -f2 | cut -d@ -f1); do /bin/ip link del "$d" 2>/dev/null || true; done'
 EOF
             ln -sf "../pod-net-setup.service" "${UNIT_DIR}/pod-idle.target.wants/pod-net-setup.service"
         fi
@@ -1721,7 +1759,7 @@ spec_step() {
             if [ -z "$n_id" ] || [ "$n_id" = "$n_val" ] || [ -z "$n_spec" ]; then
                 die "pod-runtime: --net requires <id>:<k=v,...>, 'private', or 'host'"
             fi
-            _n_kind="vlan" _n_if="" _n_master="" _n_vid="" _n_peer="" _n_addr="" _n_gw=""
+            _n_kind="vlan" _n_if="" _n_master="" _n_vid="" _n_peer="" _n_addr="" _n_gw="" _n_mvrp=""
             old_ifs="$IFS"; set -f; IFS=','
             for _npair in $(printf '%s' "$n_spec" | tr -d ' \t\r\n'); do
                 case "$_npair" in
@@ -1732,6 +1770,7 @@ spec_step() {
                     peer=*)    _n_peer="${_npair#peer=}" ;;
                     addr=*)    _n_addr="${_npair#addr=}" ;;
                     gw=*)      _n_gw="${_npair#gw=}" ;;
+                    mvrp=*)    _n_mvrp="${_npair#mvrp=}" ;;
                 esac
             done
             IFS="$old_ifs"; set +f
@@ -1746,7 +1785,15 @@ spec_step() {
             if [ -n "$_n_gw" ] && ! printf '%s' "$_n_gw" | grep -Eq '^[0-9A-Fa-f:.]+$'; then
                 die "pod-runtime: invalid gw '${_n_gw}' in '${tok}'"
             fi
-            SPEC_NET_IFS="${SPEC_NET_IFS}${SPEC_NET_IFS:+${nl}}${n_id}${us}${_n_if}${us}${_n_master}${us}${_n_vid}${us}${_n_peer}${us}${_n_addr}${us}${_n_gw}${us}_"
+            if [ -n "$_n_mvrp" ]; then
+                _n_mvrp_lc="$(printf '%s' "$_n_mvrp" | LC_ALL=C tr 'A-Z' 'a-z')"
+                case "$_n_mvrp_lc" in
+                    on|yes|true|1)  _n_mvrp="on" ;;
+                    off|no|false|0) _n_mvrp="off" ;;
+                    *) die "pod-runtime: invalid mvrp '${_n_mvrp}' in '${tok}' (expected on/off/yes/no/true/false/1/0)" ;;
+                esac
+            fi
+            SPEC_NET_IFS="${SPEC_NET_IFS}${SPEC_NET_IFS:+${nl}}${n_id}${us}${_n_if}${us}${_n_master}${us}${_n_vid}${us}${_n_peer}${us}${_n_addr}${us}${_n_gw}${us}${_n_mvrp}${us}_"
             ;;
         --publish=*)
             priv_net=1
@@ -2600,7 +2647,7 @@ EOF
     fi
 
     MESH_ENABLED=0
-    if [ -n "${POD_MESH_NODES:-}" ]; then
+    if [ -n "${POD_MESH_NODES:-}${POD_MESH_PEERS:-}${POD_MESH_ROUTE_REFLECTORS:-}${POD_MESH_CORE_RR:-}${POD_MESH_ANCHORS:-}" ]; then
         MESH_ENABLED=1
     fi
 
@@ -3726,7 +3773,10 @@ case "$cmd" in
     stage2-run-init)
         init_stage2_run "${1:?}" "${2:?}" 1
         ;;
-    mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-pre-withdraw|mesh-evict|mesh-unevict|mesh-health|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
+    cleanup-network)
+        cmd_cleanup_network "$@"
+        ;;
+    mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-pre-withdraw|mesh-evict|mesh-unevict|mesh-health|mesh-fence-watchdog|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
         exec /usr/lib/systemd/pod-mesh-ctl "${cmd#mesh-}" "$@"
         ;;
     *)
