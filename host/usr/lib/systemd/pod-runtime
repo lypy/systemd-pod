@@ -35,6 +35,15 @@ Subcommands:
   mesh-evict [--reason health|voluntary] <unit>
                                     Veto, runtime-mask, and stop mesh pod
   mesh-unevict <unit>               Runtime-unmask and clear veto for mesh pod
+  mesh-stop [--wait] [--timeout <sec>] <unit>
+                                    Stop mesh pod cluster-wide
+  mesh-start [--wait] [--timeout <sec>] <unit>
+                                    Start mesh pod cluster-wide
+  mesh-restart [--in-place] [--timeout <sec>] <unit>
+                                    Restart mesh pod (handover if peer fits, else in-place)
+  mesh-drain [--wait] [--timeout <sec>]
+                                    Drain local host of mesh pods
+  mesh-undrain                      Clear local host drain state
   mesh-health <unit>                Run Stage 2 readiness/liveness probe for mesh pod
   mesh-fence-watchdog [--force]     Fence local mesh pods on unclean watchdog exit
   mesh-config                       Print resolved mesh configuration as JSON
@@ -3778,6 +3787,21 @@ case "$cmd" in
         ;;
     mesh-bootstrap|mesh-speak|mesh-bmp|mesh-notify|mesh-pre-withdraw|mesh-evict|mesh-unevict|mesh-health|mesh-fence-watchdog|mesh-config|mesh-status|mesh-compose-frr|mesh-reload-frr|mesh-sync-firewall)
         exec /usr/lib/systemd/pod-mesh-ctl "${cmd#mesh-}" "$@"
+        ;;
+    mesh-stop)
+        exec /usr/lib/systemd/pod-mesh-ctl stop-pod "$@"
+        ;;
+    mesh-start)
+        exec /usr/lib/systemd/pod-mesh-ctl start-pod "$@"
+        ;;
+    mesh-restart)
+        exec /usr/lib/systemd/pod-mesh-ctl restart-pod "$@"
+        ;;
+    mesh-drain)
+        exec /usr/lib/systemd/pod-mesh-ctl drain-host "$@"
+        ;;
+    mesh-undrain)
+        exec /usr/lib/systemd/pod-mesh-ctl undrain-host "$@"
         ;;
     *)
         usage

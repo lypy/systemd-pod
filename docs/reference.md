@@ -207,7 +207,12 @@ In `[X-Pod]` unit sections, pod-level keys must appear before the first `App=` l
 | `pod-runtime mesh-config` | Print resolved local cluster configuration and timer safety flags as JSON |
 | `pod-runtime mesh-evict [--reason health|voluntary] <unit>` | Veto, flush wake routes, stop, and runtime-mask `<unit>` on the local host (default `--reason voluntary`) |
 | `pod-runtime mesh-unevict <unit>` | Runtime-unmask `<unit>`, reset failed state, and clear its local veto (refuses persistently `/etc`-masked units) |
-| `pod-runtime mesh-notify <action> <target> [v6]` | Send a cluster or local state notification (for example `drain-node local`, `undrain-node local`, `stop-cluster`, `start-cluster`, `wake`) |
+| `pod-runtime mesh-stop [--wait] [--timeout <sec>] <unit>` | Stop a mobile pod cluster-wide (default wait timeout `60s`) |
+| `pod-runtime mesh-start [--wait] [--timeout <sec>] <unit>` | Start a mobile pod cluster-wide (default wait timeout `60s`) |
+| `pod-runtime mesh-restart [--in-place] [--timeout <sec>] <unit>` | Restart a mobile pod via voluntary peer handover if a peer fits, otherwise stop/start in-place (default timeout `60s`) |
+| `pod-runtime mesh-drain [--wait] [--timeout <sec>]` | Drain all mobile pods off the local host (default wait timeout `120s`) |
+| `pod-runtime mesh-undrain` | Clear local host drain state |
+| `pod-runtime mesh-notify <action> <target> [v6]` | Send a cluster or local state notification (for example `drain-node local`, `undrain-node local`, `stop-pod`, `start-pod`, `wake`) |
 | `pod-runtime mesh-reload-frr [--test]` | Compose runtime FRR configuration and validate (`--test`) or reload it inside `pod-bgp.service` |
 | `pod-runtime mesh-compose-frr [--src <dir>] [--dst <dir>]` | Compose runtime FRR configuration with mesh peering into `/run/systemd-pod-mesh-frr` (or `--dst`) |
 | `pod-runtime mesh-sync-firewall` | Synchronise `ip6tables` rules for cluster BGP peers (`POD-MESH-BGP`) and sleeping-pod wake triggers (`POD-MESH-WAKE`) |

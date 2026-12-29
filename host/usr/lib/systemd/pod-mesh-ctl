@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Facts-only anchorless deterministic MP-BGP SAFI 133 mesh control plane for systemd-pod v0.5.0."""
+"""Facts-only anchorless deterministic MP-BGP SAFI 133 mesh control plane for systemd-pod v0.5.1."""
 
 from __future__ import annotations
 
@@ -245,6 +245,7 @@ class ReconcilerState:
     observed_elig_peers: dict[str, set[IPv6Address]] = field(default_factory=dict)
     ungraceful_lost_ms: dict[str, int] = field(default_factory=dict)
     settle_since_ms: dict[str, int] = field(default_factory=dict)
+    last_unplaceable_reason: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1474,6 +1475,8 @@ _NOTIFY_POD_ACTIONS: Final[dict[str, tuple[bool, PodWireState]]] = {
     "wake": (False, PodWireState.WAKING),
     "ready": (False, PodWireState.READY),
     "unready": (True, PodWireState.READY),
+    "stop-pod": (False, PodWireState.STOPPED),
+    "start-pod": (True, PodWireState.STOPPED),
     "stop-cluster": (False, PodWireState.STOPPED),
     "start-cluster": (True, PodWireState.STOPPED),
     "veto": (False, PodWireState.VETOED),
@@ -1786,6 +1789,59 @@ def _index_safi_rib(rules: list[FlowSpecRule]) -> RibIndex:
     )
 
 
+def _build_conflicts_map(pods: list[PodSpec]) -> dict[str, set[str]]:
+    pod_names = {p.name for p in pods}
+    conflicts_map: dict[str, set[str]] = {p.name: set() for p in pods}
+    for p in pods:
+        for c in p.conflicts:
+            if c != p.name:
+                conflicts_map[p.name].add(c)
+                if c in pod_names:
+                    conflicts_map[c].add(p.name)
+    return conflicts_map
+
+
+def _explain_unplaceable(
+    pod_v6: IPv6Address,
+    req_mem_16m: int,
+    req_cpu_pct: int,
+    rib: RibIndex,
+    *,
+    self_v6: IPv6Address | None = None,
+    local_drained: bool = False,
+    local_veto_kind: str = "",
+    local_vetoed: bool = False,
+    forbidden_hosts: set[IPv6Address] | frozenset[IPv6Address] = _EMPTY_V6,
+) -> str:
+    if not rib.live_hosts:
+        return "no live hosts"
+    elig_p = rib.eligible_srcs.get(pod_v6, _EMPTY_V6)
+    veto_p = rib.veto_srcs.get(pod_v6, _EMPTY_V6)
+    reasons: list[str] = []
+    for h in sorted(rib.live_hosts, key=int):
+        is_self = self_v6 is not None and h == self_v6
+        if h in rib.drained_nodes or (is_self and local_drained):
+            reasons.append(f"{h} drained")
+        elif h in veto_p or (is_self and local_vetoed):
+            if is_self and local_veto_kind:
+                reasons.append(f"{h} vetoed ({local_veto_kind})")
+            else:
+                reasons.append(f"{h} vetoed")
+        elif h not in elig_p:
+            reasons.append(f"{h} not eligible")
+        elif h in forbidden_hosts:
+            reasons.append(f"{h} conflicts")
+        elif (st := rib.nodes.get(h)) is not None:
+            short: list[str] = []
+            if st.rem_mem < req_mem_16m:
+                short.append(f"mem (rem {st.rem_mem * 16}M < req {req_mem_16m * 16}M)")
+            if st.rem_cpu < req_cpu_pct:
+                short.append(f"cpu (rem {st.rem_cpu}% < req {req_cpu_pct}%)")
+            if short:
+                reasons.append(f"{h} insufficient {', '.join(short)}")
+    return "; ".join(reasons)
+
+
 def _state_semantic_sig(state: ReconcilerState) -> tuple[Any, ...]:
     return (
         state.quorum_active,
@@ -1867,6 +1923,7 @@ def compute_reconcile_plan(
         state.settle_since_ms.clear()
         state.ungraceful_lost_ms.clear()
         state.observed_elig_peers.clear()
+        state.last_unplaceable_reason.clear()
         notify_actions: list[tuple[str, str]] = []
         withdrawn_names: set[str] = set()
         for p in pods:
@@ -1897,14 +1954,7 @@ def compute_reconcile_plan(
     next_wakeup_ms = min(3_000, max(500, timing.lease_ms // 4))
 
     ordered_pods = sorted(pods, key=lambda x: (-x.weight, x.name))
-    pod_names = {p.name for p in ordered_pods}
-    conflicts_map: dict[str, set[str]] = {p.name: set() for p in ordered_pods}
-    for p in ordered_pods:
-        for c in p.conflicts:
-            if c != p.name:
-                conflicts_map[p.name].add(c)
-                if c in pod_names:
-                    conflicts_map[c].add(p.name)
+    conflicts_map = _build_conflicts_map(ordered_pods)
 
     def _is_self_vetoed(p: PodSpec) -> bool:
         return local_drained or p.masked or p.failed or bool(vk_map.get(p.name))
@@ -1959,6 +2009,7 @@ def compute_reconcile_plan(
             if state.ungraceful_lost_ms.pop(p.name, None) is not None:
                 _log(f"takeover hold cleared for {p.name} (owner {winner} active)")
             state.settle_since_ms.pop(p.name, None)
+            state.last_unplaceable_reason.pop(p.name, None)
 
             # DualOwnedTieBreakYield (Option A): loser unconditionally fences + withdraws.
             if self_v6 in active_owners_set and winner != self_v6:
@@ -2014,6 +2065,7 @@ def compute_reconcile_plan(
                 if state.ungraceful_lost_ms.pop(p.name, None) is not None:
                     _log(f"takeover hold cleared for {p.name} (stopped)")
                 state.settle_since_ms.pop(p.name, None)
+                state.last_unplaceable_reason.pop(p.name, None)
             else:
                 cur_elig_peers = {
                     h
@@ -2072,9 +2124,11 @@ def compute_reconcile_plan(
     # Pass 2: Sequential priority-ordered pure local place() + silent SETTLE_MS
     for p in ordered_pods:
         if p.name in planned_owners:
+            state.last_unplaceable_reason.pop(p.name, None)
             continue
         if p.v6 in stopped_pods:
             state.settle_since_ms.pop(p.name, None)
+            state.last_unplaceable_reason.pop(p.name, None)
             continue
 
         eligible_hosts = set(nodes.keys()) & (
@@ -2092,8 +2146,26 @@ def compute_reconcile_plan(
         winner_st = min(candidates, default=None)
         if winner_st is None:
             state.settle_since_ms.pop(p.name, None)
+            if p.name in held_pods:
+                state.last_unplaceable_reason.pop(p.name, None)
+            else:
+                reason = _explain_unplaceable(
+                    p.v6,
+                    p.req_mem_16m,
+                    p.req_cpu_pct,
+                    rib,
+                    self_v6=self_v6,
+                    local_drained=local_drained,
+                    local_veto_kind=vk_map.get(p.name, ""),
+                    local_vetoed=p.masked or p.failed or bool(vk_map.get(p.name)),
+                    forbidden_hosts=forbidden_hosts,
+                )
+                if reason and state.last_unplaceable_reason.get(p.name) != reason:
+                    _log(f"pod {p.name} unplaceable: {reason}")
+                    state.last_unplaceable_reason[p.name] = reason
             continue
 
+        state.last_unplaceable_reason.pop(p.name, None)
         winner_st.deduct(p.req_mem_16m, p.req_cpu_pct)
         planned_owners[p.name] = winner_st.addr
 
@@ -2187,6 +2259,7 @@ def marshal_cluster_status(
     *,
     local_waking_v6s: set[IPv6Address] | frozenset[IPv6Address] = _EMPTY_V6,
     timers: dict[str, Any] | None = None,
+    pod_specs: list[PodSpec] | None = None,
 ) -> dict[str, Any]:
     rib = _index_safi_rib(rules)
     drained_nodes = rib.drained_nodes
@@ -2223,6 +2296,39 @@ def marshal_cluster_status(
             "mem_mb": mem_mb,
             "cpu_pct": cpu_pct,
         })
+
+    specs_by_v6: dict[IPv6Address, PodSpec] = {sp.v6: sp for sp in (pod_specs or ())}
+    conflicts_map = _build_conflicts_map(list(pod_specs)) if pod_specs else {}
+    rem_nodes = {
+        h: HostState(addr=st.addr, rem_mem=st.max_mem, rem_cpu=st.max_cpu, max_mem=st.max_mem, max_cpu=st.max_cpu)
+        for h, st in nodes.items()
+    }
+    pod_owner_by_name: dict[str, IPv6Address] = {}
+    for dst_o, osrcs in owned_srcs.items():
+        if not osrcs:
+            continue
+        winner_o = min(
+            osrcs,
+            key=lambda h: (0 if h in ready_srcs.get(dst_o, _EMPTY_V6) else 1, int(h)),
+        )
+        sp_o = specs_by_v6.get(dst_o)
+        if sp_o is not None:
+            pod_owner_by_name[sp_o.name] = winner_o
+            if winner_o in rem_nodes:
+                rem_nodes[winner_o].deduct(sp_o.req_mem_16m, sp_o.req_cpu_pct)
+    rem_rib = RibIndex(
+        drained_nodes=drained_nodes,
+        nodes=rem_nodes,
+        live_hosts=live_hosts,
+        eligible_srcs=eligible_srcs,
+        veto_srcs=veto_srcs,
+        owned_srcs=owned_srcs,
+        running_srcs=rib.running_srcs,
+        ready_srcs=ready_srcs,
+        paused_srcs=paused_srcs,
+        waking_srcs=waking_srcs,
+        stopped_pods=stopped_pods,
+    )
 
     all_pod_v6s = (
         set(eligible_srcs)
@@ -2265,7 +2371,7 @@ def marshal_cluster_status(
         else:
             phase = "unowned"
 
-        pods_out.append({
+        pod_entry: dict[str, Any] = {
             "v6": str(dst),
             "owner": str(owners[0]) if owners else "-",
             "phase": phase,
@@ -2275,7 +2381,20 @@ def marshal_cluster_status(
             "waking_on": [str(h) for h in waking_on],
             "eligible": [str(h) for h in eligible_sorted],
             "vetoed": [str(h) for h in vetoed_sorted],
-        })
+        }
+        if phase == "unowned":
+            sp_u = specs_by_v6.get(dst)
+            req_m = sp_u.req_mem_16m if sp_u is not None else 0
+            req_c = sp_u.req_cpu_pct if sp_u is not None else 0
+            forb = (
+                {pod_owner_by_name[cid] for cid in conflicts_map.get(sp_u.name, ()) if cid in pod_owner_by_name}
+                if sp_u is not None
+                else _EMPTY_V6
+            )
+            reason = _explain_unplaceable(dst, req_m, req_c, rem_rib, forbidden_hosts=forb)
+            if reason:
+                pod_entry["unplaceable_reason"] = reason
+        pods_out.append(pod_entry)
 
     out: dict[str, Any] = {
         "observer": str(self_v6),
@@ -2959,7 +3078,7 @@ def cmd_bootstrap() -> None:
             "ExecStart=/usr/lib/systemd/pod-runtime mesh-evict --reason health %i\n"
         ),
         RUN_UNITS_DIR / "pod-mesh-.service.d/10-mesh.conf": (
-            "[Unit]\nBindsTo=mesh-elect@%N.target\nAfter=mesh-elect@%N.target\n"
+            "[Unit]\nRefuseManualStart=yes\nRefuseManualStop=yes\nBindsTo=mesh-elect@%N.target\nAfter=mesh-elect@%N.target\n"
             "Wants=mesh-health@%N.service\nOnFailure=mesh-stepdown@%N.service\n\n"
             "[Service]\n"
             "ExecStartPost=/usr/lib/systemd/pod-runtime mesh-notify announce %N\n"
@@ -3072,11 +3191,13 @@ def cmd_notify(
     v6 = _resolve_unit_v6(unit_prefix, explicit_v6)
 
     match action:
-        case "stop-cluster":
+        case "stop-pod" | "stop-cluster":
             if v6:
                 atomic_write_text(STATE_DIR / "stopped" / unit_prefix, v6, mode=0o600)
-        case "start-cluster":
+            action = "stop-pod"
+        case "start-pod" | "start-cluster":
             (STATE_DIR / "stopped" / unit_prefix).unlink(missing_ok=True)
+            action = "start-pod"
         case "veto":
             if v6:
                 atomic_write_text(STATE_DIR / "vetoed" / unit_prefix, v6, mode=0o600)
@@ -3236,6 +3357,48 @@ def cmd_pre_withdraw(target: str) -> None:
     _log(f"pre-withdraw hook {hook} for {unit_prefix} finished rc={res.returncode} in {elapsed:.2f}s")
 
 
+def _find_capable_peer(
+    self_v6: IPv6Address,
+    unit_prefix: str,
+    rules: list[FlowSpecRule],
+    *,
+    meta: PodSpec | None = None,
+    pod_specs: list[PodSpec] | None = None,
+) -> IPv6Address | None:
+    if meta is None:
+        meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
+    if meta is None:
+        return None
+    rib = _index_safi_rib(rules)
+    specs = pod_specs if pod_specs is not None else discover_all_mesh_pods()
+    specs_by_v6 = {sp.v6: sp for sp in specs}
+    conflicts_map = _build_conflicts_map(specs)
+    pod_owner_by_name: dict[str, IPv6Address] = {}
+    for dst_o, osrcs in rib.owned_srcs.items():
+        if not osrcs:
+            continue
+        winner_o = min(
+            osrcs,
+            key=lambda h: (0 if h in rib.ready_srcs.get(dst_o, _EMPTY_V6) else 1, int(h)),
+        )
+        sp_o = specs_by_v6.get(dst_o)
+        if sp_o is not None:
+            pod_owner_by_name[sp_o.name] = winner_o
+            if winner_o in rib.nodes and sp_o.name != meta.name:
+                rib.nodes[winner_o].deduct(sp_o.req_mem_16m, sp_o.req_cpu_pct)
+    forbidden = {pod_owner_by_name[cid] for cid in conflicts_map.get(meta.name, ()) if cid in pod_owner_by_name}
+    elig = rib.eligible_srcs.get(meta.v6, _EMPTY_V6) - rib.veto_srcs.get(meta.v6, _EMPTY_V6)
+    candidates = [
+        rib.nodes[h]
+        for h in (set(rib.nodes.keys()) & elig - forbidden)
+        if h != self_v6
+        and rib.nodes[h].rem_mem >= meta.req_mem_16m
+        and rib.nodes[h].rem_cpu >= meta.req_cpu_pct
+    ]
+    winner_st = min(candidates, default=None)
+    return winner_st.addr if winner_st is not None else None
+
+
 def cmd_evict(target: str, reason: str = "voluntary") -> None:
     reason_norm = reason.strip().lower()
     if reason_norm not in ("health", "voluntary"):
@@ -3246,6 +3409,20 @@ def cmd_evict(target: str, reason: str = "voluntary") -> None:
     v6 = _resolve_unit_v6(unit_prefix)
     unit_timeout = _read_unit_timeout_stop_sec(unit_prefix)
     stop_timeout = min(300, max(45, (unit_timeout or 30) + 30))
+    meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
+
+    if reason_norm == "voluntary":
+        try:
+            cfg = load_mesh_config()
+            self_v6 = parse_v6(cfg["self_v6"])
+            _, rules = _fetch_bgpd_outputs(cfg, timeout=5.0, require_unicast=True)
+            if _find_capable_peer(self_v6, unit_prefix, rules, meta=meta) is None:
+                _log(
+                    f"WARNING: voluntary evict of {unit_prefix}: no other eligible "
+                    "non-vetoed peer has sufficient capacity to take over"
+                )
+        except (Exception, SystemExit):
+            pass
 
     if v6:
         atomic_write_text(STATE_DIR / "vetoed" / unit_prefix, v6, mode=0o600)
@@ -3263,25 +3440,35 @@ def cmd_evict(target: str, reason: str = "voluntary") -> None:
     (STATE_DIR / "paused" / unit_prefix).unlink(missing_ok=True)
     (STATE_DIR / "waking" / unit_prefix).unlink(missing_ok=True)
     (STATE_DIR / "ready" / unit_prefix).unlink(missing_ok=True)
-    meta = parse_unit_file_metadata(unit_prefix, check_failed=False)
     if meta is not None and meta.wake_vips:
         _sync_pod_wake_routes(meta, install=False)
         sync_wake_firewall()
     elif had_wake:
         sync_wake_firewall()
 
+    # Stop only mesh-elect@.target; RefuseManualStop=yes rejects direct systemctl stop on pod-mesh-*.service.
     stop_targets = [f"mesh-elect@{unit_prefix}.target"]
-    stop_services = [_unit_service(unit_prefix)]
+    svc = _unit_service(unit_prefix)
+    need_kill = False
     try:
         subprocess.run(
-            ["/bin/systemctl", "stop", *stop_targets, *stop_services],
+            ["/bin/systemctl", "stop", *stop_targets],
             check=False,
             timeout=stop_timeout,
         )
+        try:
+            chk = subprocess.run(
+                ["/bin/systemctl", "is-active", "--quiet", svc],
+                check=False,
+                timeout=5,
+            )
+            need_kill = chk.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            need_kill = True
     except subprocess.TimeoutExpired:
         try:
             subprocess.run(
-                ["/bin/systemctl", "kill", "--signal=SIGKILL", "--kill-who=all", *stop_services],
+                ["/bin/systemctl", "kill", "--signal=SIGKILL", "--kill-who=all", svc],
                 check=False,
                 timeout=10,
             )
@@ -3289,15 +3476,25 @@ def cmd_evict(target: str, reason: str = "voluntary") -> None:
             pass
         try:
             subprocess.run(
-                ["/bin/systemctl", "stop", *stop_targets, *stop_services],
+                ["/bin/systemctl", "stop", *stop_targets],
                 check=False,
                 timeout=15,
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
 
+    if need_kill:
+        try:
+            subprocess.run(
+                ["/bin/systemctl", "kill", "--signal=SIGKILL", "--kill-who=all", svc],
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
     subprocess.run(
-        ["/bin/systemctl", "mask", "--runtime", _unit_service(unit_prefix)],
+        ["/bin/systemctl", "mask", "--runtime", svc],
         check=False,
         timeout=10,
     )
@@ -4040,7 +4237,7 @@ def cmd_speak() -> None:
                                         )
                                         if all_wake_vips:
                                             wake_pkt = build_wake_vips_updates(True, all_wake_vips)
-                                    elif act in ("ready", "withdraw", "stop-cluster", "veto", "ineligible"):
+                                    elif act in ("ready", "withdraw", "stop-pod", "stop-cluster", "veto", "ineligible"):
                                         wake_pkt = build_wake_vips_updates(
                                             True, _collect_unit_wake_vips(p_pref)
                                         )
@@ -4180,7 +4377,6 @@ def fence_local_pods(
         units_to_stop = [
             "mesh-quorum.target",
             "mesh-elect@*.target",
-            "pod-mesh-*.service",
         ]
         service_units = ["pod-mesh-*.service"]
         has_units_to_stop = True
@@ -4227,9 +4423,7 @@ def fence_local_pods(
         except (OSError, subprocess.TimeoutExpired):
             target_units = list(stems)
 
-        units_to_stop = [
-            u for p in target_units for u in (f"mesh-elect@{p}.target", f"{p}.service")
-        ]
+        units_to_stop = [f"mesh-elect@{p}.target" for p in target_units]
         service_units = [f"{p}.service" for p in target_units]
         has_units_to_stop = bool(target_units)
 
@@ -4775,12 +4969,15 @@ def cmd_status(as_json: bool = False) -> None:
         "settle_safe": cfg.get("settle_safe", True),
         "fencing_min_takeover_hold_ms": cfg.get("fencing_min_takeover_hold_ms"),
     }
+    pod_specs = discover_all_mesh_pods()
+    v6_to_name = {str(sp.v6): sp.name for sp in pod_specs}
     report = marshal_cluster_status(
         self_v6,
         cluster_nodes,
         rules,
         local_waking_v6s=_read_local_waking_v6s(),
         timers=timers,
+        pod_specs=pod_specs,
     )
     if as_json:
         print(json.dumps(report, indent=2))
@@ -4810,12 +5007,176 @@ def cmd_status(as_json: bool = False) -> None:
             f"  {p['v6']:<22} {p['owner']:<18} {p['phase']:<14} "
             f"{elig_s:<24} {veto_s:<20}"
         )
+    for p in report["pods"]:
+        reason = p.get("unplaceable_reason")
+        if reason:
+            label = v6_to_name.get(p["v6"], p["v6"])
+            print(f"Unplaceable: {label}: {reason}")
+
+
+def _poll_rib(
+    cfg: dict[str, Any],
+    predicate: Any,
+    timeout_sec: float,
+    poll_interval: float = 0.5,
+) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        try:
+            _, rules = _fetch_bgpd_outputs(cfg, timeout=5.0, require_unicast=True)
+            if predicate(_index_safi_rib(rules)):
+                return True
+        except (OSError, RuntimeError, ValueError):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_interval, remaining))
+
+
+def cmd_stop_pod(target: str, *, wait: bool = False, timeout_sec: float = 60.0) -> None:
+    unit_prefix = _unit_stem(target)
+    v6_str = _resolve_unit_v6(unit_prefix)
+    cmd_notify("stop-pod", unit_prefix, v6_str)
+    if not wait:
+        return
+    if not v6_str:
+        sys.exit(f"Cannot resolve POD_MESH_V6 for {unit_prefix}")
+    cfg = load_mesh_config()
+    v6 = parse_v6(v6_str)
+    if not _poll_rib(cfg, lambda rib: not rib.owned_srcs.get(v6), timeout_sec):
+        sys.exit(f"Timed out after {timeout_sec:g}s waiting for {unit_prefix} to stop")
+
+
+def cmd_start_pod(target: str, *, wait: bool = False, timeout_sec: float = 60.0) -> None:
+    unit_prefix = _unit_stem(target)
+    v6_str = _resolve_unit_v6(unit_prefix)
+    cmd_notify("start-pod", unit_prefix, v6_str)
+    if not wait:
+        return
+    if not v6_str:
+        sys.exit(f"Cannot resolve POD_MESH_V6 for {unit_prefix}")
+    cfg = load_mesh_config()
+    v6 = parse_v6(v6_str)
+    if not _poll_rib(
+        cfg,
+        lambda rib: bool(rib.ready_srcs.get(v6) or rib.paused_srcs.get(v6)),
+        timeout_sec,
+    ):
+        sys.exit(f"Timed out after {timeout_sec:g}s waiting for {unit_prefix} to become ready/paused")
+
+
+def cmd_restart_pod(target: str, *, in_place: bool = False, timeout_sec: float = 60.0) -> None:
+    unit_prefix = _unit_stem(target)
+    cfg = load_mesh_config()
+    self_v6 = parse_v6(cfg["self_v6"])
+    v6_str = _resolve_unit_v6(unit_prefix)
+    if not v6_str:
+        sys.exit(f"Cannot resolve POD_MESH_V6 for {unit_prefix}")
+    v6 = parse_v6(v6_str)
+    _, rules = _fetch_bgpd_outputs(cfg, timeout=5.0, require_unicast=True)
+    rib = _index_safi_rib(rules)
+    is_local_owner = self_v6 in rib.owned_srcs.get(v6, _EMPTY_V6)
+    peer = None if (in_place or not is_local_owner) else _find_capable_peer(self_v6, unit_prefix, rules)
+    if peer is not None:
+        _log(f"restarting {unit_prefix} via voluntary handover (candidate peer {peer})")
+        cmd_evict(unit_prefix, reason="voluntary")
+        if not _poll_rib(
+            cfg,
+            lambda r: any(
+                h != self_v6
+                for h in (r.ready_srcs.get(v6, _EMPTY_V6) | r.paused_srcs.get(v6, _EMPTY_V6))
+            ),
+            timeout_sec,
+        ):
+            sys.exit(f"Timed out after {timeout_sec:g}s waiting for peer takeover of {unit_prefix}")
+        return
+
+    _log(f"restarting {unit_prefix} in-place via stop-pod/start-pod")
+    cmd_notify("stop-pod", unit_prefix, v6_str)
+    if not _poll_rib(cfg, lambda r: not r.owned_srcs.get(v6), timeout_sec):
+        sys.exit(f"Timed out after {timeout_sec:g}s waiting for {unit_prefix} to stop")
+    cmd_notify("start-pod", unit_prefix, v6_str)
+    if not _poll_rib(
+        cfg,
+        lambda r: bool(r.ready_srcs.get(v6) or r.paused_srcs.get(v6)),
+        timeout_sec,
+    ):
+        sys.exit(f"Timed out after {timeout_sec:g}s waiting for {unit_prefix} to become ready/paused")
+
+
+def cmd_drain_host(*, wait: bool = False, timeout_sec: float = 120.0) -> None:
+    cmd_notify("drain-node", "host")
+    if not wait:
+        return
+    cfg = load_mesh_config()
+    self_v6 = parse_v6(cfg["self_v6"])
+    if not _poll_rib(
+        cfg,
+        lambda r: not any(self_v6 in srcs for srcs in r.owned_srcs.values()),
+        timeout_sec,
+    ):
+        sys.exit(f"Timed out after {timeout_sec:g}s waiting for host {self_v6} to drain")
+
+
+def cmd_undrain_host() -> None:
+    cmd_notify("undrain-node", "host")
+
+
+def _parse_wait_timeout_args(
+    args: list[str],
+    *,
+    cmd_name: str,
+    default_timeout: float,
+    expect_target: bool,
+    allow_in_place: bool = False,
+) -> tuple[str, bool, bool, float]:
+    wait = False
+    in_place = False
+    timeout_sec = default_timeout
+    targets: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--wait" and not allow_in_place:
+            wait = True
+            i += 1
+        elif arg == "--in-place" and allow_in_place:
+            in_place = True
+            i += 1
+        elif arg == "--timeout" and i + 1 < len(args):
+            try:
+                timeout_sec = float(args[i + 1])
+            except ValueError:
+                sys.exit(f"Invalid --timeout value: {args[i + 1]!r}")
+            i += 2
+        elif arg.startswith("--timeout="):
+            raw = arg.split("=", 1)[1]
+            try:
+                timeout_sec = float(raw)
+            except ValueError:
+                sys.exit(f"Invalid --timeout value: {raw!r}")
+            i += 1
+        elif arg.startswith("-"):
+            sys.exit(f"Unknown {cmd_name} option: {arg}")
+        else:
+            targets.append(arg)
+            i += 1
+    if timeout_sec < 0:
+        sys.exit(f"Invalid --timeout value: {timeout_sec} (must be >= 0)")
+    if expect_target and len(targets) != 1:
+        flags = "[--in-place] " if allow_in_place else "[--wait] "
+        sys.exit(f"Usage: pod-mesh-ctl {cmd_name} {flags}[--timeout <sec>] <unit>")
+    if not expect_target and targets:
+        sys.exit(f"Usage: pod-mesh-ctl {cmd_name} [--wait] [--timeout <sec>]")
+    return (targets[0] if expect_target else ""), wait, in_place, timeout_sec
 
 
 def main() -> None:
     if len(sys.argv) < 2:
         sys.exit(
-            "Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|pre-withdraw|evict|unevict|health|"
+            "Usage: pod-mesh-ctl <bootstrap|speak|bmp|notify|pre-withdraw|evict|unevict|"
+            "stop-pod|start-pod|restart-pod|drain-host|undrain-host|health|"
             "fence-watchdog|config|status|compose-frr|reload-frr|sync-firewall>"
         )
     match sys.argv[1:]:
@@ -4855,6 +5216,32 @@ def main() -> None:
             cmd_evict(targets[0], reason=reason)
         case ["unevict", target]:
             cmd_unevict(target)
+        case ["stop-pod", *rest]:
+            tgt, wait, _, tmo = _parse_wait_timeout_args(
+                rest, cmd_name="stop-pod", default_timeout=60.0, expect_target=True
+            )
+            cmd_stop_pod(tgt, wait=wait, timeout_sec=tmo)
+        case ["start-pod", *rest]:
+            tgt, wait, _, tmo = _parse_wait_timeout_args(
+                rest, cmd_name="start-pod", default_timeout=60.0, expect_target=True
+            )
+            cmd_start_pod(tgt, wait=wait, timeout_sec=tmo)
+        case ["restart-pod", *rest]:
+            tgt, _, in_place, tmo = _parse_wait_timeout_args(
+                rest,
+                cmd_name="restart-pod",
+                default_timeout=60.0,
+                expect_target=True,
+                allow_in_place=True,
+            )
+            cmd_restart_pod(tgt, in_place=in_place, timeout_sec=tmo)
+        case ["drain-host", *rest]:
+            _, wait, _, tmo = _parse_wait_timeout_args(
+                rest, cmd_name="drain-host", default_timeout=120.0, expect_target=False
+            )
+            cmd_drain_host(wait=wait, timeout_sec=tmo)
+        case ["undrain-host"]:
+            cmd_undrain_host()
         case ["health", target]:
             cmd_health(target)
         case ["fence-watchdog", *rest]:

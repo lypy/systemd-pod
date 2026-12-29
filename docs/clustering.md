@@ -231,17 +231,20 @@ sudo /usr/lib/systemd/pod-runtime mesh-unevict pod-mesh-redis
 Supply the pod's IPv6 address only if the unit file is not installed on the host where you run the command:
 
 ```sh
-sudo /usr/lib/systemd/pod-runtime mesh-notify stop-cluster pod-mesh-redis [2001:db8::30:1]
-sudo /usr/lib/systemd/pod-runtime mesh-notify start-cluster pod-mesh-redis [2001:db8::30:1]
+sudo /usr/lib/systemd/pod-runtime mesh-stop --wait pod-mesh-redis
+sudo /usr/lib/systemd/pod-runtime mesh-start --wait pod-mesh-redis
+sudo /usr/lib/systemd/pod-runtime mesh-restart pod-mesh-redis
 ```
+
+`mesh-restart` performs a voluntary handover when another eligible, non-vetoed peer has sufficient headroom, and falls back to `stop-pod` / `start-pod` (or with `--in-place`). `pod-mesh-*.service` units carry `RefuseManualStart=yes` and `RefuseManualStop=yes`; control mobile pods through `mesh-stop`, `mesh-start`, `mesh-restart`, `mesh-evict`, or `mesh-drain`. Legacy `mesh-notify stop-cluster` / `start-cluster` remain accepted as silent aliases for `stop-pod` / `start-pod`.
 
 ### Drain a host and perform maintenance
 
 Draining moves all local mobile pods (including sleeping and waking pods) to peers while keeping the host visible for majority quorum:
 
 ```sh
-sudo /usr/lib/systemd/pod-runtime mesh-notify drain-node local
-sudo /usr/lib/systemd/pod-runtime mesh-notify undrain-node local
+sudo /usr/lib/systemd/pod-runtime mesh-drain --wait
+sudo /usr/lib/systemd/pod-runtime mesh-undrain
 ```
 
 - **Restarting `pod-bgp.service`**: run `drain-node local` first for a clean handover, restart `pod-bgp.service`, then run `undrain-node local`.

@@ -1193,7 +1193,7 @@ def test_admin_detail2_evict_from_all_four_substates(
         "run",
         lambda cmd, **_kw: (
             events.append(f"subproc:{' '.join(cmd)}"),
-            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+            subprocess.CompletedProcess(cmd, 3 if (len(cmd) >= 2 and cmd[1] == "is-active") else 0, stdout="", stderr=""),
         )[1],
     )
 
@@ -1210,7 +1210,7 @@ def test_admin_detail2_evict_from_all_four_substates(
     assert "routes:False:pod-mesh-lazy" in events
     assert f"dgram:veto pod-mesh-lazy {POD_V6}" in events
     assert "subproc:/bin/systemctl mask --runtime pod-mesh-lazy.service" in events
-    stop_cmd = "subproc:/bin/systemctl stop mesh-elect@pod-mesh-lazy.target pod-mesh-lazy.service"
+    stop_cmd = "subproc:/bin/systemctl stop mesh-elect@pod-mesh-lazy.target"
     withdraw_evt = f"dgram:withdraw pod-mesh-lazy {POD_V6}"
     assert stop_cmd in events
     assert withdraw_evt in events
@@ -3510,3 +3510,223 @@ def test_pod_runtime_create_pod_vlan_passes_mvrp_and_retries(tmp_path: Path) -> 
         f'--net=/proc/1/ns/net ip link add link fab0 netns {pid} name eth0 type vlan id 34 mvrp on',
         f'--net=/proc/1/ns/net ip link add link fab1 netns {pid} name eth1 type vlan id 34',
     ]
+
+
+# ---------------------------------------------------------------------------
+# v0.5.1 tests: unplaceable logging/status, stop-pod/start-pod rename,
+# RefuseManualStart/Stop drop-in, native lifecycle CLIs, evict warning
+# ---------------------------------------------------------------------------
+
+
+def test_v051_unplaceable_logging_dedup_clear_and_status(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    logs: list[str] = []
+    monkeypatch.setattr(ctl, "_log", logs.append)
+
+    pod = _pod(name="pod-mesh-big", v6=POD_V6, req_mem_16m=256, req_cpu_pct=50)
+    rules = [
+        _host_ready(N0, mem=128, cpu=100),  # insufficient mem (2048M < 4096M)
+        _host_drained(N1),
+        _host_ready(N2, mem=512, cpu=100),
+        _pod_rule(POD_V6, N0, ctl.PodWireState.ELIGIBLE),
+        _pod_rule(POD_V6, N1, ctl.PodWireState.ELIGIBLE),
+        _pod_rule(POD_V6, N2, ctl.PodWireState.ELIGIBLE),
+        _pod_rule(POD_V6, N2, ctl.PodWireState.VETOED),
+    ]
+    st = ctl.ReconcilerState()
+    t = ctl.TimingConfig()
+    ctl.compute_reconcile_plan(
+        N0, [N0, N1, N2], rules, [pod], st, 1_000, t, active_units=set()
+    )
+    unp = [m for m in logs if "unplaceable" in m]
+    assert len(unp) == 1
+    assert "pod-mesh-big unplaceable:" in unp[0]
+    assert f"{N0} insufficient mem (rem 2048M < req 4096M)" in unp[0]
+    assert f"{N1} drained" in unp[0]
+    assert f"{N2} vetoed" in unp[0]
+    sig1 = ctl._state_semantic_sig(st)
+    # Deduplicated on repeated identical tick
+    ctl.compute_reconcile_plan(
+        N0, [N0, N1, N2], rules, [pod], st, 2_000, t, active_units=set()
+    )
+    assert len([m for m in logs if "unplaceable" in m]) == 1
+    assert ctl._state_semantic_sig(st) == sig1
+
+    # marshal_cluster_status surfaces unplaceable_reason
+    rep = ctl.marshal_cluster_status(N0, [N0, N1, N2], rules, pod_specs=[pod])
+    assert rep["pods"][0]["phase"] == "unowned"
+    assert "unplaceable_reason" in rep["pods"][0]
+    assert f"{N1} drained" in rep["pods"][0]["unplaceable_reason"]
+
+    # cmd_status prints Unplaceable: line below table
+    monkeypatch.setattr(ctl, "load_mesh_config", lambda: {"self_v6": str(N0), "cluster_nodes": [str(N0), str(N1), str(N2)]})
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda _cfg, **_kw: ("", rules))
+    monkeypatch.setattr(ctl, "discover_all_mesh_pods", lambda: [pod])
+    monkeypatch.setattr(ctl, "_read_local_waking_v6s", lambda: frozenset())
+    ctl.cmd_status(as_json=False)
+    out = capsys.readouterr().out
+    assert f"Unplaceable: pod-mesh-big: {rep['pods'][0]['unplaceable_reason']}" in out
+
+    # Cleared when pod becomes placeable
+    rules_ok = [
+        _host_ready(N0, mem=512, cpu=100),
+        _host_ready(N1, mem=512, cpu=100),
+        _pod_rule(POD_V6, N0, ctl.PodWireState.ELIGIBLE),
+    ]
+    ctl.compute_reconcile_plan(
+        N0, [N0, N1, N2], rules_ok, [pod], st, 3_000, t, active_units=set()
+    )
+    assert "pod-mesh-big" not in st.last_unplaceable_reason
+
+
+def test_v051_stop_pod_start_pod_aliases_and_wire_map(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    assert ctl._NOTIFY_POD_ACTIONS["stop-pod"] == (False, ctl.PodWireState.STOPPED)
+    assert ctl._NOTIFY_POD_ACTIONS["start-pod"] == (True, ctl.PodWireState.STOPPED)
+    assert ctl._NOTIFY_POD_ACTIONS["stop-cluster"] == (False, ctl.PodWireState.STOPPED)
+    assert ctl._NOTIFY_POD_ACTIONS["start-cluster"] == (True, ctl.PodWireState.STOPPED)
+
+    state_dir = tmp_path / "state"
+    monkeypatch.setattr(ctl, "STATE_DIR", state_dir)
+    monkeypatch.setattr(ctl, "_resolve_unit_v6", lambda _u, _e="": str(POD_V6))
+    sent: list[str] = []
+    monkeypatch.setattr(ctl, "_send_notify_dgram", sent.append)
+
+    ctl.cmd_notify("stop-pod", "pod-mesh-a0")
+    assert (state_dir / "stopped" / "pod-mesh-a0").is_file()
+    ctl.cmd_notify("start-pod", "pod-mesh-a0")
+    assert not (state_dir / "stopped" / "pod-mesh-a0").exists()
+    ctl.cmd_notify("stop-cluster", "pod-mesh-a0")
+    ctl.cmd_notify("start-cluster", "pod-mesh-a0")
+    assert sent == [
+        f"stop-pod pod-mesh-a0 {POD_V6}",
+        f"start-pod pod-mesh-a0 {POD_V6}",
+        f"stop-pod pod-mesh-a0 {POD_V6}",
+        f"start-pod pod-mesh-a0 {POD_V6}",
+    ]
+
+
+def test_v051_bootstrap_refuse_manual_dropin_and_evict_is_active_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    etc_dir, run_dir, _state_dir = _setup_mesh_env(
+        tmp_path, monkeypatch, [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}"]
+    )
+    monkeypatch.setattr(ctl, "RUN_UNITS_DIR", run_dir)
+    monkeypatch.setattr(ctl, "sync_mesh_firewall", lambda _cfg: None)
+    monkeypatch.setattr(ctl, "sync_wake_firewall", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", []))
+    monkeypatch.setattr(ctl.subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    ctl.cmd_bootstrap()
+    dropin = (run_dir / "pod-mesh-.service.d" / "10-mesh.conf").read_text(encoding="utf-8")
+    assert "RefuseManualStart=yes" in dropin
+    assert "RefuseManualStop=yes" in dropin
+
+    _write_lazy_pod_unit(etc_dir, "pod-mesh-stubborn", POD_V6)
+    monkeypatch.setattr(ctl, "_send_notify_dgram", lambda _m: None)
+    monkeypatch.setattr(ctl, "_sync_pod_wake_routes", lambda *_a, **_kw: None)
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ctl.subprocess, "run", _fake_run)
+    ctl.cmd_evict("pod-mesh-stubborn", reason="voluntary")
+    assert ["/bin/systemctl", "stop", "mesh-elect@pod-mesh-stubborn.target"] in calls
+    assert ["/bin/systemctl", "is-active", "--quiet", "pod-mesh-stubborn.service"] in calls
+    assert ["/bin/systemctl", "kill", "--signal=SIGKILL", "--kill-who=all", "pod-mesh-stubborn.service"] in calls
+    assert all(
+        "pod-mesh-stubborn.service" not in c
+        for c in calls
+        if c[:2] == ["/bin/systemctl", "stop"]
+    )
+
+
+def test_v051_evict_warns_when_no_capable_peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    etc_dir, _, _ = _setup_mesh_env(
+        tmp_path, monkeypatch, [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1}"]
+    )
+    _write_lazy_pod_unit(etc_dir, "pod-mesh-solo", POD_V6)
+    rules = [
+        _host_ready(N0, mem=512, cpu=100),
+        _host_drained(N1),
+        _pod_rule(POD_V6, N0, ctl.PodWireState.ELIGIBLE),
+        _pod_rule(POD_V6, N1, ctl.PodWireState.ELIGIBLE),
+    ]
+    logs: list[str] = []
+    monkeypatch.setattr(ctl, "_log", logs.append)
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", rules))
+    monkeypatch.setattr(ctl, "_send_notify_dgram", lambda _m: None)
+    monkeypatch.setattr(ctl, "_sync_pod_wake_routes", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ctl, "sync_wake_firewall", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ctl.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 3 if (len(cmd) >= 2 and cmd[1] == "is-active") else 0, "", ""
+        ),
+    )
+    ctl.cmd_evict("pod-mesh-solo", reason="voluntary")
+    assert any("WARNING: voluntary evict of pod-mesh-solo" in m for m in logs)
+
+
+def test_v051_lifecycle_stop_start_restart_drain_undrain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    etc_dir, _, _ = _setup_mesh_env(
+        tmp_path, monkeypatch, [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1}"]
+    )
+    _write_lazy_pod_unit(etc_dir, "pod-mesh-app", POD_V6)
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        ctl,
+        "cmd_notify",
+        lambda action, unit, v6="", **_kw: calls.append(("notify", action, unit, v6)),
+    )
+    monkeypatch.setattr(
+        ctl,
+        "cmd_evict",
+        lambda unit, reason="voluntary": calls.append(("evict", unit, reason)),
+    )
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", []))
+    ctl.cmd_stop_pod("pod-mesh-app", wait=True, timeout_sec=1.0)
+    assert calls[-1] == ("notify", "stop-pod", "pod-mesh-app", str(POD_V6))
+
+    ready_n0 = [_host_ready(N0, mem=512, cpu=100), _pod_rule(POD_V6, N0, ctl.PodWireState.READY)]
+    ready_n1 = [_host_ready(N1, mem=512, cpu=100), _pod_rule(POD_V6, N1, ctl.PodWireState.READY)]
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", ready_n0))
+    ctl.cmd_start_pod("pod-mesh-app", wait=True, timeout_sec=1.0)
+    assert calls[-1] == ("notify", "start-pod", "pod-mesh-app", str(POD_V6))
+
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", []))
+    ctl.cmd_drain_host(wait=True, timeout_sec=1.0)
+    assert calls[-1][0:3] == ("notify", "drain-node", "host")
+    ctl.cmd_undrain_host()
+    assert calls[-1][0:3] == ("notify", "undrain-node", "host")
+
+    calls.clear()
+    seq = iter([
+        [
+            _host_ready(N0, mem=512, cpu=100),
+            _host_ready(N1, mem=512, cpu=100),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.ELIGIBLE),
+            _pod_rule(POD_V6, N1, ctl.PodWireState.ELIGIBLE),
+            _pod_rule(POD_V6, N0, ctl.PodWireState.READY),
+        ],
+        ready_n1,
+    ])
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", next(seq)))
+    ctl.cmd_restart_pod("pod-mesh-app", in_place=False, timeout_sec=2.0)
+    assert calls == [("evict", "pod-mesh-app", "voluntary")]
+
+    calls.clear()
+    seq2 = iter([ready_n0, [], ready_n0])
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", next(seq2)))
+    ctl.cmd_restart_pod("pod-mesh-app", in_place=True, timeout_sec=2.0)
+    assert [(c[0], c[1]) for c in calls] == [("notify", "stop-pod"), ("notify", "start-pod")]
+
+    monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", ready_n0))
+    with pytest.raises(SystemExit):
+        ctl.cmd_stop_pod("pod-mesh-app", wait=True, timeout_sec=0.05)
