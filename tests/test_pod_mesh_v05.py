@@ -3730,3 +3730,391 @@ def test_v051_lifecycle_stop_start_restart_drain_undrain(
     monkeypatch.setattr(ctl, "_fetch_bgpd_outputs", lambda *_a, **_kw: ("", ready_n0))
     with pytest.raises(SystemExit):
         ctl.cmd_stop_pod("pod-mesh-app", wait=True, timeout_sec=0.05)
+
+
+# ---------------------------------------------------------------------------
+# v0.5.2 tests: host-side OWNED_PAUSED MVRP pre-declaration
+# ---------------------------------------------------------------------------
+
+def test_v052_parse_unit_file_mvrp_vlans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    etc_dir, _, _ = _setup_mesh_env(
+        tmp_path, monkeypatch, [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1}"]
+    )
+    unit_file = etc_dir / "pod-mesh-spass.service"
+    unit_file.write_text(
+        "\n".join([
+            "[Service]",
+            f"Environment=POD_MESH_V6={POD_V6}",
+            "Environment=POD_MESH_STARTUP=sleep",
+            "ExecStart=/usr/lib/systemd/pod-runtime run \\",
+            "  --net=eth1:ifname=eth1,master=fab1,kind=vlan,vlan_id=34,mvrp=on \\",
+            "  --net=eth0:ifname=eth0,master=fab0,kind=vlan,vlan_id=34,mvrp=YES \\",
+            "  --net=eth2:ifname=eth2,master=fab0,vlan_id=35,mvrp=True \\",
+            "  --net=eth3:ifname=eth3,master=fab1,kind=vlan,vlan_id=36,mvrp=1 \\",
+            "  --net=eth4:ifname=eth4,master=fab0,kind=vlan,vlan_id=34,mvrp=on \\",
+            "  --net=eth5:ifname=eth5,master=fab0,kind=vlan,vlan_id=37,mvrp=off \\",
+            "  --net=eth6:ifname=eth6,master=fab0,kind=vlan,vlan_id=38,mvrp=no \\",
+            "  --net=eth7:ifname=eth7,master=fab0,kind=vlan,vlan_id=39,mvrp=false \\",
+            "  --net=eth8:ifname=eth8,master=fab0,kind=vlan,vlan_id=40,mvrp=0 \\",
+            "  --net=eth9:ifname=eth9,master=fab0,kind=vlan,vlan_id=41 \\",
+            "  --net=eth10:ifname=eth10,master=fab0,kind=veth,vlan_id=42,mvrp=on \\",
+            "  --net=eth11:ifname=eth11,kind=vlan,vlan_id=43,mvrp=on \\",
+            "  --net=eth12:ifname=eth12,master=fab0,kind=vlan,vlan_id=0,mvrp=on \\",
+            "  --net=eth13:ifname=eth13,master=fab0,kind=vlan,vlan_id=4095,mvrp=on \\",
+            "  --net=eth14:ifname=eth14,master=fab0,kind=vlan,vlan_id=abc,mvrp=on \\",
+            "  --net=eth15:ifname=eth15,master=fab0,kind=vlan,vlan_id=-1,mvrp=on \\",
+            "  --net=private \\",
+            "  --net=host \\",
+            "  app-img",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    meta = ctl.parse_unit_file_metadata("pod-mesh-spass", check_failed=False)
+    assert meta is not None
+    assert meta.mvrp_vlans == (
+        ("fab0", 34),
+        ("fab0", 35),
+        ("fab1", 34),
+        ("fab1", 36),
+    )
+
+    # Drop-in empty ExecStart= clears previous lines.
+    dropin_dir = etc_dir / "pod-mesh-spass.service.d"
+    dropin_dir.mkdir()
+    (dropin_dir / "99-override.conf").write_text(
+        "[Service]\nExecStart=\nExecStart=/usr/lib/systemd/pod-runtime run --net=eth0:ifname=eth0,master=fab1,kind=vlan,vlan_id=99,mvrp=on app-img\n",
+        encoding="utf-8",
+    )
+    meta2 = ctl.parse_unit_file_metadata("pod-mesh-spass", check_failed=False)
+    assert meta2 is not None
+    assert meta2.mvrp_vlans == (("fab1", 99),)
+
+
+def test_v052_build_and_send_mvrp_frame_wire_compat(monkeypatch: pytest.MonkeyPatch):
+    src_mac = bytes.fromhex("a0369f112233")
+
+    join_frame = ctl.build_mvrp_frame(src_mac, 34, ctl.MVRP_EVENT_JOIN_IN)
+    assert len(join_frame) == 60
+    assert join_frame[0:6] == bytes.fromhex("0180c2000021")
+    assert join_frame[6:12] == src_mac
+    assert join_frame[12:14] == bytes.fromhex("88f5")
+    assert join_frame[14:26] == bytes.fromhex("000102000100222400000000")
+    assert join_frame[26:] == b"\x00" * 34
+
+    leave_frame = ctl.build_mvrp_frame(src_mac, 3999, ctl.MVRP_EVENT_LEAVE)
+    assert len(leave_frame) == 60
+    assert leave_frame[14:26] == bytes.fromhex("00010200010f9fb400000000")
+    assert leave_frame[26:] == b"\x00" * 34
+
+    # Validate exact wire decode semantics matching lypy-switchd/src/mvrp.rs.
+    for frame, expected_vid, expected_ev in ((join_frame, 34, 1), (leave_frame, 3999, 5)):
+        assert frame[14] == 0x00  # protocol version
+        assert frame[15] == 0x01 and frame[16] == 0x02  # VID attr type=1, len=2
+        vec_hdr = int.from_bytes(frame[17:19], "big")
+        assert (vec_hdr >> 13) == 0 and (vec_hdr & 0x1FFF) == 1
+        assert int.from_bytes(frame[19:21], "big") == expected_vid
+        packed = frame[21]
+        assert packed // 36 == expected_ev
+        assert (packed % 36) // 6 == 0
+        assert (packed % 6) == 0
+        assert frame[22:24] == b"\x00\x00"  # vector endmark
+        assert frame[24:26] == b"\x00\x00"  # message endmark
+
+    with pytest.raises(ValueError):
+        ctl.build_mvrp_frame(b"\x01\x02", 34, 1)
+    with pytest.raises(ValueError):
+        ctl.build_mvrp_frame(src_mac, 0, 1)
+    with pytest.raises(ValueError):
+        ctl.build_mvrp_frame(src_mac, 4095, 1)
+    with pytest.raises(ValueError):
+        ctl.build_mvrp_frame(src_mac, 34, 6)
+
+    sent: list[tuple[bytes, tuple[str, int]]] = []
+    sock_args: list[tuple[int, int, int]] = []
+
+    class _FakeSock:
+        def __init__(self, family: int, sock_type: int, proto: int) -> None:
+            sock_args.append((family, sock_type, proto))
+
+        def __enter__(self) -> _FakeSock:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+            sent.append((data, addr))
+            return len(data)
+
+    monkeypatch.setattr(ctl, "_read_iface_mac", lambda iface: src_mac if iface == "fab0" else None)
+    monkeypatch.setattr(ctl.socket, "AF_PACKET", 17, raising=False)
+    monkeypatch.setattr(ctl.socket, "socket", _FakeSock)
+
+    assert ctl.send_mvrp_frame("fab0", 34, ctl.MVRP_EVENT_JOIN_IN) is True
+    assert sock_args == [(17, ctl.socket.SOCK_RAW, 0)]
+    assert sent == [(join_frame, ("fab0", 0))]
+    assert ctl.send_mvrp_frame("missing0", 34, ctl.MVRP_EVENT_JOIN_IN) is False
+
+
+def test_v052_mvrp_paused_advertiser_lifecycle(monkeypatch: pytest.MonkeyPatch):
+    tx: list[tuple[str, int, int]] = []
+    logs: list[str] = []
+    monkeypatch.setattr(ctl, "_log", logs.append)
+
+    def _send(iface: str, vid: int, ev: int) -> bool:
+        tx.append((iface, vid, ev))
+        return True
+
+    adv = ctl.MvrpPausedAdvertiser(send_fn=_send, refresh_interval_ms=5_000)
+    spass = ctl.PodSpec(
+        name="pod-mesh-spass",
+        v6=POD_V6,
+        masked=False,
+        startup="sleep",
+        mvrp_vlans=(("fab0", 34), ("fab1", 34)),
+    )
+    other = ctl.PodSpec(
+        name="pod-mesh-other",
+        v6=IPv6Address("2a0a:7700::30:99"),
+        masked=False,
+        startup="sleep",
+        mvrp_vlans=(("fab0", 34),),
+    )
+
+    # 1. Idle start: nothing sent, no deadline.
+    adv.sync(
+        [spass],
+        paused_names=set(),
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=1_000,
+    )
+    assert tx == []
+    assert adv.next_deadline_ms() is None
+
+    # 2. Enter OWNED_PAUSED: immediate JoinIn on both uplinks.
+    adv.sync(
+        [spass],
+        paused_names={"pod-mesh-spass"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=1_000,
+    )
+    assert tx == [("fab0", 34, 1), ("fab1", 34, 1)]
+    assert adv.next_deadline_ms() == 6_000
+    tx.clear()
+
+    # 3. Before 5 s elapsed: no duplicate refresh.
+    adv.sync(
+        [spass],
+        paused_names={"pod-mesh-spass"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=5_999,
+    )
+    assert tx == []
+
+    # 4. At 5 s elapsed: periodic JoinIn refresh.
+    adv.sync(
+        [spass],
+        paused_names={"pod-mesh-spass"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=6_000,
+    )
+    assert tx == [("fab0", 34, 1), ("fab1", 34, 1)]
+    assert adv.next_deadline_ms() == 11_000
+    tx.clear()
+
+    # 5. OWNED_PAUSED -> WAKING: stop refresh, emit NO Leave.
+    adv.sync(
+        [spass],
+        paused_names=set(),
+        waking_names={"pod-mesh-spass"},
+        ready_names=set(),
+        active_units=set(),
+        now_ms=7_000,
+    )
+    assert tx == []
+    assert adv.next_deadline_ms() is None
+
+    # 6. WAKING -> READY: still NO Leave.
+    adv.sync(
+        [spass],
+        paused_names=set(),
+        waking_names=set(),
+        ready_names={"pod-mesh-spass"},
+        active_units={"pod-mesh-spass"},
+        now_ms=8_000,
+    )
+    assert tx == []
+
+    # 7. READY -> OWNED_PAUSED (even while unit briefly remains in active_units/deactivating):
+    # immediate JoinIn cancels the pod kernel LeaveEmpty.
+    adv.sync(
+        [spass],
+        paused_names={"pod-mesh-spass"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units={"pod-mesh-spass"},
+        now_ms=9_000,
+    )
+    assert tx == [("fab0", 34, 1), ("fab1", 34, 1)]
+    tx.clear()
+
+    # 8. active_units=None while paused marker vanishes: defer Leave (do not prematurely prune).
+    adv.sync(
+        [spass],
+        paused_names=set(),
+        waking_names=set(),
+        ready_names=set(),
+        active_units=None,
+        now_ms=10_000,
+    )
+    assert tx == []
+
+    # 9. OWNED_PAUSED -> evicted/unowned (not active/waking/ready): immediate Leave.
+    adv.sync(
+        [spass],
+        paused_names=set(),
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=10_500,
+    )
+    assert tx == [("fab0", 34, 5), ("fab1", 34, 5)]
+    assert adv.next_deadline_ms() is None
+    tx.clear()
+
+    # 10. OWNED_PAUSED -> READY/active_units directly (without waking marker): NO Leave.
+    adv.sync(
+        [spass],
+        paused_names={"pod-mesh-spass"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=11_000,
+    )
+    tx.clear()
+    adv.sync(
+        [spass],
+        paused_names=set(),
+        waking_names=set(),
+        ready_names=set(),
+        active_units={"pod-mesh-spass"},
+        now_ms=11_500,
+    )
+    assert tx == []
+
+    # 11. Shared VLAN across two paused pods: evicting one keeps shared pair declared.
+    adv.sync(
+        [spass, other],
+        paused_names={"pod-mesh-spass", "pod-mesh-other"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=12_000,
+    )
+    assert tx == [("fab0", 34, 1), ("fab1", 34, 1)]
+    tx.clear()
+    adv.sync(
+        [spass, other],
+        paused_names={"pod-mesh-other"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=12_500,
+    )
+    assert tx == [("fab1", 34, 5)]
+    tx.clear()
+    adv.sync(
+        [spass, other],
+        paused_names=set(),
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=13_000,
+    )
+    assert tx == [("fab0", 34, 5)]
+
+    # 12. PermissionError / missing interface are logged once and never crash.
+    logs.clear()
+    fail_adv = ctl.MvrpPausedAdvertiser(
+        send_fn=lambda iface, _vid, _ev: (_ for _ in ()).throw(PermissionError("CAP_NET_RAW")),
+        refresh_interval_ms=5_000,
+    )
+    fail_adv.sync(
+        [spass],
+        paused_names={"pod-mesh-spass"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=1_000,
+    )
+    fail_adv.sync(
+        [spass],
+        paused_names={"pod-mesh-spass"},
+        waking_names=set(),
+        ready_names=set(),
+        active_units=set(),
+        now_ms=6_000,
+    )
+    assert len(logs) == 2  # once per iface (fab0, fab1)
+
+
+def test_v052_cmd_bmp_sends_joinin_for_paused_pod_and_no_leave_on_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import signal as _signal
+    import threading
+    import time as _time
+
+    etc_dir, _, state_dir = _setup_mesh_env(
+        tmp_path,
+        monkeypatch,
+        [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1},{N2}", "POD_MESH_BMP_LISTEN=127.0.0.1:0"],
+    )
+    (etc_dir / "pod-mesh-spass.service").write_text(
+        "\n".join([
+            "[Service]",
+            f"Environment=POD_MESH_V6={POD_V6}",
+            "Environment=POD_MESH_STARTUP=sleep",
+            "ExecStart=/usr/lib/systemd/pod-runtime run --net=eth0:ifname=eth0,master=fab0,kind=vlan,vlan_id=34,mvrp=on --net=eth1:ifname=eth1,master=fab1,kind=vlan,vlan_id=34,mvrp=on app-img",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    (state_dir / "paused").mkdir(parents=True, exist_ok=True)
+    (state_dir / "paused" / "pod-mesh-spass").write_text(str(POD_V6), encoding="utf-8")
+
+    tx: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(ctl, "send_mvrp_frame", lambda iface, vid, ev: tx.append((iface, vid, ev)) or True)
+    monkeypatch.setattr(ctl, "cleanup_stale_wake_routes_for_ready_units", lambda: 0)
+    monkeypatch.setattr(ctl, "load_reconciler_state", lambda _now: ctl.ReconcilerState())
+    monkeypatch.setattr(ctl, "has_local_owned_or_wake", lambda: True)
+    monkeypatch.setattr(ctl, "_sd_notify", lambda _msg: None)
+    monkeypatch.setattr(ctl, "_list_active_mesh_units", lambda: set())
+    monkeypatch.setattr(ctl, "_open_nflog_wake_socket", lambda: (_ for _ in ()).throw(OSError("no nflog")))
+    monkeypatch.setattr(ctl, "_open_inotify_watches", lambda _dirs: None)
+    monkeypatch.setattr(ctl, "reconcile_once", lambda _st, *, cache=None: 10_000)
+
+    def _stop_soon() -> None:
+        _time.sleep(0.05)
+        os.kill(os.getpid(), _signal.SIGTERM)
+
+    t = threading.Thread(target=_stop_soon, daemon=True)
+    t.start()
+    try:
+        ctl.cmd_bmp()
+    finally:
+        t.join(timeout=2.0)
+
+    assert tx == [
+        ("fab0", 34, ctl.MVRP_EVENT_JOIN_IN),
+        ("fab1", 34, ctl.MVRP_EVENT_JOIN_IN),
+    ]

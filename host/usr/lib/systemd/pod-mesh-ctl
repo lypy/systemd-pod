@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Facts-only anchorless deterministic MP-BGP SAFI 133 mesh control plane for systemd-pod v0.5.1."""
+"""Facts-only anchorless deterministic MP-BGP SAFI 133 mesh control plane for systemd-pod v0.5.2."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from ipaddress import AddressValueError, IPv4Network, IPv6Address, IPv6Network
@@ -106,6 +106,17 @@ BMP_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("!BIB")
 BMP_TLV_STRUCT: Final[struct.Struct] = struct.Struct("!HH")
 FLOWSPEC_NUMERIC_COMPONENTS: Final[struct.Struct] = struct.Struct("!BBB BBH BBH BBH")
 
+MVRP_DST_MAC: Final[bytes] = bytes.fromhex("0180c2000021")
+ETH_P_MVRP: Final[int] = 0x88F5
+MVRP_PROTOCOL_VERSION: Final[int] = 0x00
+MVRP_ATTR_TYPE_VID: Final[int] = 0x01
+MVRP_ATTR_LEN_VID: Final[int] = 0x02
+MVRP_EVENT_JOIN_IN: Final[int] = 1
+MVRP_EVENT_LEAVE: Final[int] = 5
+MVRP_MIN_ETH_FRAME_LEN: Final[int] = 60
+MVRP_PAUSED_REFRESH_MS: Final[int] = 5_000
+_MVRP_TRUTHY: Final[frozenset[str]] = frozenset({"on", "yes", "true", "1"})
+
 
 class ServiceKind(IntEnum):
     HOST_CAPACITY = 0
@@ -189,6 +200,7 @@ class PodSpec:
     startup: str = "active"
     wake_vips: tuple[str, ...] = ()
     wake_ports: tuple[str, ...] = ()
+    mvrp_vlans: tuple[tuple[str, int], ...] = ()
 
     @property
     def dst(self) -> str:
@@ -556,6 +568,7 @@ class _UnitData:
     conflicts: list[str] = field(default_factory=list)
     volumes: list[str] = field(default_factory=list)
     apps: list[tuple[str, str]] = field(default_factory=list)
+    exec_start: list[str] = field(default_factory=list)
 
 
 def _unique_unit_dirs() -> list[Path]:
@@ -784,6 +797,11 @@ def _read_unit_data(unit_prefix: str, *, include_masked: bool = False) -> _UnitD
                             data.cpu_weight = int(val)
                         except ValueError:
                             pass
+                elif key == "ExecStart":
+                    if not val:
+                        data.exec_start.clear()
+                    else:
+                        data.exec_start.append(val)
             elif section == "X-Pod":
                 if key == "Volume" and val:
                     data.volumes.append(val)
@@ -1125,6 +1143,49 @@ def _batch_failed_mesh_units() -> set[str]:
     return failed
 
 
+def _parse_exec_start_mvrp_vlans(exec_start_lines: Iterable[str]) -> tuple[tuple[str, int], ...]:
+    pairs: set[tuple[str, int]] = set()
+    for line in exec_start_lines:
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        for tok in tokens:
+            if not tok.startswith("--net="):
+                continue
+            val = tok[len("--net="):]
+            if ":" not in val:
+                continue
+            n_id, n_spec = val.split(":", 1)
+            if not n_id or not n_spec:
+                continue
+            kind = "vlan"
+            master = ""
+            raw_vid = ""
+            mvrp = ""
+            for item in n_spec.split(","):
+                item = item.strip()
+                if "=" not in item:
+                    continue
+                k, v = item.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k == "kind":
+                    kind = v
+                elif k == "master":
+                    master = v
+                elif k == "vlan_id":
+                    raw_vid = v
+                elif k == "mvrp":
+                    mvrp = v
+            if kind != "vlan" or mvrp.lower() not in _MVRP_TRUTHY or not master or not raw_vid.isdigit():
+                continue
+            vid = int(raw_vid, 10)
+            if 1 <= vid <= 4094:
+                pairs.add((master, vid))
+    return tuple(sorted(pairs))
+
+
 def parse_unit_file_metadata(
     unit_prefix: str,
     *,
@@ -1204,6 +1265,7 @@ def parse_unit_file_metadata(
         startup=startup,
         wake_vips=wake_vips,
         wake_ports=wake_ports,
+        mvrp_vlans=_parse_exec_start_mvrp_vlans(data.exec_start),
     )
 
 
@@ -4692,6 +4754,200 @@ def _open_bmp_listen_socket(bmp_listen: str) -> socket.socket:
     return sock
 
 
+def _read_iface_mac(iface: str) -> bytes | None:
+    try:
+        raw = Path(f"/sys/class/net/{iface}/address").read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    parts = raw.split(":")
+    if len(parts) != 6:
+        return None
+    try:
+        mac = bytes(int(part, 16) for part in parts)
+    except ValueError:
+        return None
+    return mac if len(mac) == 6 else None
+
+
+def build_mvrp_frame(src_mac: bytes, vlan_id: int, event_code: int) -> bytes:
+    if len(src_mac) != 6:
+        raise ValueError(f"invalid src_mac length: {len(src_mac)}")
+    if not (1 <= vlan_id <= 4094):
+        raise ValueError(f"invalid vlan_id: {vlan_id}")
+    if not (0 <= event_code <= 5):
+        raise ValueError(f"invalid MVRP event_code: {event_code}")
+    pdu = bytearray()
+    pdu += MVRP_DST_MAC
+    pdu += src_mac
+    pdu += struct.pack("!H", ETH_P_MVRP)
+    pdu += bytes((MVRP_PROTOCOL_VERSION, MVRP_ATTR_TYPE_VID, MVRP_ATTR_LEN_VID))
+    pdu += struct.pack("!HH", 1, vlan_id)
+    pdu += bytes((event_code * 36, 0x00, 0x00, 0x00, 0x00))
+    if len(pdu) < MVRP_MIN_ETH_FRAME_LEN:
+        pdu += bytes(MVRP_MIN_ETH_FRAME_LEN - len(pdu))
+    return bytes(pdu)
+
+
+def send_mvrp_frame(iface: str, vlan_id: int, event_code: int) -> bool:
+    src_mac = _read_iface_mac(iface)
+    if src_mac is None:
+        return False
+    frame = build_mvrp_frame(src_mac, vlan_id, event_code)
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0) as sock:
+        sock.sendto(frame, (iface, 0))
+    return True
+
+
+def _read_state_marker_names(subdir: str) -> set[str]:
+    d = STATE_DIR / subdir
+    try:
+        return {p.name for p in d.iterdir() if p.is_file()}
+    except OSError:
+        return set()
+
+
+class MvrpPausedAdvertiser:
+    def __init__(
+        self,
+        *,
+        send_fn: Callable[[str, int, int], bool] | None = None,
+        refresh_interval_ms: int = MVRP_PAUSED_REFRESH_MS,
+    ) -> None:
+        self._send_fn = send_fn
+        self.refresh_interval_ms = refresh_interval_ms
+        self._active_by_pod: dict[str, tuple[tuple[str, int], ...]] = {}
+        self._last_sent_ms: dict[tuple[str, int], int] = {}
+        self._logged_errors: set[tuple[str, str]] = set()
+
+    @property
+    def has_active(self) -> bool:
+        return bool(self._active_by_pod)
+
+    def next_deadline_ms(self) -> int | None:
+        if not self._last_sent_ms:
+            return None
+        return min(ts + self.refresh_interval_ms for ts in self._last_sent_ms.values())
+
+    def _clear_iface_errors(self, iface: str) -> None:
+        self._logged_errors = {k for k in self._logged_errors if k[0] != iface}
+
+    def _log_once(self, iface: str, err_key: str, msg: str) -> None:
+        key = (iface, err_key)
+        if key not in self._logged_errors:
+            self._logged_errors.add(key)
+            _log(msg)
+
+    def _emit(self, iface: str, vlan_id: int, event_code: int) -> bool:
+        try:
+            sender = send_mvrp_frame if self._send_fn is None else self._send_fn
+            ok = bool(sender(iface, vlan_id, event_code))
+        except (OSError, ValueError) as exc:
+            self._log_once(
+                iface,
+                f"{type(exc).__name__}:{exc}",
+                f"MVRP TX failed on {iface} vid={vlan_id} ev={event_code}: {exc}",
+            )
+            return False
+        if not ok:
+            self._log_once(
+                iface,
+                "missing_iface",
+                f"MVRP TX skipped on {iface}: interface unavailable",
+            )
+            return False
+        self._clear_iface_errors(iface)
+        return True
+
+    def sync(
+        self,
+        pods: Iterable[PodSpec],
+        *,
+        paused_names: set[str] | frozenset[str],
+        waking_names: set[str] | frozenset[str],
+        ready_names: set[str] | frozenset[str],
+        active_units: set[str] | frozenset[str] | None,
+        now_ms: int,
+    ) -> None:
+        pods_by_name = {p.name: p for p in pods}
+        prev_pairs = {pair for pairs in self._active_by_pod.values() for pair in pairs}
+
+        desired_by_pod: dict[str, tuple[tuple[str, int], ...]] = {}
+        for name in sorted(paused_names):
+            if name in waking_names or name in ready_names:
+                continue
+            meta = pods_by_name.get(name)
+            if meta is not None and meta.mvrp_vlans:
+                desired_by_pod[name] = meta.mvrp_vlans
+        desired_pairs = {pair for pairs in desired_by_pod.values() for pair in pairs}
+
+        known_active = active_units if active_units is not None else frozenset()
+        keep_names = set(waking_names) | set(ready_names) | set(known_active)
+
+        suppressed_pairs: set[tuple[str, int]] = set()
+        deferred_pairs: set[tuple[str, int]] = set()
+        retained_deferred: dict[str, tuple[tuple[str, int], ...]] = {}
+
+        for name, prev_pod_pairs in self._active_by_pod.items():
+            if name in desired_by_pod:
+                continue
+            if name in keep_names:
+                suppressed_pairs.update(prev_pod_pairs)
+            elif active_units is None:
+                retained_deferred[name] = prev_pod_pairs
+                deferred_pairs.update(prev_pod_pairs)
+
+        for name in keep_names:
+            meta = pods_by_name.get(name)
+            if meta is not None and meta.mvrp_vlans:
+                suppressed_pairs.update(meta.mvrp_vlans)
+
+        for iface, vid in sorted(desired_pairs):
+            pair = (iface, vid)
+            last_ts = self._last_sent_ms.get(pair)
+            if pair not in prev_pairs or last_ts is None or (now_ms - last_ts) >= self.refresh_interval_ms:
+                self._emit(iface, vid, MVRP_EVENT_JOIN_IN)
+                self._last_sent_ms[pair] = now_ms
+
+        for iface, vid in sorted(prev_pairs - desired_pairs):
+            pair = (iface, vid)
+            if pair in deferred_pairs:
+                continue
+            if pair not in suppressed_pairs:
+                self._emit(iface, vid, MVRP_EVENT_LEAVE)
+            self._last_sent_ms.pop(pair, None)
+
+        self._active_by_pod = {**desired_by_pod, **retained_deferred}
+        keep_ts_pairs = desired_pairs | deferred_pairs
+        for pair in list(self._last_sent_ms):
+            if pair not in keep_ts_pairs:
+                self._last_sent_ms.pop(pair, None)
+
+
+def _sync_mvrp_paused(
+    advertiser: MvrpPausedAdvertiser,
+    cache: ReconcileCache,
+    *,
+    now_ms: int | None = None,
+) -> None:
+    paused_names = _read_state_marker_names("paused")
+    if not paused_names and not advertiser.has_active:
+        return
+    pods = cache.static_pods if cache.static_pods is not None else discover_all_mesh_pods()
+    if cache.static_pods is None:
+        cache.static_pods = pods
+    waking_names = _read_state_marker_names("waking")
+    ready_names = _read_state_marker_names("ready")
+    active_units = _list_active_mesh_units()
+    advertiser.sync(
+        pods,
+        paused_names=paused_names,
+        waking_names=waking_names,
+        ready_names=ready_names,
+        active_units=active_units,
+        now_ms=mono_ms() if now_ms is None else now_ms,
+    )
+
+
 def compute_bmp_wait_ms(
     now_ms: int,
     next_reconcile_deadline_ms: int,
@@ -4747,8 +5003,10 @@ def cmd_bmp() -> None:
         state.settle_since_ms.clear()
 
         cache = ReconcileCache(cfg=cfg, timing=timing)
+        mvrp_adv = MvrpPausedAdvertiser()
         next_wake_ms = reconcile_once(state, cache=cache)
         now_init = mono_ms()
+        _sync_mvrp_paused(mvrp_adv, cache, now_ms=now_init)
         next_reconcile_deadline_ms = now_init + next_wake_ms
         coalesce_deadline_ms: int | None = None
 
@@ -4790,6 +5048,9 @@ def cmd_bmp() -> None:
                         if coalesce_deadline_ms is not None
                         else next_watchdog_check_ms
                     )
+                    mvrp_deadline_ms = mvrp_adv.next_deadline_ms()
+                    if mvrp_deadline_ms is not None:
+                        eff_coalesce = min(eff_coalesce, mvrp_deadline_ms)
                     wait_ms = compute_bmp_wait_ms(
                         mono_ms(),
                         next_reconcile_deadline_ms,
@@ -4894,6 +5155,10 @@ def cmd_bmp() -> None:
                         did_reconcile = True
                         if state_ino_fd is not None:
                             _drain_inotify_fd(state_ino_fd)
+
+                    mvrp_deadline_ms = mvrp_adv.next_deadline_ms()
+                    if did_reconcile or (mvrp_deadline_ms is not None and now >= mvrp_deadline_ms):
+                        _sync_mvrp_paused(mvrp_adv, cache, now_ms=now)
 
                     if did_reconcile or now >= next_watchdog_check_ms:
                         if should_pet_watchdog(state, has_local_owned_or_wake()):
