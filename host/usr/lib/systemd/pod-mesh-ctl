@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Facts-only anchorless deterministic MP-BGP SAFI 133 mesh control plane for systemd-pod v0.5.2."""
+"""Facts-only anchorless deterministic MP-BGP SAFI 133 mesh control plane for systemd-pod v0.5.3."""
 
 from __future__ import annotations
 
@@ -569,6 +569,7 @@ class _UnitData:
     volumes: list[str] = field(default_factory=list)
     apps: list[tuple[str, str]] = field(default_factory=list)
     exec_start: list[str] = field(default_factory=list)
+    nets: list[str] = field(default_factory=list)
 
 
 def _unique_unit_dirs() -> list[Path]:
@@ -809,6 +810,11 @@ def _read_unit_data(unit_prefix: str, *, include_masked: bool = False) -> _UnitD
                     _append_app_spec(data.apps, val)
                 elif key == "Name" and val and data.apps:
                     data.apps[-1] = (val, data.apps[-1][1])
+                elif key == "Net":
+                    if not val:
+                        data.nets.clear()
+                    else:
+                        data.nets.append(val)
     return data
 
 
@@ -1143,8 +1149,48 @@ def _batch_failed_mesh_units() -> set[str]:
     return failed
 
 
-def _parse_exec_start_mvrp_vlans(exec_start_lines: Iterable[str]) -> tuple[tuple[str, int], ...]:
+def _parse_net_mvrp_vlan(val: str) -> tuple[str, int] | None:
+    if ":" not in val:
+        return None
+    n_id, n_spec = val.split(":", 1)
+    if not n_id or not n_spec:
+        return None
+    kind = "vlan"
+    master = ""
+    raw_vid = ""
+    mvrp = ""
+    for item in n_spec.split(","):
+        item = item.strip()
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "kind":
+            kind = v
+        elif k == "master":
+            master = v
+        elif k == "vlan_id":
+            raw_vid = v
+        elif k == "mvrp":
+            mvrp = v
+    if kind != "vlan" or mvrp.lower() not in _MVRP_TRUTHY or not master or not raw_vid.isdigit():
+        return None
+    vid = int(raw_vid, 10)
+    if 1 <= vid <= 4094:
+        return (master, vid)
+    return None
+
+
+def _parse_exec_start_mvrp_vlans(
+    exec_start_lines: Iterable[str],
+    net_specs: Iterable[str] = (),
+) -> tuple[tuple[str, int], ...]:
     pairs: set[tuple[str, int]] = set()
+    for net_val in net_specs:
+        parsed = _parse_net_mvrp_vlan(net_val.strip())
+        if parsed is not None:
+            pairs.add(parsed)
     for line in exec_start_lines:
         try:
             tokens = shlex.split(line)
@@ -1153,36 +1199,9 @@ def _parse_exec_start_mvrp_vlans(exec_start_lines: Iterable[str]) -> tuple[tuple
         for tok in tokens:
             if not tok.startswith("--net="):
                 continue
-            val = tok[len("--net="):]
-            if ":" not in val:
-                continue
-            n_id, n_spec = val.split(":", 1)
-            if not n_id or not n_spec:
-                continue
-            kind = "vlan"
-            master = ""
-            raw_vid = ""
-            mvrp = ""
-            for item in n_spec.split(","):
-                item = item.strip()
-                if "=" not in item:
-                    continue
-                k, v = item.split("=", 1)
-                k = k.strip()
-                v = v.strip()
-                if k == "kind":
-                    kind = v
-                elif k == "master":
-                    master = v
-                elif k == "vlan_id":
-                    raw_vid = v
-                elif k == "mvrp":
-                    mvrp = v
-            if kind != "vlan" or mvrp.lower() not in _MVRP_TRUTHY or not master or not raw_vid.isdigit():
-                continue
-            vid = int(raw_vid, 10)
-            if 1 <= vid <= 4094:
-                pairs.add((master, vid))
+            parsed = _parse_net_mvrp_vlan(tok[len("--net="):])
+            if parsed is not None:
+                pairs.add(parsed)
     return tuple(sorted(pairs))
 
 
@@ -1265,7 +1284,7 @@ def parse_unit_file_metadata(
         startup=startup,
         wake_vips=wake_vips,
         wake_ports=wake_ports,
-        mvrp_vlans=_parse_exec_start_mvrp_vlans(data.exec_start),
+        mvrp_vlans=_parse_exec_start_mvrp_vlans(data.exec_start, data.nets),
     )
 
 

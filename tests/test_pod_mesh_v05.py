@@ -4118,3 +4118,89 @@ def test_v052_cmd_bmp_sends_joinin_for_paused_pod_and_no_leave_on_shutdown(
         ("fab0", 34, ctl.MVRP_EVENT_JOIN_IN),
         ("fab1", 34, ctl.MVRP_EVENT_JOIN_IN),
     ]
+
+
+# ---------------------------------------------------------------------------
+# v0.5.3 tests: [X-Pod] Net= parsing for MVRP VLAN extraction
+# ---------------------------------------------------------------------------
+
+def test_v053_parse_unit_file_xpod_net_mvrp_vlans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    etc_dir, _, _ = _setup_mesh_env(
+        tmp_path, monkeypatch, [f"POD_MESH_SELF_V6={N0}", f"POD_MESH_NODES={N0},{N1}"]
+    )
+    spass_unit = etc_dir / "pod-mesh-spass.service"
+    spass_unit.write_text(
+        chr(10).join([
+            "[Unit]",
+            "Description=spass mesh pod",
+            "",
+            "[Service]",
+            f"Environment=POD_MESH_V6={POD_V6}",
+            "Environment=POD_MESH_STARTUP=sleep",
+            "ExecStart=/usr/lib/systemd/pod-runtime execute",
+            "",
+            "[X-Pod]",
+            "Net=eth0:ifname=eth0,master=fab0,kind=vlan,vlan_id=34,mvrp=on",
+            "Net=eth1:ifname=eth1,master=fab1,kind=vlan,vlan_id=34,mvrp=on",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    meta = ctl.parse_unit_file_metadata("pod-mesh-spass", check_failed=False)
+    assert meta is not None
+    assert meta.mvrp_vlans == (
+        ("fab0", 34),
+        ("fab1", 34),
+    )
+
+    # Non-MVRP [X-Pod] Net= lines (like ca) produce an empty tuple.
+    ca_unit = etc_dir / "pod-mesh-ca.service"
+    ca_unit.write_text(
+        chr(10).join([
+            "[Service]",
+            "Environment=POD_MESH_V6=2a0a:7700::30:54",
+            "Environment=POD_MESH_STARTUP=sleep",
+            "ExecStart=/usr/lib/systemd/pod-runtime execute",
+            "",
+            "[X-Pod]",
+            "Net=eth0:ifname=eth0,master=fab0,kind=vlan,vlan_id=33",
+            "Net=eth1:ifname=eth1,master=fab1,kind=vlan,vlan_id=33,mvrp=off",
+            "Net=eth2:ifname=eth2,master=fab0,kind=veth,vlan_id=33,mvrp=on",
+            "Net=eth3:ifname=eth3,master=fab0,kind=vlan,vlan_id=4095,mvrp=on",
+            "Net=private",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    ca_meta = ctl.parse_unit_file_metadata("pod-mesh-ca", check_failed=False)
+    assert ca_meta is not None
+    assert ca_meta.mvrp_vlans == ()
+
+    # Drop-in empty [X-Pod] Net= clears previous entries and replaces them.
+    dropin_dir = etc_dir / "pod-mesh-spass.service.d"
+    dropin_dir.mkdir()
+    override = dropin_dir / "99-net-override.conf"
+    override.write_text(chr(10).join(["[X-Pod]", "Net=", ""]), encoding="utf-8")
+    meta_cleared = ctl.parse_unit_file_metadata("pod-mesh-spass", check_failed=False)
+    assert meta_cleared is not None
+    assert meta_cleared.mvrp_vlans == ()
+
+    override.write_text(
+        chr(10).join([
+            "[Service]",
+            "ExecStart=",
+            "ExecStart=/usr/lib/systemd/pod-runtime execute --net=eth2:ifname=eth2,master=fab0,kind=vlan,vlan_id=35,mvrp=on",
+            "[X-Pod]",
+            "Net=",
+            "Net=eth0:ifname=eth0,master=fab1,kind=vlan,vlan_id=34,mvrp=on",
+            "Net=eth1:ifname=eth1,master=fab0,kind=vlan,vlan_id=35,mvrp=on",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    meta_combined = ctl.parse_unit_file_metadata("pod-mesh-spass", check_failed=False)
+    assert meta_combined is not None
+    assert meta_combined.mvrp_vlans == (
+        ("fab0", 35),
+        ("fab1", 34),
+    )
