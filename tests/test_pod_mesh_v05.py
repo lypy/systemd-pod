@@ -3847,6 +3847,7 @@ def test_v052_build_and_send_mvrp_frame_wire_compat(monkeypatch: pytest.MonkeyPa
             sent.append((data, addr))
             return len(data)
 
+    monkeypatch.setattr(ctl, "_resolve_iface_name", lambda iface: iface)
     monkeypatch.setattr(ctl, "_read_iface_mac", lambda iface: src_mac if iface == "fab0" else None)
     monkeypatch.setattr(ctl.socket, "AF_PACKET", 17, raising=False)
     monkeypatch.setattr(ctl.socket, "socket", _FakeSock)
@@ -4204,3 +4205,71 @@ def test_v053_parse_unit_file_xpod_net_mvrp_vlans(tmp_path: Path, monkeypatch: p
         ("fab0", 35),
         ("fab1", 34),
     )
+
+
+# ---------------------------------------------------------------------------
+# v0.5.4 tests: Linux altname resolution for MVRP sysfs MAC and AF_PACKET send
+# ---------------------------------------------------------------------------
+
+
+def test_v054_resolve_iface_altname_mvrp(monkeypatch: pytest.MonkeyPatch):
+    src_mac = bytes.fromhex("aabbccddeeff")
+    index_map = {"fab0": 2, "eno1": 2}
+    name_map = {2: "eno1"}
+    read_paths: list[str] = []
+    sent: list[tuple[bytes, tuple[str, int]]] = []
+
+    def _fake_nametoindex(name: str) -> int:
+        if name not in index_map:
+            raise OSError(19, f"No such device: {name}")
+        return index_map[name]
+
+    def _fake_indextoname(idx: int) -> str:
+        if idx not in name_map:
+            raise OSError(19, f"No such device index: {idx}")
+        return name_map[idx]
+
+    def _fake_read_text(self: Path, encoding: str = "utf-8", errors: str = "strict") -> str:
+        path_s = str(self)
+        read_paths.append(path_s)
+        if path_s == "/sys/class/net/eno1/address":
+            return "aa:bb:cc:dd:ee:ff" + chr(10)
+        raise FileNotFoundError(path_s)
+
+    class _FakeSock:
+        def __init__(self, family: int, sock_type: int, proto: int) -> None:
+            pass
+
+        def __enter__(self) -> _FakeSock:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+            sent.append((data, addr))
+            return len(data)
+
+    monkeypatch.setattr(ctl.socket, "if_nametoindex", _fake_nametoindex)
+    monkeypatch.setattr(ctl.socket, "if_indextoname", _fake_indextoname)
+    monkeypatch.setattr(ctl.Path, "read_text", _fake_read_text)
+    monkeypatch.setattr(ctl.socket, "AF_PACKET", 17, raising=False)
+    monkeypatch.setattr(ctl.socket, "socket", _FakeSock)
+
+    assert ctl._resolve_iface_name("fab0") == "eno1"
+    assert ctl._resolve_iface_name("eno1") == "eno1"
+    assert ctl._resolve_iface_name("missing0") == "missing0"
+
+    assert ctl._read_iface_mac("fab0") == src_mac
+    assert ctl._read_iface_mac("eno1") == src_mac
+    assert ctl._read_iface_mac("missing0") is None
+    assert read_paths == [
+        "/sys/class/net/eno1/address",
+        "/sys/class/net/eno1/address",
+        "/sys/class/net/missing0/address",
+    ]
+
+    expected_frame = ctl.build_mvrp_frame(src_mac, 34, ctl.MVRP_EVENT_JOIN_IN)
+    assert ctl.send_mvrp_frame("fab0", 34, ctl.MVRP_EVENT_JOIN_IN) is True
+    assert ctl.send_mvrp_frame("missing0", 34, ctl.MVRP_EVENT_JOIN_IN) is False
+    assert sent == [(expected_frame, ("eno1", 0))]
